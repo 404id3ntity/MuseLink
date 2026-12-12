@@ -28,7 +28,7 @@
   <a href="https://github.com/Aenvo/MuseLink/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/Aenvo/MuseLink/total"></a>
 </p>
 
-![MuseLink banner: Muse on your computer. Your account, untouched. UI and docs in Simplified Chinese, English, Japanese and Korean, for Windows, macOS and Linux](assets/muselink-banner.png)
+![MuseLink banner: Muse on your computer. Your account, untouched. UI and docs in Simplified Chinese, English, Japanese and Korean, for Windows, macOS and Linux](assets/muselink-banner.jpg)
 
 ![MuseLink overview showing connection status, the connection endpoint, and file activity](assets/readme/en/overview.png)
 

@@ -28,7 +28,7 @@
   <a href="https://github.com/Aenvo/MuseLink/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/Aenvo/MuseLink/total"></a>
 </p>
 
-![MuseLink 横幅：Muse on your computer. Your account, untouched. 支持简体中文、English、日本語、한국어，Windows、macOS 与 Linux](assets/muselink-banner.png)
+![MuseLink 横幅：Muse on your computer. Your account, untouched. 支持简体中文、English、日本語、한국어，Windows、macOS 与 Linux](assets/muselink-banner.jpg)
 
 ![MuseLink 概览页，显示连接状态、连接入口和文件访问趋势](assets/readme/zh-cn/overview.png)
 
