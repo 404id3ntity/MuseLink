@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useServerTime } from "./grant-time";
 import { Check, Clock, Copy, FolderOpen, KeyRound, ShieldAlert, Terminal } from "lucide-react";
 import { toast } from "sonner";
 import { useLanguage } from "@/lib/i18n";
@@ -59,16 +60,13 @@ export default function ApprovalDialog({ bridge }: { bridge: BridgeModel }) {
   const { t } = useLanguage();
   const approvals = bridge.snapshot?.pending_approvals ?? [];
   const current = approvals[0] ?? null;
-  const [now, setNow] = useState(() => Date.now());
+  const now = useServerTime(bridge.snapshot, !!current);
   const [submitting, setSubmitting] = useState(false);
   const [copiedCommand, setCopiedCommand] = useState(false);
 
   useEffect(() => {
     if (!current) return;
-    setNow(Date.now());
     setCopiedCommand(false);
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
   }, [current?.id]);
 
   if (!current) return null;

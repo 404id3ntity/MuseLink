@@ -6,6 +6,20 @@
 
 ## [Unreleased]
 
+### 优化
+- **原生流式历史日志导出与状态摘要**：开启「包含更早的历史日志」后由 Rust 后端直接流式筛选并写入目标文件，避免大归档跨越 IPC 膨胀内存，并在环境快照中附带导出范围摘要；暂停同步时列表保持冻结，导出则自动读取符合当前条件的最新记录。
+  - 新增 `log_history.rs` 与 `open_log_history` / `preview_log_history` / `close_log_history` 命令，单遍解析索引元信息、支持 15 分钟会话超时与窗口关闭自动释放，在 CSV 转义前完成路径/域名脱敏并通过 `handle::write_user_export_file` 安全原子落盘（兼容 Windows OneDrive 桌面/文档等用户重解析目录且拒绝覆盖符号链接）。
+- **混合搜索游标翻页与子目录令牌结果隔离**：同时搜索本机目录与 SMB/UNC 网络共享时支持稳定游标翻页，并在索引或授权范围变化时要求重新查询；限定到子目录的 Muse 令牌不再在搜索结果中看到同根下的其他兄弟目录。
+  - 新增 `core/search/mixed.rs` 与 `SearchIndex` 代际计数，实现单次有效游标、每令牌并发游标配额、48 KiB 响应字节预算与未授权调用严格保持 `403 Forbidden`；在 `AgentPrincipal` 补齐 `allows_relative_path` 并在 `access_runtime.rs` 的搜索结果过滤中强制核验。
+- **限时免审批确认摘要、服务端基准倒计时与无障碍播报**：桌面端与远程审批台统一以服务端时钟推进倒计时，授权弹窗顶部固定展示当前目标、档位与时长摘要（保留完整风险描述与键盘无障碍焦点管理），并将顶部状态横幅与无障碍状态播报解耦，避免每秒刷新干扰读屏软件。
+  - 新增 `src/components/grant-time.tsx`（`useServerTime`、`GrantTime`、`GrantAnnouncements`），为桌面端 `use-bridge.ts` 与远程审批台 `app.js` 补齐基于 `run_id` 与递增 `revision` 的乱序快照/轮询防护，并在页面切回前台或重新配对时自动拉取最新状态、淘汰旧会话响应。
+
+### 修复与安全加固
+- **限时免审批乐观并发校验与令牌变更原子收敛**：提交限时免审批前核验服务实例 `run_id` 及各目标令牌的 `grant_version` / `grant_id`，令牌轮换、权限变更、覆盖替换或服务重启均返回 `409` 并要求重新确认；令牌更新、停用、轮换与撤销与其关联任务中止在同一锁临界区内原子完成，消除并发竞争窗口。
+  - 在 `core/exec_runtime.rs`、`core/access_runtime.rs`、`service.rs` 与 `core/remote_approval_api.rs` 新增 `GrantExpectation`、`*_and_reconcile` 原子方法及 `submit()` 单临界区准入；统一审批、会话与限时授权的双时钟到期逻辑并由后台调度器按时唤醒清理。
+- **Windows / Linux / macOS 沙箱运行时复检与日志清理安全修复**：修复 Windows 清理已删除 Muse 日志后偶发共享占用及清空失败误递增序列号的问题，按 Muse 清理前强制核验令牌存储并将无 `token_id` 历史记录单独归类为「归属不明」予以保留；命令执行期间触发沙箱后端故障时立即释放并发槽并异步带超时重检。
+  - 在 `core/audit.rs` 显式先释放暂存句柄再释放锁、为 Windows 清空预检启用独占共享模式以规避 `STATUS_DELETE_PENDING`、保留超长日志行并清理空归档；在 `core/sandbox/` 为 Windows 补齐 `WRITE_RESTRICTED` 探针、修复 Unix 包装器执行权限检查与 Linux Landlock `ENOLINK` 错报。
+
 ## [v0.6.4] - 2026-12-12
 
 ### 优化

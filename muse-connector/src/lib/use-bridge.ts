@@ -61,6 +61,7 @@ export interface AgentTokenScopes {
   exec: boolean;
 }
 export interface AgentTokenView {
+  grant_version: string;
   id: string;
   muse_name: string | null;
   previous_muse_name: string | null;
@@ -222,6 +223,7 @@ export interface TailscalePreflight {
   checked_at: string;
 }
 export interface Snapshot {
+  revision: number; server_now_ms: number; received_at?: number; received_tick?: number;
   run_id: string; profile: "development" | "production"; initialized: boolean; fresh_setup: boolean; setup_error: string | null;
   file_access_warnings?: string[];
   file_token_version: string | null;
@@ -233,6 +235,7 @@ export interface Snapshot {
   agent_enabled: boolean;
   agent_ready: boolean;
   agent_token_version?: string | null;
+  token_store_state: "loaded" | "invalid" | "missing";
   agent_tokens: AgentTokenView[];
   exec_supported: boolean;
   exec_enabled: boolean;
@@ -282,15 +285,61 @@ export function useBridge() {
   const legacyRequest = useRef(0);
   const preflightRequest = useRef(0);
   const request = useRef(0);
+  const current = useRef<Snapshot | null>(null);
+  const retired = useRef(new Set<string>());
+  const extrasRevision = useRef(-1);
+  const accept = useCallback((next: Snapshot, pull: boolean, requestedRun?: string) => {
+    const previous = current.current;
+    if (retired.current.has(next.run_id)) return;
+    const changed = previous && previous.run_id !== next.run_id;
+    if (changed) {
+      if (pull && requestedRun !== previous.run_id) return;
+      retired.current.add(previous.run_id);
+      extrasRevision.current = -1;
+    }
+    const base = changed ? null : previous;
+    const newer = !base || next.revision >= base.revision;
+    const extras = pull && next.revision >= extrasRevision.current;
+    if (!newer && !extras) return;
+    let merged = newer ? { ...base, ...next, received_at: Date.now(), received_tick: performance.now() } : base!;
+    if (extras) {
+      extrasRevision.current = next.revision;
+      const {
+        autostart,
+        platform,
+        update_configured,
+        in_app_update_supported,
+        auto_update_check_enabled,
+        install_kind,
+      } = next;
+      merged = {
+        ...merged,
+        autostart,
+        platform,
+        update_configured,
+        in_app_update_supported,
+        auto_update_check_enabled,
+        install_kind,
+      };
+    }
+    current.current = merged;
+    setSnapshot(merged);
+  }, []);
   const operationId = useRef(0);
   const operations = useRef(new Map<number, string>());
   const legacyChecked = useRef(false);
   const refresh = useCallback(async (refreshDependencies = false) => {
     if (!isTauri()) { setError("请从 MuseLink 桌面程序打开。浏览器页面不会连接或操作本机服务。"); return; }
     const id = ++request.current;
-    try { const result = await invoke<Snapshot>("get_snapshot", { refreshDependencies }); if (id === request.current) setSnapshot(result); }
-    catch (e) { if (id === request.current) setError(`读取连接器状态失败：${String(e)}`); }
-  }, []);
+    const requestedRun = current.current?.run_id;
+    try {
+      const result = await invoke<Snapshot>("get_snapshot", { refreshDependencies });
+      accept(result, true, requestedRun);
+      if (id === request.current) {
+        setError((prev) => (prev?.startsWith("读取连接器状态失败：") ? null : prev));
+      }
+    } catch (e) { if (id === request.current) setError(`读取连接器状态失败：${String(e)}`); }
+  }, [accept]);
   const refreshNow = useCallback(() => refresh(true), [refresh]);
   const checkTailscalePreflight = useCallback(async (force = false): Promise<TailscalePreflight | null> => {
     if (!isTauri()) return null;
@@ -343,18 +392,17 @@ export function useBridge() {
   useEffect(() => {
     let disposed = false;
     const subscriptions = isTauri() ? Promise.allSettled([
-      listen<Snapshot>("bridge-snapshot", ({ payload }) => { if (!disposed) setSnapshot(previous => previous ? { ...previous, ...payload } : previous); }),
+      listen<Snapshot>("bridge-snapshot", ({ payload }) => { if (!disposed) accept(payload, false); }),
     ]).then(results => {
       const stops = results.flatMap(result => result.status === "fulfilled" ? [result.value] : []);
       if (!disposed && results.some(result => result.status === "rejected")) setError("状态事件订阅失败，已使用定时刷新；请重启连接器恢复实时状态。");
       return stops;
     }) : Promise.resolve([]);
     return () => { disposed = true; void subscriptions.then(stops => stops.forEach(stop => stop())); };
-  }, []);
+  }, [accept]);
   const fastPoll = snapshot?.index_status?.state === "indexing"
     || Boolean(snapshot?.file_access && snapshot.file_access.search !== "off" && snapshot.index_status?.state === "waiting")
     || Boolean(snapshot?.pending_approvals?.length)
-    || Boolean(snapshot?.timed_grants?.length)
     || Boolean(snapshot?.remote_approval?.pending_pairing);
   const toolMissing = Boolean(
     snapshot

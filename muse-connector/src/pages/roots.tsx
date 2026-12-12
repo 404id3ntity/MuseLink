@@ -3,7 +3,8 @@ import { toast } from "sonner";
 import { useLanguage } from "@/lib/i18n";
 import FileAccessPanel from "@/components/file-access-panel";
 import RemoteApprovalPanel from "@/components/remote-approval-panel";
-import RevokeTimedGrantsDialog, { formatTimedRemaining, reportRevocation } from "@/components/revoke-timed-grants-dialog";
+import { GrantTime } from "@/components/grant-time";
+import RevokeTimedGrantsDialog, { reportRevocation } from "@/components/revoke-timed-grants-dialog";
 import RunningJobsPopover from "@/components/running-jobs-popover";
 import TimedGrantDialog from "@/components/timed-grant-dialog";
 import { Badge } from "@/components/ui/badge";
@@ -38,7 +39,6 @@ export default function Roots({
   const [revokeOpen, setRevokeOpen] = useState(false);
   const [revokePreselect, setRevokePreselect] = useState<string[] | null>(null);
   const [sessionPage, setSessionPage] = useState(1);
-  const [now, setNow] = useState(() => Date.now());
   const snapshot = bridge.snapshot;
   const timedGrants = snapshot?.timed_grants ?? [];
   const totalSessionPages = Math.max(1, Math.ceil((snapshot?.exec_sessions.length ?? 0) / SESSIONS_PAGE_SIZE));
@@ -46,13 +46,6 @@ export default function Roots({
   useEffect(() => {
     setSessionPage((prev) => Math.min(Math.max(1, prev), totalSessionPages));
   }, [totalSessionPages]);
-
-  useEffect(() => {
-    if (timedGrants.length === 0) return;
-    setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [timedGrants.length]);
 
   if (!snapshot) return null;
 
@@ -319,12 +312,12 @@ export default function Roots({
                               </span>
                               <span className="text-xs text-foreground/90">·</span>
                               <span className="text-xs tabular-nums text-foreground/90">
-                                {t("剩余 {0}", formatTimedRemaining(grant.expires_at_ms - now, t))}
+                                <GrantTime snapshot={snapshot} expires={grant.expires_at_ms} mode="remaining" />
                               </span>
                             </div>
                             <div className="flex shrink-0 items-center gap-3">
                               {grant.running_jobs > 0 ? (
-                                <RunningJobsPopover grant={grant} now={now} busy={busy} bridge={bridge} />
+                                <RunningJobsPopover grant={grant} busy={busy} bridge={bridge} />
                               ) : null}
                               <Button
                                 size="sm"

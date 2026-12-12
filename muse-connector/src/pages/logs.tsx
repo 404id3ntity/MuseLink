@@ -53,11 +53,13 @@ type LogEntries = Record<LogKind, ParsedLog[]>;
 function useLogFeed(active: boolean) {
   const { t, diagnostic } = useLanguage();
   const [records, setRecords] = useState<LogEntries>({ audit: [], runtime: [] });
+  const [generation, setGeneration] = useState(0);
   const after = useRef<Record<LogKind, number | null>>({ audit: null, runtime: null });
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     if (!active || !isTauri()) return;
     let disposed = false;
+    let cleared = 0;
     let reading = false;
     let readAgain = false;
     let subscriptionFailed = false;
@@ -90,13 +92,18 @@ function useLogFeed(active: boolean) {
       if (disposed) return;
       if (reading) { readAgain = true; return; }
       reading = true;
+      const boundary = cleared;
       try {
         const batches = await Promise.all(kinds.map(kind => invoke<LogBatch>("get_logs", { kind, after: after.current[kind] })));
-        if (disposed) return;
+        if (disposed || boundary !== cleared) return;
         batches.forEach((batch, index) => {
           const kind = kinds[index];
+          // Buffered events may arrive before or after the batch that already
+          // covers them. Never replay a cleared record into the new generation.
+          pending[kind] = pending[kind].filter(row => row.seq > batch.last_seq);
+          const replace = batch.gap || after.current[kind] === null;
           after.current[kind] = batch.last_seq;
-          merge(kind, batch.entries, batch.gap ? batch.last_seq : undefined);
+          merge(kind, batch.entries, replace ? batch.last_seq : undefined);
         });
         const errors = batches.flatMap(batch => batch.error ? [diagnostic(batch.error)] : []);
         if (subscriptionFailed) errors.push(t("日志事件订阅失败，已使用定时补齐。"));
@@ -112,6 +119,7 @@ function useLogFeed(active: boolean) {
     const subscriptions = Promise.allSettled([
       listen<LogRecord>("bridge-log", ({ payload }) => {
         if (disposed) return;
+        if (payload.seq <= (after.current[payload.kind] ?? 0)) return;
         const entries = pending[payload.kind];
         entries.push(payload);
         if (entries.length > logLimit) entries.shift();
@@ -121,7 +129,17 @@ function useLogFeed(active: boolean) {
           timer = undefined;
         }, 100);
       }),
-      listen("bridge-log-gap", () => { void refresh(); }),
+      listen<string | null>("bridge-log-gap", ({ payload }) => {
+        if (disposed) return;
+        if (payload === "cleared") {
+          cleared++;
+          after.current = { audit: null, runtime: null };
+          pending = { audit: [], runtime: [] };
+          setRecords({ audit: [], runtime: [] });
+          setGeneration(value => value + 1);
+        }
+        void refresh();
+      }),
     ]).then(results => {
       subscriptionFailed = results.some(result => result.status === "rejected");
       if (!disposed) void refresh();
@@ -135,7 +153,7 @@ function useLogFeed(active: boolean) {
       void subscriptions.then(stops => stops.forEach(stop => stop()));
     };
   }, [active, diagnostic, t]);
-  return { records, error };
+  return { records, error, generation };
 }
 
 type DisplayLogRow = {
@@ -400,10 +418,16 @@ function LogView({
   useEffect(() => {
     setPage(1);
   }, [scope, search, windowMinutes, resultFilter, tokenFilter, collapseHealth, pageSize]);
+  useEffect(() => {
+    setFrozen(null);
+    setDetail(null);
+    setExportOpen(false);
+  }, [feed.generation]);
   const activeRecords = frozen?.records ?? feed.records;
+  const storeTrusted = bridge.snapshot?.token_store_state !== "invalid" && !bridge.snapshot?.setup_error;
   const tokenOptions = useMemo(
-    () => buildLogTokenOptions(bridge.snapshot?.agent_tokens, activeRecords.audit),
-    [bridge.snapshot?.agent_tokens, activeRecords.audit],
+    () => buildLogTokenOptions(bridge.snapshot?.agent_tokens, activeRecords.audit, storeTrusted),
+    [bridge.snapshot?.agent_tokens, activeRecords.audit, storeTrusted],
   );
   const selectedTokenOption = tokenFilter === "all"
     ? null
@@ -487,6 +511,8 @@ function LogView({
           </Button>
         </div>
       </Notice>
+    ) : selectedTokenOption?.unknown ? (
+      <Notice title={t("归属不明")}>{t("无法确认这些记录所属的 Muse，按 Muse 清理时会保留这些记录。")}</Notice>
     ) : selectedArchivedToken ? (
       <Notice title={t("该 Muse 令牌已删除")}>
         <p>{t("当前展示的是保留在本机的历史记录。如需清理，可前往设置页清除已删除 Muse 的日志。")}</p>
@@ -766,6 +792,7 @@ function LogView({
       </DialogContent>
     </Dialog>
     <LogExportDialog
+      paused={!!frozen}
       open={exportOpen}
       onOpenChange={setExportOpen}
       bridge={bridge}

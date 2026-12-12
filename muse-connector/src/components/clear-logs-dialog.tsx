@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { toast } from "sonner";
 import { useLanguage } from "@/lib/i18n";
 import { Notice } from "@/components/feedback";
@@ -41,9 +42,32 @@ export default function ClearLogsDialog({
     setError(null);
   }, [open, defaultScope]);
 
+  const storeCandidate = bridge.snapshot?.token_store_state !== "invalid" && !bridge.snapshot?.setup_error;
+  const [verifyState, setVerifyState] = useState<"checking" | "trusted" | "untrusted">("checking");
+  useEffect(() => {
+    if (!open) return;
+    if (!storeCandidate) {
+      setVerifyState("untrusted");
+      return;
+    }
+    setVerifyState("checking");
+    let current = true;
+    void invoke<boolean>("can_prune_audit")
+      .then((ok) => {
+        if (current) setVerifyState(ok ? "trusted" : "untrusted");
+      })
+      .catch(() => {
+        if (current) setVerifyState("untrusted");
+      });
+    return () => { current = false; };
+  }, [open, storeCandidate, bridge.snapshot?.agent_token_version, bridge.snapshot?.token_store_state]);
+  const trusted = storeCandidate && verifyState === "trusted";
+  const untrusted = !storeCandidate || verifyState === "untrusted";
+  const blocked = scope === "deleted_muses" && !trusted;
   const busy = submitting || !!bridge.busy;
 
   const handleConfirm = async () => {
+    if (blocked) return;
     setSubmitting(true);
     setError(null);
     const res = await bridge.run<ClearLogsOutcome>(t("正在清除日志"), "clear_logs", { scope });
@@ -79,10 +103,12 @@ export default function ClearLogsDialog({
 
         <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto pr-1" role="radiogroup" aria-label={t("清除日志")}>
           <label
-            className={`flex cursor-pointer items-start gap-3 rounded-xl border p-3.5 transition-colors ${
-              scope === "deleted_muses"
-                ? "border-ring/80 bg-accent/60"
-                : "border-border bg-transparent hover:bg-accent/40"
+            className={`flex items-start gap-3 rounded-xl border p-3.5 transition-colors ${
+              untrusted
+                ? "cursor-not-allowed border-border/70 bg-muted/20 opacity-60"
+                : scope === "deleted_muses"
+                  ? "cursor-pointer border-ring/80 bg-accent/60"
+                  : "cursor-pointer border-border bg-transparent hover:bg-accent/40"
             }`}
           >
             <input
@@ -90,16 +116,18 @@ export default function ClearLogsDialog({
               name="clear-logs-scope"
               value="deleted_muses"
               checked={scope === "deleted_muses"}
-              disabled={busy}
+              disabled={busy || !trusted}
               onChange={() => setScope("deleted_muses")}
-              className="mt-0.5 size-4 shrink-0 cursor-pointer accent-checkbox-info"
+              className={`mt-0.5 size-4 shrink-0 accent-checkbox-info ${untrusted ? "cursor-not-allowed" : "cursor-pointer"}`}
             />
             <div className="flex min-w-0 flex-col gap-1">
               <span className="text-sm font-medium text-foreground">
                 {t("仅清除已删除 Muse 的日志")}
               </span>
               <span className="text-caption leading-5 text-muted-foreground">
-                {t("仅清理已删除 Muse 令牌的访问日志与历史归档，保留当前活跃 Muse 的日志和全部运行日志。")}
+                {untrusted
+                  ? t("无法核实令牌列表，暂不能按 Muse 清理。")
+                  : t("清理所有已删除 Muse 的访问日志及归档，不受当前筛选限制。保留归属不明的记录和运行日志。")}
               </span>
             </div>
           </label>
@@ -144,7 +172,7 @@ export default function ClearLogsDialog({
           <Button
             type="button"
             variant={scope === "all" ? "danger" : "warning"}
-            disabled={busy}
+            disabled={busy || blocked}
             onClick={() => void handleConfirm()}
           >
             {submitting ? t("正在处理…") : t("清除日志")}

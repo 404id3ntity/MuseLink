@@ -151,8 +151,14 @@
       rmStopped: "已中止 {0} 个运行中命令",
       rmCleared: "已清除 {0} 个会话",
       rmEmpty: "没有可收回的授权",
+      tmGrantChanged: "授权对象或权限已变化，请重新确认。",
       tmInvalidDuration: "请填写范围内的整数时长。",
       tmChoose: "请选择 Muse",
+      grantActive: "授权已生效",
+      grantEnding: "授权将在一分钟内结束",
+      grantEnded: "授权已结束",
+      closeDialog: "关闭",
+
       tmHoursShort: "{0} 小时",
       tmEnds: "预计结束时间 {0}",
       toastTimedOn: "已开启限时免审批窗口。",
@@ -344,8 +350,14 @@
       rmStopped: "Commands stopped: {0}",
       rmCleared: "Sessions cleared: {0}",
       rmEmpty: "No grants to revoke",
+      tmGrantChanged: "The selected Muse or its permissions changed. Review and confirm again.",
       tmInvalidDuration: "Enter a whole number within the allowed range.",
       tmChoose: "Select a Muse",
+      grantActive: "Grant active",
+      grantEnding: "Grant ends within a minute",
+      grantEnded: "Grant ended",
+      closeDialog: "Close",
+
       tmHoursShort: "{0} h",
       tmEnds: "Ends around {0}",
       toastTimedOn: "Timed auto-approve enabled.",
@@ -537,8 +549,14 @@
       rmStopped: "実行中のコマンドを {0} 件中断しました",
       rmCleared: "セッションを {0} 件解除しました",
       rmEmpty: "取り消せる許可はありません",
+      tmGrantChanged: "対象の Muse または権限が変更されました。もう一度確認してください。",
       tmInvalidDuration: "範囲内の整数を入力してください。",
       tmChoose: "Muse を選択してください",
+      grantActive: "許可が有効になりました",
+      grantEnding: "許可は 1 分以内に終了します",
+      grantEnded: "許可が終了しました",
+      closeDialog: "閉じる",
+
       tmHoursShort: "{0} 時間",
       tmEnds: "終了予定 {0}",
       toastTimedOn: "期限付き自動承認を開始しました。",
@@ -730,8 +748,14 @@
       rmStopped: "실행 중인 명령 {0}개 중단",
       rmCleared: "세션 {0}개 삭제",
       rmEmpty: "회수할 권한이 없습니다",
+      tmGrantChanged: "선택한 Muse 또는 권한이 변경되었습니다. 다시 확인하세요.",
       tmInvalidDuration: "허용 범위 안의 정수를 입력하세요.",
       tmChoose: "Muse를 선택하세요",
+      grantActive: "권한이 활성화되었습니다",
+      grantEnding: "1분 이내에 권한이 만료됩니다",
+      grantEnded: "권한이 종료되었습니다",
+      closeDialog: "닫기",
+
       tmHoursShort: "{0}시간",
       tmEnds: "종료 예정 {0}",
       toastTimedOn: "시간 제한 자동 승인이 켜졌습니다.",
@@ -792,6 +816,36 @@
 
   let lang = localStorage.getItem("ml_approval_lang") || detectBrowserLang();
   let appState = null;
+  let timeAnchor = null;
+  function serverTime() {
+    return timeAnchor
+      ? timeAnchor.server + Math.max(0, performance.now() - timeAnchor.tick, Date.now() - timeAnchor.received)
+      : Date.now();
+  }
+
+  let announced = new Map();
+  function announceGrants(now) {
+    const active = new Map();
+    const changes = [];
+    for (const grant of appState?.timed_grants || []) {
+      const old = announced.get(grant.grant_id);
+      const ending = grant.expires_at_ms - now <= 60000;
+      const label = `${grant.token_label} · ${grant.tier === "full" ? t().tmTierFull : t().tmTierSandbox}`;
+      if (!old || (ending && !old.ending)) {
+        changes.push(`${label} · ${ending ? t().grantEnding : t().grantActive}`);
+      }
+      active.set(grant.grant_id, { label, ending: ending || !!old?.ending });
+    }
+    for (const [id, old] of announced) {
+      if (!active.has(id)) changes.push(`${old.label} · ${t().grantEnded}`);
+    }
+    announced = active;
+    if (changes.length) $("grant-announcement").textContent = changes.join(", ");
+  }
+
+  let session = 0;
+  let captureRevision = 0;
+  const retiredRuns = new Set();
   let csrfToken = "";
   let currentSeq = 0;
   let pollController = null;
@@ -933,6 +987,8 @@
   function errorMessage(code, retryAfterSec) {
     const d = t();
     switch (code) {
+      case "grant_changed":
+        return d.tmGrantChanged;
       case "invalid_duration":
         return d.tmInvalidDuration;
       case "exec_disabled":
@@ -1011,6 +1067,7 @@
   }
 
   async function apiPost(path, payload) {
+    const generation = session;
     const resp = await fetch(path, {
       method: "POST",
       credentials: "same-origin",
@@ -1021,6 +1078,8 @@
       body: JSON.stringify(payload || {}),
     });
     const data = await resp.json().catch(() => ({}));
+    if (generation !== session) throw new DOMException("Session changed", "AbortError");
+    if (resp.status === 401) applyState({ authenticated: false });
     if (!resp.ok) {
       const err = new Error(data.error || `HTTP ${resp.status}`);
       err.code = data.error || `HTTP ${resp.status}`;
@@ -1130,7 +1189,7 @@
     timer.className = "banner-timer";
     timer.dataset.expiresAt = String(leadGrant.expires_at_ms);
     timer.dataset.forceHours = "1";
-    timer.textContent = formatDuration(leadGrant.expires_at_ms - Date.now(), true);
+    timer.textContent = formatDuration(leadGrant.expires_at_ms - serverTime(), true);
     info.append(title, timer);
 
     const killBtn = document.createElement("button");
@@ -1195,7 +1254,7 @@
       const countdownText = document.createElement("span");
       countdownText.dataset.expiresAt = String(item.expires_at_ms);
       countdownText.dataset.prefix = d.expiresIn;
-      countdownText.textContent = `${d.expiresIn} ${formatDuration(item.expires_at_ms - Date.now(), false)}`;
+      countdownText.textContent = `${d.expiresIn} ${formatDuration(item.expires_at_ms - serverTime(), false)}`;
       countdown.append(createClockIcon(), countdownText);
 
       metaRow.append(metaLeft, countdown);
@@ -1372,7 +1431,7 @@
       timer.dataset.expiresAt = String(g.expires_at_ms);
       timer.dataset.forceHours = "1";
       timer.dataset.prefix = d.expiresIn;
-      timer.textContent = `${d.expiresIn} ${formatDuration(g.expires_at_ms - Date.now(), true)}`;
+      timer.textContent = `${d.expiresIn} ${formatDuration(g.expires_at_ms - serverTime(), true)}`;
 
       left.append(label, tierText, dot, timer);
 
@@ -1451,7 +1510,7 @@
         timer.className = "folder-row-meta";
         timer.dataset.expiresAt = String(s.expires_at_ms);
         timer.dataset.forceHours = "1";
-        timer.textContent = formatDuration(s.expires_at_ms - Date.now(), true);
+        timer.textContent = formatDuration(s.expires_at_ms - serverTime(), true);
         top.append(title, timer);
       }
 
@@ -1708,9 +1767,40 @@
 
   function applyState(next) {
     if (!next) return;
+    if (next.authenticated && appState?.authenticated) {
+      if (retiredRuns.has(next.run_id)) return;
+      if (next.run_id !== appState.run_id) {
+        retiredRuns.add(appState.run_id);
+        closeTimedModal();
+        closeRevokeModal();
+        captureRevision = 0;
+        session++;
+        knownPendingIds.clear();
+      } else if (
+        next.seq < currentSeq
+        || (next.seq === currentSeq && (next.revision ?? 0) < captureRevision)
+      ) {
+        return;
+      }
+    }
+    if (next !== appState) {
+      timeAnchor = next.server_now_ms != null
+        ? { server: next.server_now_ms, tick: performance.now(), received: Date.now() }
+        : null;
+    }
     appState = next;
+    if (next.authenticated) {
+      announceGrants(serverTime());
+    } else {
+      announced.clear();
+      $("grant-announcement").textContent = "";
+      closeRevokeModal();
+    }
+    captureRevision = next.revision ?? 0;
 
     if (!next.authenticated) {
+      session++;
+      retiredRuns.clear();
       csrfToken = "";
       currentSeq = 0;
       recentPage = 1;
@@ -1813,7 +1903,9 @@
     }
   }
 
+  let revokeModalTrigger = null;
   function openRevokeModal(preselectedIds) {
+    revokeModalTrigger = document.activeElement;
     const grants = (appState && appState.timed_grants) || [];
     if (grants.length === 0) return;
     if (Array.isArray(preselectedIds)) {
@@ -1827,10 +1919,14 @@
     $("revoke-modal-backdrop").classList.remove("hidden");
     $("revoke-modal-backdrop").querySelector(".modal-body").scrollTop = 0;
     renderRevokeModal();
+    $("revoke-modal-backdrop").querySelector(".modal-card")?.focus();
   }
 
   function closeRevokeModal() {
+    const wasOpen = !$("revoke-modal-backdrop").classList.contains("hidden");
     $("revoke-modal-backdrop").classList.add("hidden");
+    if (wasOpen) revokeModalTrigger?.focus();
+    revokeModalTrigger = null;
   }
 
   function renderRevokeModal() {
@@ -1841,6 +1937,7 @@
       if (!validIds.has(id)) revokeSelectedGrants.delete(id);
     }
 
+    $("rm-close-btn").setAttribute("aria-label", d.closeDialog);
     $("rm-title").textContent = d.rmTitle;
     $("rm-lead").textContent = d.rmLead;
     $("rm-list-label").textContent = d.rmListLabel;
@@ -1906,7 +2003,7 @@
       timer.dataset.expiresAt = String(g.expires_at_ms);
       timer.dataset.forceHours = "1";
       timer.dataset.prefix = d.expiresIn;
-      timer.textContent = `${d.expiresIn} ${formatDuration(g.expires_at_ms - Date.now(), true)}`;
+      timer.textContent = `${d.expiresIn} ${formatDuration(g.expires_at_ms - serverTime(), true)}`;
 
       meta.append(tierChip, timer);
       main.append(top, meta);
@@ -2017,6 +2114,24 @@
     return ((appState && appState.tokens) || []).filter((tok) => tok.enabled && tok.effective_exec);
   }
 
+  function expectedGrants(ids) {
+    const tokens = getExecTokens();
+    const grants = appState?.timed_grants || [];
+    return {
+      run_id: appState?.run_id,
+      targets: Object.fromEntries(
+        [...ids].sort().flatMap((id) => {
+          const tok = tokens.find((item) => item.id === id);
+          if (!tok) return [];
+          return [[id, {
+            grant_version: tok.grant_version,
+            grant_id: grants.find((grant) => grant.token_id === id)?.grant_id ?? null,
+          }]];
+        }),
+      ),
+    };
+  }
+
   function getSelectedGrantTokenIds() {
     const tokens = getExecTokens();
     return tokens.filter((tok) => modalSelectedTokens.has(tok.id)).map((tok) => tok.id);
@@ -2096,6 +2211,7 @@
       .replace("{1}", String(tokens.length));
 
     const box = $("tm-token-checklist");
+    const focused = box.contains(document.activeElement) ? document.activeElement.value : null;
     box.textContent = tokens.length ? "" : d.tmNoExecToken;
     for (const tok of tokens) {
       const checked = modalSelectedTokens.has(tok.id);
@@ -2106,6 +2222,7 @@
       const input = document.createElement("input");
       input.type = isFull ? "radio" : "checkbox";
       input.name = "tm-token-choice";
+      input.value = tok.id;
       input.className = `ack-checkbox ${isFull ? "tier-full" : ""}`;
       input.checked = checked;
       input.addEventListener("change", () => {
@@ -2143,6 +2260,7 @@
       main.append(top);
       row.append(input, main);
       box.append(row);
+      if (focused === tok.id) input.focus({ preventScroll: true });
     }
 
     const overwriteCount = getSelectedGrantTokenIds().filter((id) => grantsByToken.has(id)).length;
@@ -2189,6 +2307,7 @@
 
   let modalIntent;
   let modalSubmitting = false;
+  let modalGeneration = 0;
   function updateModalCopy() {
     const d = t();
     const isFull = modalTier === "full";
@@ -2198,17 +2317,31 @@
     const selectedIds = getSelectedGrantTokenIds();
     if (isFull && selectedIds.length > 1) selectedIds.length = 0;
     modalSelectedTokens = new Set(selectedIds);
-    const intent = JSON.stringify([selectedIds.slice().sort(), modalTier, modalPreset,
-      $("tm-hours-input").value, $("tm-days-input").value]);
+    const intent = JSON.stringify([
+      expectedGrants(selectedIds),
+      modalTier,
+      modalPreset,
+      $("tm-hours-input").value,
+      $("tm-days-input").value,
+    ]);
     if (modalIntent !== intent) {
       modalIntent = intent;
+      $("tm-pin-input").value = "";
       $("tm-error").classList.add("hidden");
       $("tm-ack-checkbox").checked = false;
       $("tm-long-confirm-input").value = "";
       startModalCountdownIfNeeded();
     }
     $("tm-title").textContent = isFull ? d.tmTitleFull : d.tmTitleSandbox;
-    $("tm-lead").textContent = isFull
+    const names = getExecTokens().filter((tok) => selectedIds.includes(tok.id)).map((tok) => tok.display_name);
+    $("tm-target").textContent = names.join(", ") || d.tmChoose;
+    $("tm-target").title = names.join(", ");
+    const sec = getSelectedDurationSec();
+    const duration = ({ 900: d.tmPreset15, 1800: d.tmPreset30, 3600: d.tmPreset60 })[sec]
+      || (sec ? formatDuration(sec * 1000, true) : "—");
+    $("tm-summary").textContent = `· ${isFull ? d.tmTierFull : d.tmTierSandbox} · ${duration}`;
+    $("tm-close-btn").setAttribute("aria-label", d.closeDialog);
+    $("tm-risk").textContent = isFull
       ? d.tmLeadFull
       : selectedIds.length > 1
         ? d.tmLeadMultiSandbox.replace("{0}", String(selectedIds.length))
@@ -2314,7 +2447,9 @@
     );
   }
 
+  let timedModalTrigger = null;
   function openTimedModal() {
+    timedModalTrigger = document.activeElement;
     const tokens = getExecTokens();
     modalIntent = null;
     if (tokens.length === 0) {
@@ -2335,11 +2470,18 @@
     $("timed-modal-backdrop").classList.remove("hidden");
     $("timed-modal-backdrop").querySelector(".modal-body").scrollTop = 0;
     updateModalCopy();
+    $("timed-modal-backdrop").querySelector(".modal-card")?.focus();
   }
 
   function closeTimedModal() {
+    modalGeneration++;
+    modalSubmitting = false;
+    $("tm-pin-input").value = "";
     clearInterval(modalCountdownTimer);
+    const wasOpen = !$("timed-modal-backdrop").classList.contains("hidden");
     $("timed-modal-backdrop").classList.add("hidden");
+    if (wasOpen) timedModalTrigger?.focus();
+    timedModalTrigger = null;
   }
 
   async function submitTimedModal() {
@@ -2351,26 +2493,38 @@
     const pin = $("tm-pin-input").value.trim();
     const errEl = $("tm-error");
     errEl.classList.add("hidden");
+    const generation = modalGeneration;
     modalSubmitting = true;
     $("tm-confirm-btn").disabled = true;
     try {
       const res = await apiPost("/approval/api/timed-grants", {
         token_ids: tokenIds,
+        expected: expectedGrants(tokenIds),
         tier: modalTier,
         duration_sec: durationSec,
         confirmed: true,
         pin: pin || undefined,
       });
-      closeTimedModal();
+      if (generation === modalGeneration) closeTimedModal();
       if (res.state) applyState(res.state);
       showToast(t().toastTimedOn);
     } catch (err) {
+      if (generation !== modalGeneration || err.name === "AbortError") return;
+      if (err.code === "grant_changed") {
+        $("tm-ack-checkbox").checked = false;
+        $("tm-long-confirm-input").value = "";
+        $("tm-pin-input").value = "";
+        stopPolling();
+        startPolling(true);
+      }
       errEl.textContent = errorMessage(err.code);
       errEl.classList.remove("hidden");
       errEl.scrollIntoView({ block: "nearest" });
     } finally {
-      modalSubmitting = false;
-      updateModalConfirmState();
+      if (generation === modalGeneration) {
+        modalSubmitting = false;
+        updateModalConfirmState();
+      }
     }
   }
 
@@ -2389,7 +2543,7 @@
     }
   }
 
-  async function startPolling() {
+  async function startPolling(refresh = false) {
     if (pollRunning) return;
     pollRunning = true;
     pollGeneration += 1;
@@ -2400,7 +2554,7 @@
       const controller = new AbortController();
       pollController = controller;
       try {
-        const resp = await fetch(`/approval/api/poll?since=${currentSeq}&wait_ms=20000`, {
+        const resp = await fetch(`/approval/api/poll?since=${refresh ? 0 : currentSeq}&wait_ms=20000`, {
           method: "GET",
           credentials: "same-origin",
           signal: controller.signal,
@@ -2415,6 +2569,7 @@
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         const data = await resp.json();
         if (!active()) return;
+        refresh = false;
         backoff = 1000;
         setConnBadge("live");
         applyState(data);
@@ -2433,10 +2588,12 @@
     setConnBadge("retry");
     const delay = bootstrapBackoff;
     bootstrapBackoff = Math.min(bootstrapBackoff * 2, 10000);
-    setTimeout(bootstrap, delay);
+    const generation = session;
+    setTimeout(() => { if (generation === session) bootstrap(); }, delay);
   }
   async function bootstrap() {
-    if (appState && appState.authenticated) return;
+    const generation = session;
+    if (generation !== session || appState?.authenticated) return;
     if (!bootstrapPrepared) {
       // Only once: a retry must not overwrite what the user typed meanwhile.
       bootstrapPrepared = true;
@@ -2449,10 +2606,10 @@
     } catch (_) {
       // The first request failed (for example the tunnel was still coming
       // up). Try again instead of leaving the page stuck until a reload.
-      if (!(appState && appState.authenticated)) scheduleBootstrapRetry();
+      if (generation === session && !appState?.authenticated) scheduleBootstrapRetry();
       return;
     }
-    if (appState && appState.authenticated) return;
+    if (generation !== session || appState?.authenticated) return;
     try {
       if (resp.status === 502 || resp.status === 503 || resp.status === 504) {
         scheduleBootstrapRetry();
@@ -2463,7 +2620,7 @@
         return;
       }
       const data = await resp.json();
-      if (appState && appState.authenticated) return;
+      if (generation !== session || appState?.authenticated) return;
       bootstrapBackoff = 3000;
       applyState(data);
       if (data.authenticated) {
@@ -2471,13 +2628,21 @@
         startPolling();
       }
     } catch (_) {
-      if (!(appState && appState.authenticated)) scheduleBootstrapRetry();
+      if (generation === session && !appState?.authenticated) scheduleBootstrapRetry();
     }
   }
 
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && appState?.authenticated && !logoutInFlight) {
+      stopPolling();
+      startPolling(true);
+    }
+  });
+
   // ---- Live 1-second countdown ticker ----
   setInterval(() => {
-    const now = Date.now();
+    const now = serverTime();
+    if (appState?.authenticated) announceGrants(now);
     document.querySelectorAll("[data-expires-at]").forEach((el) => {
       const target = Number(el.dataset.expiresAt || "0");
       if (!target) return;
@@ -2515,7 +2680,26 @@
   });
 
   document.addEventListener("keydown", (e) => {
+    const modal = document.querySelector(".modal-backdrop:not(.hidden)");
+    if (e.key === "Tab" && modal) {
+      const stops = [...modal.querySelectorAll("button, input, select, a[href], [tabindex]")]
+        .filter((el) => !el.disabled && el.tabIndex >= 0 && el.getClientRects().length);
+      if (stops.length > 0) {
+        const idx = stops.indexOf(document.activeElement);
+        if (idx === -1) {
+          e.preventDefault();
+          (e.shiftKey ? stops.at(-1) : stops[0])?.focus();
+        } else if (e.shiftKey && idx === 0) {
+          e.preventDefault();
+          stops.at(-1)?.focus();
+        } else if (!e.shiftKey && idx === stops.length - 1) {
+          e.preventDefault();
+          stops[0]?.focus();
+        }
+      }
+    }
     if (e.key !== "Escape") return;
+    if (modal?.id === "revoke-modal-backdrop") closeRevokeModal();
     closeLangMenu();
     if (!$("timed-modal-backdrop").classList.contains("hidden")) {
       closeTimedModal();
@@ -2564,6 +2748,7 @@
     logoutInFlight = true;
     const btn = $("logout-btn");
     btn.disabled = true;
+    session++;
     stopPolling();
     try {
       await apiPost("/approval/api/logout", {});
@@ -2593,6 +2778,7 @@
     const errEl = $("pair-error");
     errEl.classList.add("hidden");
     $("pair-submit-btn").disabled = true;
+    const generation = ++session;
     try {
       const resp = await fetch("/approval/api/pair", {
         method: "POST",
@@ -2605,11 +2791,15 @@
         }),
       });
       const data = await resp.json().catch(() => ({}));
+      if (generation !== session) return;
       if (!resp.ok) {
         errEl.textContent = errorMessage(data.error, data.retry_after_sec);
         errEl.classList.remove("hidden");
         return;
       }
+      stopPolling();
+      retiredRuns.clear();
+      currentSeq = captureRevision = 0;
       $("pair-code-input").value = "";
       applyState(data);
       setConnBadge("live");

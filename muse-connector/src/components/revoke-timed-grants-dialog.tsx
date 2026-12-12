@@ -15,20 +15,7 @@ import {
 import { ScrollArea } from "@/components/ui/scroll-area";
 import type { BridgeModel, RevokeTimedOutcome } from "@/lib/use-bridge";
 
-export function formatTimedRemaining(msLeft: number, t: ReturnType<typeof useLanguage>["t"]) {
-  const totalSec = Math.max(0, Math.ceil(msLeft / 1000));
-  if (totalSec > 86400) {
-    const totalHours = Math.ceil(totalSec / 3600);
-    const days = Math.floor(totalHours / 24);
-    const hours = totalHours % 24;
-    return hours > 0 ? t("{0}天 {1}小时", days, hours) : t("{0}天", days);
-  }
-  const h = Math.floor(totalSec / 3600);
-  const m = Math.floor((totalSec % 3600) / 60);
-  const s = totalSec % 60;
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${pad(h)}:${pad(m)}:${pad(s)}`;
-}
+import { GrantTime } from "./grant-time";
 
 export function reportRevocation(result: RevokeTimedOutcome, t: ReturnType<typeof useLanguage>["t"]) {
   const notify = result.skipped_grants ? toast.warning : toast.success;
@@ -57,14 +44,6 @@ export default function RevokeTimedGrantsDialog({
   const [abortRunning, setAbortRunning] = useState(true);
   const [clearSessions, setClearSessions] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [now, setNow] = useState(() => Date.now());
-
-  useEffect(() => {
-    if (!open) return;
-    setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -224,7 +203,7 @@ export default function RevokeTimedGrantsDialog({
                             )}
                           </div>
                           <div className="font-mono text-xs tabular-nums text-muted-foreground">
-                            {t("剩余 {0}", formatTimedRemaining(grant.expires_at_ms - now, t))}
+                            <GrantTime snapshot={bridge.snapshot} expires={grant.expires_at_ms} mode="remaining" />
                           </div>
                         </div>
                       </label>

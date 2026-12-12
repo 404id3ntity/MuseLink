@@ -15,7 +15,8 @@ import { ConfirmAction, Notice, type Confirmation } from "@/components/feedback"
 import ApprovalDialog from "@/components/approval-dialog";
 import ConnectionSwitchDialog from "@/components/connection-switch-dialog";
 import ChangelogDialog from "@/components/changelog-dialog";
-import RevokeTimedGrantsDialog, { formatTimedRemaining } from "@/components/revoke-timed-grants-dialog";
+import { GrantAnnouncements, GrantTime } from "@/components/grant-time";
+import RevokeTimedGrantsDialog from "@/components/revoke-timed-grants-dialog";
 import UpdateNotice from "@/components/update-notice";
 import { useBridge, type BridgeModel, type TunnelStatus } from "@/lib/use-bridge";
 import { useUpdater } from "@/lib/use-updater";
@@ -65,19 +66,12 @@ function AppContent({ bridge }: { bridge: BridgeModel }) {
   const [guideActivation, setGuideActivation] = useState(0);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [changelogModal, setChangelogModal] = useState<"all" | "release" | null>(null);
-  const [bannerNow, setBannerNow] = useState(() => Date.now());
   const [revokeBannerOpen, setRevokeBannerOpen] = useState(false);
   const [revokeBannerPreselect, setRevokeBannerPreselect] = useState<string[] | null>(null);
   const [clearLogsRequest, setClearLogsRequest] = useState<{ nonce: number; defaultScope: "deleted_muses" | "all" } | null>(null);
   const openUpdatePromptRef = useRef<() => void>(() => {});
   const updater = useUpdater(s, bridge.windowVisible, () => openUpdatePromptRef.current());
   const activeTimedGrants = s?.timed_grants ?? [];
-  useEffect(() => {
-    if (activeTimedGrants.length === 0) return;
-    setBannerNow(Date.now());
-    const timer = setInterval(() => setBannerNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [activeTimedGrants.length]);
   const scroll = useRef<HTMLDivElement>(null);
   const confirmationTrigger = useRef<HTMLElement | null>(null);
   const clearGuideTestError = useRef(false);
@@ -273,12 +267,12 @@ function AppContent({ bridge }: { bridge: BridgeModel }) {
     }))
     .filter((group) => group.grants.length > 0);
   return <TooltipProvider><main className="flex h-full flex-col overflow-hidden" style={{ "--setup-guide-space": `${guideSpace}px` } as CSSProperties}>
+    <GrantAnnouncements snapshot={s} />
     {bannerGroups.map(({ tier, grants }) => {
       const leadGrant = grants[0];
       const isMulti = grants.length > 1;
       const groupRunningJobs = grants.reduce((sum, g) => sum + g.running_jobs, 0);
       const groupRunningMuseCount = grants.filter((g) => g.running_jobs > 0).length;
-      const remainingText = formatTimedRemaining(leadGrant.expires_at_ms - bannerNow, t);
       const multiTemplate = isMulti
         ? (tier === "full"
           ? t("完全放行状态：{0} 等 {1} 个 Muse", "\u0000", grants.length)
@@ -294,7 +288,7 @@ function AppContent({ bridge }: { bridge: BridgeModel }) {
       return (
         <div
           key={tier}
-          role="alert"
+          role="group"
           className={`flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-4 py-2 text-xs font-medium ${
             tier === "full"
               ? "border-status-error/30 bg-banner-full-bg text-banner-full-fg"
@@ -363,7 +357,7 @@ function AppContent({ bridge }: { bridge: BridgeModel }) {
                                 )}
                               </div>
                               <div className="font-mono text-[11px] tabular-nums text-muted-foreground">
-                                {t("剩余 {0}", formatTimedRemaining(grant.expires_at_ms - bannerNow, t))}
+                                <GrantTime snapshot={s} expires={grant.expires_at_ms} mode="remaining" />
                               </div>
                               {grant.running_preview ? (
                                 <div className="truncate font-mono text-[11px] text-muted-foreground/85">
@@ -394,7 +388,7 @@ function AppContent({ bridge }: { bridge: BridgeModel }) {
               )}
             </span>
             <span className="rounded-full bg-black/30 px-2 py-0.5 font-mono tabular-nums">
-              {isMulti ? t("最早结束 · {0}", remainingText) : remainingText}
+              <GrantTime snapshot={s} expires={leadGrant.expires_at_ms} mode={isMulti ? "next" : undefined} />
             </span>
             {groupRunningJobs > 0 ? (
               <span className="rounded-full bg-black/30 px-2 py-0.5 tabular-nums">

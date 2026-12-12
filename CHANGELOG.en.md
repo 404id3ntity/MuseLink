@@ -6,6 +6,20 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 
 ## [Unreleased]
 
+### Improvements
+- **Native streaming archived-log exports & coverage metadata**: Turning on “Include older archived logs” now filters and streams retained archives directly from Rust to the target file instead of buffering large snapshots over IPC, records coverage metadata in the environment snapshot, and exports the latest matching logs even while the live table stays paused.
+  - Added `log_history.rs` with `open_log_history` / `preview_log_history` / `close_log_history` (single-pass row metadata indexing, 15-minute session TTL, automatic cleanup on window close), path/domain redaction before CSV escaping, and atomic `handle::write_user_export_file` writes that support user reparse folders such as Windows OneDrive Desktop/Documents while refusing symlink overwrites.
+- **Mixed local + network search pagination & subfolder token isolation**: Searches spanning both local drives and SMB/UNC network shares now support cursor pagination and require a fresh query when the index or scope changes, while subfolder-scoped Muse tokens no longer see sibling directories under the same root.
+  - Added `core/search/mixed.rs` and `SearchIndex` generations with single-use cursors, per-principal cursor quotas, 48 KiB response byte budgets, and strict `403 Forbidden` responses for unauthorized callers; added `AgentPrincipal::allows_relative_path` and enforced it in `access_runtime.rs` search filtering.
+- **Sticky timed-grant confirmation summary, host-anchored timers & accessible announcements**: Both desktop and remote approval views now drive countdowns from host server time, keep the selected Muse, tier, and duration visible above scrollable confirmation controls with intact risk descriptions and keyboard focus handling, and separate live status announcements from per-second timer ticks.
+  - Added `src/components/grant-time.tsx` (`useServerTime`, `GrantTime`, `GrantAnnouncements`), added monotonic `run_id` / `revision` snapshot and poll ordering across `use-bridge.ts` and `remote_approval_assets/app.js`, and refreshed remote state on tab resume while retiring stale responses on re-pairing or sign-out.
+
+### Fixes & Security Hardening
+- **Optimistic concurrency for timed grants & atomic token reconciliation**: Grant submissions now verify host `run_id` plus per-target `grant_version` and `grant_id`, returning `409` and requiring fresh consent after token rotation, permission changes, grant replacement, or restart; token updates, disables, rotations, and revocations now reconcile active jobs atomically under one lock.
+  - Added `GrantExpectation`, `*_and_reconcile` token mutation helpers, and single-critical-section admission in `core/exec_runtime.rs`, `core/access_runtime.rs`, `service.rs`, and `core/remote_approval_api.rs`; unified dual-clock expiry scheduling across approvals, sessions, and timed grants.
+- **Cross-platform sandbox recheck & Windows-safe log cleanup**: Fixed sharing-violation edge cases after deleting archived Muse logs on Windows, guarded selective cleanup behind token-store verification while keeping unknown-owner records intact under “Unknown owner”, and ensured runtime sandbox backend launch failures release execution slots immediately before triggering a bounded async recheck.
+  - Explicitly dropped staged handles before unlocking in `core/audit.rs`, used exclusive preflight open on Windows to prevent `STATUS_DELETE_PENDING`, preserved oversized lines, and removed emptied archives; added Windows `WRITE_RESTRICTED` probing and fixed Unix wrapper executability checks and Linux Landlock `ENOLINK` reporting in `core/sandbox/`.
+
 ## [v0.6.4] - 2026-12-12
 
 ### Improvements

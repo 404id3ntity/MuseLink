@@ -9,7 +9,8 @@
   <link rel="stylesheet" href="/approval/app.css" />
 </head>
 <body>
-  <div id="timed-banner" class="timed-banner hidden" role="alert"></div>
+  <div id="timed-banner" class="timed-banner hidden" role="group"></div>
+  <span class="announcement" id="grant-announcement" role="status" aria-atomic="true"></span>
 
   <header class="topbar">
     <div class="topbar-inner">
@@ -181,8 +182,8 @@
   </main>
 
   <!-- Timed Auto-Approve Modal (unified with MuseLink desktop TimedGrantDialog) -->
-  <div id="timed-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="tm-title">
-    <div class="modal-card">
+  <div id="timed-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="tm-title" aria-describedby="tm-risk">
+    <div class="modal-card" tabindex="-1">
       <div class="modal-header">
         <div class="modal-title-row">
           <div class="modal-title-left">
@@ -200,10 +201,11 @@
             </svg>
           </button>
         </div>
-        <p id="tm-lead" class="modal-lead"></p>
+        <p id="tm-lead" class="modal-lead"><span id="tm-target"></span><span id="tm-summary"></span></p>
       </div>
 
       <div class="modal-body">
+        <p class="modal-lead" id="tm-risk"></p>
         <div class="field">
           <div class="field-head-row">
             <span id="tm-token-label" class="field-label"></span>
@@ -212,7 +214,7 @@
               <span id="tm-selected-count" class="muted tiny"></span>
             </div>
           </div>
-          <select id="tm-token-select" class="input select-input"></select>
+          <select id="tm-token-select" aria-labelledby="tm-token-label" class="input select-input"></select>
           <div id="tm-token-checklist" class="check-list-box hidden"></div>
           <p id="tm-full-single-hint" class="muted tiny hidden"></p>
           <p id="tm-overwrite-hint" class="warn-hint tiny hidden"></p>
@@ -308,8 +310,8 @@
   </div>
 
   <!-- Revoke Timed Auto-Approve Modal (multi-select with live running status) -->
-  <div id="revoke-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="rm-title">
-    <div class="modal-card">
+  <div id="revoke-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="rm-title" aria-describedby="rm-lead">
+    <div class="modal-card" tabindex="-1">
       <div class="modal-header">
         <div class="modal-title-row">
           <div class="modal-title-left">

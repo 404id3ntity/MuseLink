@@ -47,15 +47,21 @@ export type LogTokenOption = {
   value: string;
   label: string;
   archived: boolean;
+  unknown: boolean;
 };
 
 export function buildLogTokenOptions(
   agentTokens: AgentTokenView[] | undefined,
   auditEntries: ParsedLog[],
+  trusted: boolean,
+  owners: Record<string, string> = {},
 ): LogTokenOption[] {
   const byKey = new Map<string, { label: string; archived: boolean }>();
   for (const tok of agentTokens ?? []) {
     byKey.set(`id:${tok.id}`, { label: formatTokenLabel(tok), archived: false });
+  }
+  for (const [key, name] of Object.entries(owners)) {
+    if (!byKey.has(key)) byKey.set(key, { label: name || key.slice(3), archived: true });
   }
   for (const entry of auditEntries) {
     const obj = entry.object;
@@ -75,7 +81,8 @@ export function buildLogTokenOptions(
   return Array.from(byKey.entries()).map(([value, item]) => ({
     value,
     label: counts.get(item.label)! > 1 && value.startsWith("id:") ? `${item.label} · ${value.slice(3)}` : item.label,
-    archived: item.archived,
+    archived: item.archived && trusted && value.startsWith("id:"),
+    unknown: item.archived && (!trusted || value.startsWith("name:")),
   }));
 }
 
@@ -89,7 +96,8 @@ export function LogTokenSelectItems({
   currentValue: string;
 }) {
   const { t } = useLanguage();
-  const activeOptions = tokenOptions.filter(opt => !opt.archived);
+  const activeOptions = tokenOptions.filter(opt => !opt.archived && !opt.unknown);
+  const unknownOptions = tokenOptions.filter(opt => opt.unknown);
   const archivedOptions = tokenOptions.filter(opt => opt.archived);
   return (
     <>
@@ -106,6 +114,16 @@ export function LogTokenSelectItems({
           </SelectItem>
         ))}
       </SelectGroup>
+      {unknownOptions.length > 0 ? (
+        <SelectGroup>
+          <SelectLabel>{t("归属不明")}</SelectLabel>
+          {unknownOptions.map(opt => (
+            <SelectItem key={opt.value} value={opt.value}>
+              {opt.label}
+            </SelectItem>
+          ))}
+        </SelectGroup>
+      ) : null}
       {archivedOptions.length > 0 ? (
         <>
           <SelectSeparator />
@@ -324,7 +342,15 @@ function defaultExportFileName(scope: ExportScope, format: ExportFormat, tokenLa
   return `muselink-logs-${scope}${musePart}-${stamp}.${format}`;
 }
 
+type HistorySummary = {
+  errors: Partial<Record<LogKind, string>>;
+  truncated: LogKind[];
+  owners: Record<string, string>;
+};
+type HistoryPreview = { count: number; unsaved: boolean };
+
 type ExportProps = {
+  paused?: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   bridge: BridgeModel;
@@ -341,6 +367,7 @@ export default function LogExportDialog(props: ExportProps) {
 }
 
 function ExportSession({
+  paused,
   open,
   onOpenChange,
   bridge,
@@ -355,6 +382,9 @@ function ExportSession({
   const [truncated, setTruncated] = useState<LogKind[]>([]);
   const [request, setRequest] = useState({ history: false, fresh: false });
   const { history } = request;
+  const [archive, setArchive] = useState<{ id: string; owners: HistorySummary["owners"] } | null>(null);
+  const [preview, setPreview] = useState<(HistoryPreview & { key: string }) | null>(null);
+  const [historyError, setHistoryError] = useState<string | null>(null);
   const [sizeExceeded, setSizeExceeded] = useState(false);
   const [loading, setLoading] = useState(true);
   const [errors, setErrors] = useState<Partial<Record<LogKind, string>>>({});
@@ -384,14 +414,26 @@ function ExportSession({
 
   useEffect(() => {
     let disposed = false;
+    if (history) {
+      const id = crypto.getRandomValues(new Uint32Array(4)).join("-");
+      void invoke<HistorySummary>("open_log_history", { id }).then(data => {
+        if (disposed) return;
+        setArchive({ id, owners: data.owners });
+        setErrors(data.errors);
+        setTruncated(data.truncated);
+      }).catch(error => {
+        if (!disposed) setHistoryError(String(error));
+      }).finally(() => { if (!disposed) setLoading(false); });
+      return () => { disposed = true; void invoke("close_log_history", { id }).catch(() => {}); };
+    }
     const read = async (kind: LogKind) => {
       if (!isTauri()) throw new Error("IPC unavailable");
       const batch = request.fresh
         ? await invoke<LogBatch>("read_export_logs", { kind, history })
         : await invoke<LogBatch>("get_logs", { kind, after: null });
       return {
-        rows: (history ? batch.entries : batch.entries.slice(-logLimit)).map(parseLog),
-        truncated: batch.truncated || (!history && batch.entries.length > logLimit),
+        rows: batch.entries.slice(-logLimit).map(parseLog),
+        truncated: batch.truncated || batch.entries.length > logLimit,
         error: batch.error,
       };
     };
@@ -420,6 +462,9 @@ function ExportSession({
 
   const reload = (includeHistory: boolean) => {
     setSizeExceeded(false);
+    setArchive(null);
+    setPreview(null);
+    setHistoryError(null);
     setRecords({ audit: [], runtime: [] });
     setErrors({});
     setTruncated([]);
@@ -429,9 +474,10 @@ function ExportSession({
     setRequest({ history: includeHistory, fresh: true });
   };
 
+  const storeTrusted = bridge.snapshot?.token_store_state !== "invalid" && !bridge.snapshot?.setup_error;
   const tokenOptions = useMemo(
-    () => buildLogTokenOptions(bridge.snapshot?.agent_tokens, records.audit),
-    [bridge.snapshot?.agent_tokens, records.audit],
+    () => buildLogTokenOptions(bridge.snapshot?.agent_tokens, records.audit, storeTrusted, archive?.owners),
+    [bridge.snapshot?.agent_tokens, records.audit, storeTrusted, archive],
   );
 
   const selectedTokenLabel = useMemo(
@@ -446,7 +492,28 @@ function ExportSession({
   const limitedKinds = requiredKinds.filter(kind => truncated.includes(kind));
   const showTokens = tokenOptions.length > 0 || invalidToken;
   const isQueryPending = exportQuery !== settledQuery;
-  const isMatching = loading || isQueryPending;
+  const filter = useMemo(() => archive ? {
+    id: archive.id,
+    scope: exportScope,
+    token: exportTokenFilter,
+    result: exportResult,
+    query: settledQuery.toLowerCase(),
+    start: timeWindowStartMs(exportWindow, openedAtMs),
+  } : null, [archive, exportScope, exportTokenFilter, exportResult, settledQuery, exportWindow, openedAtMs]);
+  const key = JSON.stringify(filter);
+  useEffect(() => {
+    if (!filter || invalidToken) return;
+    let current = true;
+    void invoke<HistoryPreview>("preview_log_history", { filter }).then(data => {
+      if (current) setPreview({ ...data, key });
+    }).catch(error => {
+      if (!current) return;
+      setArchive(null);
+      setHistoryError(String(error));
+    });
+    return () => { current = false; };
+  }, [filter, invalidToken, key]);
+  const isMatching = loading || isQueryPending || Boolean(filter && !invalidToken && preview?.key !== key);
 
   const base = useMemo(() => exportScope === "all" && exportTokenFilter === "all"
     ? mergeCombinedLogs(records.audit, records.runtime)
@@ -465,10 +532,12 @@ function ExportSession({
     );
   }, [base, loading, invalidToken, exportScope, settledQuery, exportWindow, exportResult, openedAtMs, exportTokenFilter]);
 
-  const hasUnsaved = useMemo(() => exportRows.some(row => !row.record.persisted), [exportRows]);
-  const incomplete = failedKinds.length > 0 || hasUnsaved || (history && limitedKinds.length > 0);
+  const match = filter && preview?.key === key && !invalidToken ? preview : null;
+  const hasUnsaved = match?.unsaved ?? exportRows.some(row => !row.record.persisted);
+  const count = match?.count ?? exportRows.length;
+  const incomplete = Boolean(historyError) || failedKinds.length > 0 || hasUnsaved || (history && limitedKinds.length > 0);
   const runtimeWithMuseSelected = exportScope === "runtime" && exportTokenFilter !== "all";
-  const canExport = !isMatching && !exporting && !runtimeWithMuseSelected && !invalidToken && exportRows.length > 0;
+  const canExport = !isMatching && !exporting && !runtimeWithMuseSelected && !invalidToken && count > 0;
   const retryOnly = incomplete && !canExport && !runtimeWithMuseSelected && !invalidToken;
 
   const previewFileName = useMemo(
@@ -482,36 +551,53 @@ function ExportSession({
     setExportError(null);
     setExporting(true);
     try {
-      const content = formatExportContent(exportRows, exportFormat, exportScope === "all");
-      // Match the native IPC limit before serializing a large history snapshot.
-      if (new Blob([content]).size > 32 * 1024 * 1024) {
+      const content = filter ? undefined : formatExportContent(exportRows, exportFormat, exportScope === "all");
+      // Only recent rows cross IPC. Native history exports check each output chunk.
+      if (content && new Blob([content]).size > 32 * 1024 * 1024) {
         setSizeExceeded(true);
         return;
       }
       const defaultName = defaultExportFileName(exportScope, exportFormat, selectedTokenLabel);
-      const saved = await invoke<string | null>("export_logs", { defaultName, format: exportFormat, content, redactPrivate });
+      const coverage = JSON.stringify({
+        range: history ? "history" : "recent_1000_per_kind",
+        scope: exportScope,
+        failed: failedKinds,
+        truncated: limitedKinds,
+        memory_only: hasUnsaved,
+      });
+      const saved = await invoke<string | null>("export_logs", {
+        defaultName,
+        format: exportFormat,
+        content,
+        filter,
+        coverage,
+        redactPrivate,
+      });
       if (saved) {
         toast.success(
           selectedTokenLabel
-            ? t("已导出 {0} 的 {1} 条日志", selectedTokenLabel, exportRows.length)
-            : t("已导出 {0} 条日志", exportRows.length),
+            ? t("已导出 {0} 的 {1} 条日志", selectedTokenLabel, count)
+            : t("已导出 {0} 条日志", count),
         );
         onOpenChange(false);
       }
     } catch (e) {
-      setExportError(diagnostic(String(e)));
+      if (String(e) === "EXPORT_TOO_LARGE") setSizeExceeded(true);
+      else setExportError(diagnostic(String(e)));
     } finally {
       setExporting(false);
     }
   };
 
-  const readTitle = hasUnsaved && !failedKinds.length
+  const readTitle = hasUnsaved && !failedKinds.length && !historyError
     ? t("部分日志仅保存在内存中")
-    : exportRows.length ? t("部分日志不可用") : t("日志读取不完整");
+    : count ? t("部分日志不可用") : t("日志读取不完整");
   const kindLabel = (kind: LogKind) => kind === "audit" ? t("访问日志") : t("运行日志");
-  const readDetails = failedKinds
-    .map(kind => [kindLabel(kind), diagnostic(errors[kind] ?? "")].filter(Boolean).join(" · "))
-    .join("；");
+  const readDetails = historyError
+    ? diagnostic(historyError)
+    : failedKinds
+      .map(kind => [kindLabel(kind), diagnostic(errors[kind] ?? "")].filter(Boolean).join(" · "))
+      .join("；");
 
   return (
     <Dialog open={open} onOpenChange={next => { if (!exporting) onOpenChange(next); }}>
@@ -665,8 +751,14 @@ function ExportSession({
                   <FieldLabel htmlFor="export-history">{t("包含更早的历史日志")}</FieldLabel>
                   <FieldDescription>
                     {history
-                      ? t("已加载本机保留的全部历史归档（含轮转的旧日志文件）。")
+                      ? loading ? t("正在读取历史归档…")
+                        : !archive ? t("无法读取历史归档，请重试。")
+                        : truncated.length || Object.keys(errors).length ? t("部分历史记录缺失或已截断。")
+                        : t("已加载本机保留的历史归档。")
                       : t("默认仅导出最近 1,000 条；如需排查更早记录，开启后将读取历史归档。")}
+                    {paused ? (
+                      <span className="mt-1 block">{t("沿用当前筛选读取最新日志，包括暂停后新增的记录。")}</span>
+                    ) : null}
                   </FieldDescription>
                 </FieldContent>
                 <Switch id="export-history" checked={history} disabled={exporting} onCheckedChange={reload} />
@@ -715,15 +807,15 @@ function ExportSession({
             <Notice title={readTitle} tone="warning">
               <div className="flex w-full flex-col gap-1.5 text-caption">
                 <p>
-                  {exportRows.length
-                    ? t("可导出符合筛选条件的 {0} 条记录。", exportRows.length)
+                  {count
+                    ? t("可导出符合筛选条件的 {0} 条记录。", count)
                     : t("目前没有可导出的记录。请重试或调整筛选条件。")}
                 </p>
                 <div className="flex flex-wrap gap-x-4 gap-y-1">
                   {requiredKinds.map(kind => (
                     <span key={kind}>
                       {kindLabel(kind)}：
-                      {failedKinds.includes(kind) && !records[kind].length
+                      {historyError || (failedKinds.includes(kind) && (history ? count === 0 : !records[kind].length))
                         ? t("未能读取")
                         : failedKinds.includes(kind) || (history && limitedKinds.includes(kind))
                           ? t("部分可用")
@@ -757,10 +849,10 @@ function ExportSession({
                   <Loader2 className="size-3.5 shrink-0 translate-y-[1px] animate-spin text-muted-foreground" />
                   <span>{t("正在匹配日志…")}</span>
                 </>
-              ) : exportRows.length > 0 ? (
+              ) : count > 0 ? (
                 <>
                   <CheckCircle2 className="size-3.5 shrink-0 translate-y-[1px] text-status-success" />
-                  <span>{t("匹配完成 · 共 {0} 条日志", exportRows.length)}</span>
+                  <span>{t("匹配完成 · 共 {0} 条日志", count)}</span>
                 </>
               ) : (
                 <span className="text-muted-foreground">{t("匹配完成 · 暂无符合条件的日志")}</span>
@@ -799,7 +891,7 @@ function ExportSession({
                 ? t("正在导出…")
                 : isMatching
                   ? t("正在匹配…")
-                  : t("导出 ({0})", exportRows.length)}
+                  : t("导出 ({0})", count)}
             </Button>
           )}
         </DialogFooter>

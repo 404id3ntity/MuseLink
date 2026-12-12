@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useServerTime } from "./grant-time";
 import { Check, Clock, Copy, Folder, Square, Terminal } from "lucide-react";
 import { toast } from "sonner";
 import { useLanguage } from "@/lib/i18n";
@@ -16,17 +17,16 @@ function formatElapsed(ms: number) {
 
 export default function RunningJobsPopover({
   grant,
-  now,
   busy,
   bridge,
 }: {
   grant: TimedGrantView;
-  now: number;
   busy: boolean;
   bridge: BridgeModel;
 }) {
   const { t } = useLanguage();
   const [open, setOpen] = useState(false);
+  const now = useServerTime(bridge.snapshot, open);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 

@@ -6,6 +6,20 @@
 
 ## [Unreleased]
 
+### 개선
+- **네이티브 스트리밍 아카이브 로그 내보내기 및 수집 범위 메타데이터**: 「이전 기록 아카이브 포함」을 켜면 Rust 백엔드에서 보관 로그를 직접 스트리밍 필터링해 파일로 저장하므로 대용량 IPC 메모리 사용을 줄이고, 환경 스냅샷에 수집 범위 메타데이터를 기록합니다. 동기화가 일시 정지된 상태에서도 목록은 고정된 채 최신 일치 로그를 내보낼 수 있습니다.
+  - `log_history.rs`와 `open_log_history` / `preview_log_history` / `close_log_history`를 추가했습니다(단일 패스 메타데이터 색인, 15분 세션 만료, 창 닫힘 시 자동 해제). CSV 이스케이프 전 경로/도메인 마스킹과 Windows OneDrive 바탕화면 등 리파스 폴더를 지원하면서도 심볼릭 링크 덮어쓰기를 차단하는 `handle::write_user_export_file`을 적용했습니다.
+- **로컬 + 네트워크 혼합 검색 커서 페이지네이션 및 하위 폴더 토큰 격리**: 로컬 디스크와 SMB/UNC 네트워크 공유를 함께 검색할 때 커서 페이지네이션을 지원하며 인덱스나 권한 범위가 바뀌면 재조회를 요구합니다. 또한 하위 폴더로 제한된 Muse 토큰이 같은 루트의 다른 형제 폴더를 검색 결과에서 볼 수 없도록 격리했습니다.
+  - `core/search/mixed.rs`와 `SearchIndex` 세대 카운터를 추가해 일회용 커서, 토큰별 커서 할당량, 48 KiB 응답 예산, 미인가 요청의 엄격한 `403 Forbidden` 유지를 구현했습니다. `AgentPrincipal::allows_relative_path`를 추가해 `access_runtime.rs` 검색 필터에서 강제 검증합니다.
+- **시간 제한 권한 확인 요약 상단 고정, 호스트 기준 타이머 및 접근성 알림**: 데스크톱과 원격 승인 페이지의 카운트다운을 호스트 서버 시각 기준으로 통일하고, 좁은 창에서도 선택한 Muse·단계·기간을 확인하며 승인할 수 있도록 상단 요약을 배치했습니다(위험 설명과 키보드 포커스 관리 유지). 매초 타이머 갱신과 상태 변화 알림을 분리해 스크린 리더 간섭을 없앴습니다.
+  - `src/components/grant-time.tsx`(`useServerTime`, `GrantTime`, `GrantAnnouncements`)를 추가하고 `use-bridge.ts` 및 `remote_approval_assets/app.js`에 `run_id` / `revision` 기반 순서 보장, 탭 복귀 시 최신 상태 재조회, 재페어링·로그아웃 시 이전 응답 무효화를 적용했습니다.
+
+### 수정 및 보안 강화
+- **시간 제한 권한 낙관적 동시성 검증 및 토큰 변경 시 원자적 작업 정리**: 권한 승인 제출 시 `run_id`와 대상별 `grant_version` / `grant_id`를 검증해 토큰 교체·권한 변경·덮어쓰기·재시작이 발생하면 `409`를 반환하고 재확인을 요구합니다. 토큰 수정·비활성화·교체·폐기와 관련 실행 작업 중단을 단일 잠금 임계 구역에서 원자적으로 처리합니다.
+  - `core/exec_runtime.rs`, `core/access_runtime.rs`, `service.rs`, `core/remote_approval_api.rs`에 `GrantExpectation`, `*_and_reconcile` 메서드 및 단일 임계 구역 `submit()`을 도입하고, 승인·세션·시간 제한 권한의 이중 시계 만료 및 자동 정리를 통합했습니다.
+- **3개 플랫폼 샌드박스 런타임 재확인 및 Windows 안전 로그 정리**: Windows에서 삭제된 Muse 로그 정리 직후의 공유 위반과 실패 시 잘못된 세대 증가를 수정했으며, 선택 삭제 전 토큰 저장소 검증을 강제하고 `token_id`가 없는 기록은 「소유자 불명」으로 분리해 보존합니다. 명령 실행 중 샌드박스 백엔드 오류가 발생하면 동시 실행 슬롯을 즉시 해제한 뒤 타임아웃이 있는 비동기 재확인을 수행합니다.
+  - `core/audit.rs`에서 잠금 해제 전 임시 핸들 명시적 해제, Windows 배타적 사전 열기로 `STATUS_DELETE_PENDING` 방지, 초대형 로그 줄 보존 및 빈 아카이브 삭제를 구현했습니다. `core/sandbox/`에서 Windows `WRITE_RESTRICTED` 프로브 추가, Unix 래퍼 실행 권한 검사 및 Linux Landlock `ENOLINK` 오보고를 수정했습니다.
+
 ## [v0.6.4] - 2026-12-12
 
 ### 개선

@@ -11,7 +11,7 @@ const projectDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 let browser;
 const assets = new Map();
 const tokens = ["A", "B", "C"].map(id => ({
-  id, note: id, display_name: id, enabled: true, effective_exec: true, token_hint: "test-" + id,
+  id, note: id, display_name: id, enabled: true, effective_exec: true, token_hint: "test-" + id, grant_version: "v1-" + id,
 }));
 const grant = id => ({ token_id: id, token_label: id, grant_id: "grant-" + id, tier: "sandbox",
   expires_at_ms: Date.now() + 600000, running_jobs: 0, active_sessions: 0 });
@@ -59,6 +59,7 @@ async function setup(t, remote = false, patch = {}) {
     timed_grants: [], tokens, ...patch };
   if (remote) {
     await page.addInitScript(initial => {
+      if (initial.language) localStorage.setItem("ml_approval_lang", initial.language);
       window.calls = [];
       window.fetch = async (path, options) => {
         if (path.includes("/poll?")) return new Promise(resolve => {
@@ -180,7 +181,7 @@ for (const remote of [false, true]) {
   });
 
   test(surface + " submits only confirmed valid inputs after refresh", async t => {
-    const { page, update, calls } = await setup(t, remote);
+    const { page, update, calls } = await setup(t, remote, { run_id: "confirmed" });
     await page.locator(remote ? "#timed-switch" : "#auto-exec-switch").click();
     const ack = page.locator(remote ? "#tm-ack-checkbox" : '[role="dialog"] input[type=checkbox]:not([name])');
     const confirm = remote ? page.locator("#tm-confirm-btn") : page.getByRole("dialog").getByRole("button", { name: /^确认/ });
@@ -194,6 +195,7 @@ for (const remote of [false, true]) {
     await confirm.click();
     const [{ args }] = await calls();
     assert.deepEqual(remote ? args.token_ids : args.tokenIds, ["A"]);
+    assert.deepEqual(args.expected, { run_id: "confirmed", targets: { A: { grant_version: "v1-A", grant_id: null } } });
     assert.equal(remote ? args.duration_sec : args.durationSec, 3600);
   });
 
@@ -447,6 +449,7 @@ test("late data is ignored and local history is opt-in, filterable and reversibl
   await show({ entries: [log(1)], truncated: true, error: null });
   await page.locator("#export-history").click();
   await notice.getByText(/部分可用/).waitFor();
+  await page.getByText("部分历史记录缺失或已截断。").waitFor();
 });
 
 test("large history can be narrowed after the size notice without submitting oversized content", async t => {
@@ -468,7 +471,8 @@ test("large history can be narrowed after the size notice without submitting ove
   await button("导出 (1)").click();
   const [exported] = await calls();
   assert.equal(exported.args.format, "csv");
-  assert.match(exported.args.content, /only-this-entry/);
+  assert.equal(exported.args.filter.query, "only-this-entry");
+  assert.equal(exported.args.content, undefined);
 });
 
 test("missing Muse requires explicit reselection and legacy names cannot match IDs", async t => {
@@ -561,3 +565,346 @@ for (const range of ["最近 5 分钟", "今天"]) {
     assert.match(await rows.innerText(), /current/);
   });
 }
+
+test("desktop orders events, initial extras, overlapping pulls and restarted services", async t => {
+  const { page } = await setup(t, false, { view: "bridge" });
+  const state = (revision, run_id = "a") => ({ run_id, revision, profile: "development", exec_enabled: revision === 1 });
+  const event = data => page.evaluate(row => window.snapshotEvent(row), data);
+  const pull = async (data, index = 0) => {
+    await page.waitForFunction(i => pendingSnapshots.length > i, index);
+    await page.evaluate(([row, i]) => pendingSnapshots.splice(i, 1)[0](row), [data, index]);
+  };
+  const snapshot = async () => JSON.parse(await page.locator("#bridge").textContent());
+  await page.waitForFunction(() => pendingSnapshots.length);
+  await event(state(3));
+  await pull({ ...state(1), platform: "macos", autostart: true });
+  await page.waitForFunction(() => document.body.textContent.includes("macos"));
+  assert.equal((await snapshot()).exec_enabled, false);
+  await page.evaluate(() => { refreshState(); refreshState(); });
+  await pull({ ...state(6), platform: "windows" }, 1);
+  await pull(state(4));
+  await event(state(5));
+  await page.waitForFunction(() => document.body.textContent.includes("windows"));
+  assert.equal((await snapshot()).revision, 6);
+  await event(state(0, "b"));
+  await event(state(9));
+  await page.waitForFunction(() => JSON.parse(document.querySelector("#bridge").textContent).run_id === "b");
+  assert.equal((await snapshot()).revision, 0);
+});
+
+test("remote revoke wins over late poll, equal sequence can refresh and restart resets it", async t => {
+  const { page, update } = await setup(t, true, { run_id: "a", timed_grants: [grant("A")] });
+  await page.evaluate(() => {
+    const original = window.fetch;
+    window.fetch = (path, opt) => opt?.method === "POST"
+      ? Promise.resolve(Response.json({ state: { authenticated: true, run_id: "a", seq: 12, host_name: "new", timed_grants: [], tokens: [] }, outcome: { revoked_grants: 1 } }))
+      : original(path, opt);
+  });
+  await page.locator("#timed-list .btn-ghost").first().click();
+  const host = page.locator("#host-label");
+  await host.getByText(/new/).waitFor();
+  await update({ seq: 11, host_name: "old" });
+  assert.equal(await page.locator("#timed-list .btn-ghost").count(), 0);
+  await update({ seq: 12, revision: 3, host_name: "equal", timed_grants: [] });
+  await update({ seq: 12, revision: 2, host_name: "earlier capture", timed_grants: [grant("A")] });
+  assert.equal(await page.locator("#timed-list .btn-ghost").count(), 0);
+  assert.match(await host.innerText(), /equal/);
+  await update({ run_id: "b", seq: 0, host_name: "restart" });
+  await update({ run_id: "a", seq: 14, host_name: "old" });
+  assert.match(await host.innerText(), /restart/);
+});
+
+test("unresolved names and unknown stores do not offer selective cleanup", async t => {
+  const { page, update } = await setup(t, false, { view: "logs" });
+  await page.waitForFunction(() => window.reads.length >= 2);
+  await page.evaluate(rows => rows.forEach(window.emitLog), [log(1, null), log(2, "deleted")]);
+  await page.locator("#log-token").click();
+  await page.getByText("归属不明", { exact: true }).waitFor();
+  await page.getByRole("option", { name: "A", exact: true }).click();
+  await page.getByText(/无法确认这些记录/).waitFor();
+  assert.equal(await page.getByText("前往清除日志").count(), 0);
+  await choose(page, "#log-token", "A · deleted");
+  await page.getByText("前往清除日志").click();
+  await update({ token_store_state: "invalid" });
+  assert(await page.locator('input[value="deleted_muses"]').isDisabled());
+  assert(await page.getByRole("dialog").getByRole("button", { name: "清除日志", exact: true }).isDisabled());
+});
+
+for (const remote of [false, true]) {
+  const surface = remote ? "remote" : "desktop";
+  for (const [language, full] of Object.entries({ "zh-CN": "完全放行", en: "Full Access", ja: "完全許可", ko: "전체 허용" })) {
+    test(surface + " keeps the selected grant visible at confirmation in " + language, async t => {
+      const { page } = await setup(t, remote, { language });
+      const size = remote ? { width: 390, height: 690 } : { width: 480, height: 400 };
+      await page.setViewportSize(size);
+      const trigger = page.locator(remote ? "#timed-switch" : "#auto-exec-switch");
+      await trigger.press("Space");
+      const dialog = page.getByRole("dialog");
+      await dialog.waitFor();
+      const choices = page.locator(remote ? '[name="tm-token-choice"]' : '[name="timed-grant-token"]');
+      await choices.first().press("Space");
+      await choices.nth(1).press("Space");
+      await (remote ? page.locator("#tm-tier-full") : dialog.getByRole("button", { name: full, exact: true })).click();
+      const body = page.locator(remote ? "#timed-modal-backdrop .modal-body" : '[data-slot="dialog-content"] > .overflow-y-auto');
+      await body.evaluate(el => { el.scrollTop = el.scrollHeight; });
+      const ack = page.locator(remote ? "#tm-ack-checkbox" : '[role="dialog"] input[type=checkbox]:not([name])');
+      await ack.press("Space");
+      assert(await ack.isChecked());
+      const summary = page.locator(remote ? "#tm-lead" : '[data-slot="grant-summary"]');
+      const label = await summary.innerText();
+      assert(label.includes("B") && label.includes(full) && label.includes("30"), label);
+      for (const target of [summary, ack, page.locator(remote ? "#tm-confirm-btn" : '[data-slot="dialog-footer"] button').last()]) {
+        const box = await target.boundingBox();
+        assert(box && box.y >= 0 && box.y + box.height <= size.height && box.x >= 0 && box.x + box.width <= size.width);
+      }
+      if (process.env.MUSE_QA_SHOTS) await page.screenshot({ path: resolve(process.env.MUSE_QA_SHOTS, surface + "-" + language + ".png") });
+      await page.keyboard.press("Escape");
+      await dialog.waitFor({ state: "hidden" });
+    });
+  }
+  test(surface + " single Muse select has a name and a keyboard target", async t => {
+    const { page } = await setup(t, remote, { tokens: [tokens[0]] });
+    await page.locator(remote ? "#timed-switch" : "#auto-exec-switch").click();
+    const select = page.getByRole("dialog").getByRole("combobox", { name: /Muse/ });
+    await select.focus();
+    assert(await select.evaluate(el => el === document.activeElement));
+  });
+}
+
+test("paused list stays frozen while the export includes later matches", async t => {
+  const { page } = await setup(t, false, { view: "logs" });
+  await page.waitForFunction(() => window.reads.length >= 2);
+  const add = row => page.evaluate(entry => {
+    window.batches.audit.push(entry);
+    window.emitLog(entry);
+  }, row);
+  await add(log(1));
+  await page.locator(".log-row").first().waitFor();
+  await page.getByRole("button", { name: "暂停同步" }).click();
+  await add(log(2));
+  await page.getByRole("button", { name: "继续同步 (1)" }).waitFor();
+  assert.equal(await page.locator(".log-row").count(), 1);
+  await page.getByRole("button", { name: "导出日志", exact: true }).click();
+  await page.getByText(/匹配完成 · 共 2 条/).waitFor();
+  await page.getByText(/包括暂停后新增的记录/).waitFor();
+});
+
+test("remote countdown uses host time and never puts the timer in a live alert", async t => {
+  const { page } = await setup(t, true, {
+    server_now_ms: 1000, timed_grants: [{ ...grant("A"), expires_at_ms: 601000 }],
+  });
+  const timer = page.locator(".banner-timer");
+  await timer.waitFor();
+  assert.match(await timer.innerText(), /09:59|10:00/);
+  assert(!(await timer.evaluate(el => !!el.closest('[role="alert"],[aria-live="polite"]'))));
+  await page.locator("#timed-banner button").focus();
+});
+
+test("remote authentication loss invalidates a deferred command response", async t => {
+  const { page } = await setup(t, true, { timed_grants: [grant("A")] });
+  await page.waitForFunction(() => !!window.poll);
+  await page.evaluate(() => {
+    const original = window.fetch;
+    window.fetch = (path, opt) => opt?.method === "POST" ? new Promise(resolve => {
+      window.finish = () => resolve(Response.json({ state: { authenticated: true, seq: 99, tokens: [], host_name: "stale" } }));
+    }) : original(path, opt);
+  });
+  await page.locator("#timed-list .btn-ghost").first().click();
+  await page.evaluate(() => window.poll({ authenticated: false }));
+  await page.locator("#pair-view").waitFor();
+  await page.evaluate(() => window.finish());
+  assert(await page.locator("#console-view").isHidden());
+});
+
+test("a store that becomes unreadable while running blocks selective cleanup", async t => {
+  const { page, update } = await setup(t, false, { view: "logs" });
+  await page.evaluate(() => { window.unreadableStore = true; });
+  await update({ clearOpen: true, clearDefaultScope: "deleted_muses" });
+  const dialog = page.getByRole("dialog");
+  await dialog.getByText("无法核实令牌列表，暂不能按 Muse 清理。").waitFor();
+  assert(await dialog.locator('input[value="deleted_muses"]').isDisabled());
+  assert(await dialog.getByRole("button", { name: "清除日志", exact: true }).isDisabled());
+  assert(!(await dialog.locator('input[value="all"]').isChecked()));
+});
+
+test("remote resume requests a fresh state and a new pairing retires old polls", async t => {
+  const { page } = await setup(t, true, { run_id: "a", seq: 42, host_name: "before" });
+  await page.waitForFunction(() => !!window.poll);
+  await page.evaluate(() => {
+    const original = window.fetch;
+    window.fetch = (path, opt) => {
+      if (path.endsWith("/pair")) return Promise.resolve(Response.json({
+        authenticated: true, run_id: "a", seq: 1, host_name: "paired", tokens: [],
+      }));
+      if (path.includes("/poll?")) window.pollPath = path;
+      return original(path, opt);
+    };
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  assert.match(await page.evaluate(() => window.pollPath), /since=0&/);
+  await page.evaluate(() => { window.oldPoll = window.poll; });
+  await page.locator("#logout-btn").click();
+  await page.locator("#pair-code-input").fill("AAAABBBBCCCC");
+  await page.locator("#pair-submit-btn").click();
+  const host = page.locator("#host-label");
+  await host.getByText(/paired/).waitFor();
+  await page.evaluate(() => window.oldPoll({ authenticated: true, run_id: "a", seq: 43, host_name: "old" }));
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)));
+  assert.match(await host.innerText(), /paired/);
+});
+
+test("clearing logs discards buffered events, frozen rows and late delivery", async t => {
+  const { page } = await setup(t, false, { view: "logs" });
+  await page.waitForFunction(() => window.reads.length >= 2);
+  await page.evaluate(row => window.emitLog(row), log(1));
+  await page.locator(".log-row").first().waitFor();
+  await page.getByRole("button", { name: "暂停同步" }).click();
+  await page.evaluate(([old, kept]) => {
+    window.emitLog(old);
+    window.batches.audit = { entries: [kept], gap: false, last_seq: 4, error: null };
+    window.emitClear();
+  }, [log(2), log(4, "A", 200, "retained")]);
+  const rows = page.locator(".log-row");
+  await rows.filter({ hasText: "retained" }).waitFor();
+  await page.evaluate(([old, current]) => {
+    window.emitLog(old);
+    window.emitLog(current);
+  }, [log(2), log(5, "A", 200, "later")]);
+  await rows.filter({ hasText: "later" }).waitFor();
+  assert.equal(await rows.count(), 2);
+  assert.equal(await rows.filter({ hasText: "needle" }).count(), 0);
+});
+
+test("desktop announces grant transitions once despite host clock skew and timer ticks", async t => {
+  const { page } = await setup(t, false, { view: "timer" });
+  const tick = (time, active = true) => page.evaluate(([server_now_ms, timed_grants]) => {
+    window.renderQA({ server_now_ms, timed_grants, received_at: Date.now(), received_tick: performance.now() });
+  }, [time, active ? [{ ...grant("A"), expires_at_ms: 601000 }] : []]);
+  await tick(1000);
+  const timer = page.getByRole("timer");
+  const status = page.getByRole("status");
+  assert.match(await timer.textContent(), /09:59|10:00/);
+  assert.equal(await timer.getAttribute("aria-live"), "off");
+  assert.match(await status.textContent(), /授权已生效/);
+  await status.evaluate(el => {
+    window.changes = [];
+    new MutationObserver(() => window.changes.push(el.textContent)).observe(el, {
+      childList: true, characterData: true, subtree: true,
+    });
+  });
+  await tick(2000);
+  await tick(542000);
+  await tick(543000);
+  await tick(544000, false);
+  const changes = await page.evaluate(() => window.changes);
+  assert.equal(changes.length, 2);
+  assert.match(changes[0], /授权将在一分钟内结束/);
+  assert.match(changes[1], /授权已结束/);
+});
+
+for (const remote of [false, true]) {
+  const surface = remote ? "remote" : "desktop";
+  test(surface + " drops stale consent on rotation, renewal and restart", async t => {
+    const { page, update } = await setup(t, remote, { run_id: "original" });
+    await page.locator(remote ? "#timed-switch" : "#auto-exec-switch").click();
+    const ack = page.locator(remote ? "#tm-ack-checkbox" : '[role="dialog"] input[type=checkbox]:not([name])');
+    const confirm = remote ? page.locator("#tm-confirm-btn") : page.getByRole("dialog").getByRole("button", { name: /^确认/ });
+    await ack.check();
+    // Changing an unrelated token must not disrupt the current confirmation.
+    const rotated = tokens.map(tok => ({ ...tok, token_hint: "new-" + tok.id, grant_version: "v2-" + tok.id }));
+    await update({ tokens: [tokens[0], ...rotated.slice(1)] });
+    assert(await ack.isChecked());
+    await update({ tokens: rotated });
+    assert(!(await ack.isChecked()), "a rotated credential needs fresh confirmation");
+    assert(await confirm.isDisabled());
+    await ack.check();
+    await update({ tokens: rotated.map(tok => ({ ...tok, grant_version: "v3-" + tok.id })) });
+    assert(!(await ack.isChecked()), "a permission change needs fresh confirmation");
+    await ack.check();
+    await update({ timed_grants: [grant("A")] });
+    assert(!(await ack.isChecked()), "the new grant would now be overwritten");
+    await ack.check();
+    await update({ timed_grants: [{ ...grant("A"), running_jobs: 1 }] });
+    assert(await ack.isChecked());
+    await update({ timed_grants: [{ ...grant("A"), grant_id: "replacement" }] });
+    assert(!(await ack.isChecked()));
+    await ack.check();
+    await update({ run_id: "second", seq: 0 });
+    assert(await ack.isHidden() || !(await ack.isChecked()));
+  });
+}
+
+test("a conflicting grant response requires fresh consent and never retries the grant", async t => {
+  const { page } = await setup(t, true, { run_id: "host" });
+  await page.evaluate(() => {
+    const original = window.fetch;
+    window.attempts = 0;
+    window.fetch = (path, options) => {
+      if (path.endsWith("/timed-grants") && options?.method === "POST") {
+        window.attempts++;
+        return Promise.resolve(Response.json({ error: "grant_changed" }, { status: 409 }));
+      }
+      return original(path, options);
+    };
+  });
+  await page.locator("#timed-switch").click();
+  const ack = page.locator("#tm-ack-checkbox");
+  const confirm = page.locator("#tm-confirm-btn");
+  await ack.check();
+  await confirm.click();
+  await page.locator("#tm-error").waitFor({ state: "visible" });
+  assert.match(await page.locator("#tm-error").textContent(), /重新确认/);
+  assert(!(await ack.isChecked()));
+  assert(await confirm.isDisabled());
+  assert.equal(await page.evaluate(() => window.attempts), 1);
+});
+
+test("remote modal traps Shift+Tab on open and restores focus to trigger on Escape", async t => {
+  const { page } = await setup(t, true, { run_id: "focus" });
+  const trigger = page.locator("#timed-switch");
+  await trigger.focus();
+  await trigger.press("Space");
+  const modal = page.locator("#timed-modal-backdrop");
+  await modal.waitFor({ state: "visible" });
+  // Shift+Tab immediately after modal container focus must stay inside modal (not escape behind it).
+  await page.keyboard.press("Shift+Tab");
+  assert(await modal.evaluate(el => el.contains(document.activeElement)));
+  // Tab from the last stop wraps cleanly to the first stop inside the modal.
+  await page.keyboard.press("Tab");
+  assert(await modal.evaluate(el => el.contains(document.activeElement)));
+  await page.keyboard.press("Escape");
+  await modal.waitFor({ state: "hidden" });
+  assert(await trigger.evaluate(el => el === document.activeElement));
+});
+
+test("clear logs allows missing empty store without flashing errors and keeps full clear usable when invalid", async t => {
+  const { page, update, calls } = await setup(t, false, { view: "logs", token_store_state: "missing", tokens: [] });
+  await page.evaluate(() => { window.deferCanPrune = true; });
+  await update({ clearOpen: true, clearDefaultScope: "deleted_muses" });
+  const dialog = page.getByRole("dialog");
+  await dialog.waitFor();
+  // While can_prune_audit is still in flight, must NOT flash the untrusted error copy.
+  assert.equal(await dialog.getByText("无法核实令牌列表，暂不能按 Muse 清理。").count(), 0);
+  await page.evaluate(() => window.resolveCanPrune(true));
+  await page.waitForFunction(() => !document.querySelector('input[value="deleted_muses"]').disabled);
+  await dialog.getByRole("button", { name: "清除日志", exact: true }).click();
+  assert.deepEqual((await calls()).at(-1), { command: "clear_logs", args: { scope: "deleted_muses" } });
+
+  // When token_store_state becomes invalid, selective cleanup is blocked but clearing all logs remains usable.
+  await page.evaluate(() => { window.deferCanPrune = false; });
+  await update({ token_store_state: "invalid", clearOpen: true, clearDefaultScope: "deleted_muses" });
+  await dialog.getByText("无法核实令牌列表，暂不能按 Muse 清理。").waitFor();
+  assert(await dialog.getByRole("button", { name: "清除日志", exact: true }).isDisabled());
+  await dialog.locator('input[value="all"]').click();
+  assert(!(await dialog.getByRole("button", { name: "清除日志", exact: true }).isDisabled()));
+});
+
+test("history archive failure renders a single diagnostic message without duplicating across log kinds", async t => {
+  const { page, show, notice } = await exportFixture(t);
+  await show([], []);
+  await page.evaluate(() => { window.rejectOpenHistory = "archive snapshot failed"; });
+  await page.locator("#export-history").click();
+  await notice.waitFor();
+  const text = await notice.innerText();
+  assert.equal((text.match(/archive snapshot failed/g) ?? []).length, 1, text);
+});
