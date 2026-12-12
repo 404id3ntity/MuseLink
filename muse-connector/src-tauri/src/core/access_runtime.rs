@@ -76,6 +76,7 @@ struct ActiveAccess {
     preserve_legacy_read_only: bool,
     tokens: Vec<LoadedAgentToken>,
     tokens_version: u64,
+    store_state: &'static str,
     blocked: bool,
     cancel: Arc<AtomicBool>,
 }
@@ -136,6 +137,7 @@ pub(crate) struct AccessRuntime {
     load_warnings: Mutex<Vec<String>>,
     index: Arc<SearchIndex>,
     scoped_indexes: Mutex<VecDeque<(PathBuf, Arc<SearchIndex>)>>,
+    mixed_pages: super::search::mixed::Pages,
     scoped_cache: PathBuf,
     index_home: PathBuf,
     index_phase: RwLock<IndexPhase>,
@@ -190,6 +192,7 @@ impl AccessRuntime {
         let cache_path = profile.home.join("file-name-index.json");
         let agent_tokens_path = profile.home.join(AGENT_TOKENS_FILE);
         let legacy_agent_token_path = profile.home.join(LEGACY_AGENT_TOKEN_FILE);
+        let mut store_missing = false;
         let (tokens, migrated_legacy_secret, credential_error) = match agent_tokens::load_store(
             &agent_tokens_path,
         ) {
@@ -219,7 +222,10 @@ impl AccessRuntime {
                                 ),
                             }
                     }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => (Vec::new(), None, None),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        store_missing = true;
+                        (Vec::new(), None, None)
+                    }
                     Err(_) => (
                         Vec::new(),
                         None,
@@ -337,6 +343,13 @@ impl AccessRuntime {
                 )),
             ),
         };
+        let store_state = if credential_error.is_some() {
+            "invalid"
+        } else if store_missing {
+            "missing"
+        } else {
+            "loaded"
+        };
         let error = error.or(credential_error);
         let initial_version = if tokens.is_empty() { 0 } else { 1 };
         (
@@ -352,6 +365,7 @@ impl AccessRuntime {
                     preserve_legacy_read_only,
                     tokens,
                     tokens_version: initial_version,
+                    store_state,
                     blocked: error.is_some(),
                     cancel: Arc::new(AtomicBool::new(false)),
                 }),
@@ -363,6 +377,7 @@ impl AccessRuntime {
                 load_warnings: Mutex::new(load_warnings),
                 index: Arc::new(SearchIndex::new(cache_path)),
                 scoped_indexes: Mutex::new(VecDeque::new()),
+                mixed_pages: super::search::mixed::Pages::default(),
                 scoped_cache: profile.home.join("search-indexes"),
                 index_home: profile.home.clone(),
                 index_phase: RwLock::new(match std::fs::read(profile.home.join(INDEX_MARKER)) {
@@ -430,6 +445,135 @@ impl AccessRuntime {
         &self.agent_tokens_path
     }
 
+    pub(crate) fn token_store_state(&self) -> &'static str {
+        self.active.read().unwrap().store_state
+    }
+
+    /// Snapshot the active token store metadata without holding `active` across disk I/O,
+    /// then verify the on-disk token file matches memory.
+    ///
+    /// - `"invalid"` or `blocked`: always fail closed (`false`).
+    /// - `"loaded"`: disk store must load cleanly and match in-memory token IDs/digests/scopes/roots.
+    /// - `"missing"` with zero active tokens (fresh install or v0.6.4 upgrade after revoking all tokens):
+    ///   allowed only if the on-disk file is still genuinely `NotFound` (not corrupt or replaced).
+    fn verify_token_store_snapshot(
+        &self,
+        store_state: &'static str,
+        blocked: bool,
+        expected: &[(
+            String,
+            [u8; 32],
+            bool,
+            agent_tokens::AgentTokenScopes,
+            Option<BTreeSet<String>>,
+        )],
+    ) -> bool {
+        if blocked || store_state == "invalid" {
+            return false;
+        }
+        match agent_tokens::load_store(&self.agent_tokens_path) {
+            Ok(disk) => {
+                store_state == "loaded"
+                    && disk.len() == expected.len()
+                    && disk
+                        .iter()
+                        .zip(expected)
+                        .all(|(a, (id, digest, enabled, scopes, roots))| {
+                            &a.record.id == id
+                                && &a.digest == digest
+                                && a.record.enabled == *enabled
+                                && a.record.scopes == *scopes
+                                && &a.record.roots == roots
+                        })
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                store_state == "missing" && expected.is_empty()
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn capture_token_store_verification(
+        &self,
+    ) -> (
+        &'static str,
+        bool,
+        u64,
+        Arc<AtomicBool>,
+        Vec<(
+            String,
+            [u8; 32],
+            bool,
+            agent_tokens::AgentTokenScopes,
+            Option<BTreeSet<String>>,
+        )>,
+    ) {
+        let active = self.active.read().unwrap();
+        let expected = active
+            .tokens
+            .iter()
+            .map(|t| {
+                (
+                    t.record.id.clone(),
+                    t.digest,
+                    t.record.enabled,
+                    t.record.scopes,
+                    t.record.roots.clone(),
+                )
+            })
+            .collect();
+        (
+            active.store_state,
+            active.blocked,
+            active.tokens_version,
+            active.cancel.clone(),
+            expected,
+        )
+    }
+
+    pub(crate) fn can_prune_audit(&self) -> bool {
+        let (store_state, blocked, _, _, expected) = self.capture_token_store_verification();
+        self.verify_token_store_snapshot(store_state, blocked, &expected)
+    }
+
+    pub(crate) fn prune_audit(&self, audit: &super::audit::Audit) -> Result<usize, String> {
+        self.prune_audit_checked(audit, || {})
+    }
+
+    fn prune_audit_checked(
+        &self,
+        audit: &super::audit::Audit,
+        before_commit: impl FnOnce(),
+    ) -> Result<usize, String> {
+        let unavailable = || {
+            crate::profile::msg(
+                "无法核实令牌列表或权限已变化，请刷新后重试。",
+                "Could not verify tokens or permissions changed. Refresh and retry.",
+                "トークンを確認できないか、権限が変更されました。更新して再試行してください。",
+                "토큰을 확인할 수 없거나 권한이 변경되었습니다. 새로 고침 후 다시 시도하세요.",
+            )
+        };
+        let (store_state, blocked, version, cancel, expected) =
+            self.capture_token_store_verification();
+        if !self.verify_token_store_snapshot(store_state, blocked, &expected) {
+            return Err(unavailable());
+        }
+        let ids: std::collections::HashSet<String> =
+            expected.iter().map(|(id, ..)| id.clone()).collect();
+        audit.prune_deleted_muse_entries(&ids, || {
+            before_commit();
+            let (cur_state, cur_blocked, cur_version, _, cur_expected) =
+                self.capture_token_store_verification();
+            if cancel.load(Ordering::Acquire)
+                || cur_version != version
+                || !self.verify_token_store_snapshot(cur_state, cur_blocked, &cur_expected)
+            {
+                return Err(unavailable());
+            }
+            Ok(())
+        })
+    }
+
     pub(crate) fn agent_token_version(&self) -> Option<String> {
         let active = self.active.read().unwrap();
         if active.tokens.is_empty() {
@@ -493,7 +637,29 @@ impl AccessRuntime {
             .lock()
             .unwrap()
             .contains_key(&record.id);
+        // Opaque per-target fingerprint for timed-grant confirmations. Changes to
+        // credentials, label/note, or local executable roots require fresh consent,
+        // while last_used_at and unrelated tokens do not disturb it.
+        use sha2::{Digest, Sha256};
+        static GRANT_SALT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let mut version = Sha256::new();
+        version.update(GRANT_SALT.get_or_init(super::token::generate).as_bytes());
+        let mut push_field = |bytes: &[u8]| {
+            version.update((bytes.len() as u64).to_le_bytes());
+            version.update(bytes);
+        };
+        push_field(record.id.as_bytes());
+        push_field(record.token_hash.as_bytes());
+        push_field(record.muse_name.as_deref().unwrap_or_default().as_bytes());
+        push_field(record.note.as_bytes());
+        for (alias, path) in &write_roots {
+            if !super::access::is_network_path(path) && read_roots.get(alias) == Some(path) {
+                push_field(alias.as_bytes());
+                push_field(path.as_os_str().as_encoded_bytes());
+            }
+        }
         AgentTokenView {
+            grant_version: format!("{:x}", version.finalize()),
             id: record.id.clone(),
             muse_name: record.muse_name.clone(),
             previous_muse_name: record.previous_muse_name.clone(),
@@ -699,6 +865,7 @@ impl AccessRuntime {
             .unwrap()
             .insert(record.id.clone(), secret.clone());
         active.tokens = next;
+        active.store_state = "loaded";
         active.tokens_version = active.tokens_version.wrapping_add(1);
         let view = self.build_token_view(active.policy.as_ref(), &record, global_exec_enabled);
         Ok(IssuedAgentToken {
@@ -707,11 +874,12 @@ impl AccessRuntime {
         })
     }
 
-    pub(crate) fn update_agent_token(
+    pub(crate) fn update_agent_token_and_reconcile(
         &self,
         id: &str,
         update: AgentTokenUpdate,
         global_exec_enabled: bool,
+        on_committed: impl FnOnce(),
     ) -> Result<AgentTokenView, String> {
         let note = agent_tokens::sanitize_note(&update.note)?;
         let roots = agent_tokens::sanitize_roots(update.roots)?;
@@ -724,116 +892,146 @@ impl AccessRuntime {
             ));
         }
         let _requests = self.legacy_requests.write().unwrap();
-        let mut active = self.active.write().unwrap();
-        let mut next = active.tokens.clone();
-        let Some(entry) = next.iter_mut().find(|item| item.record.id == id) else {
-            return Err(crate::profile::msg(
-                "未找到指定的 Muse 专用令牌",
-                "The specified Muse token was not found",
-                "指定された Muse トークンが見つかりませんでした",
-                "지정한 Muse 토큰을 찾을 수 없습니다",
-            ));
+        let view = {
+            let mut active = self.active.write().unwrap();
+            let mut next = active.tokens.clone();
+            let Some(entry) = next.iter_mut().find(|item| item.record.id == id) else {
+                return Err(crate::profile::msg(
+                    "未找到指定的 Muse 专用令牌",
+                    "The specified Muse token was not found",
+                    "指定された Muse トークンが見つかりませんでした",
+                    "지정한 Muse 토큰을 찾을 수 없습니다",
+                ));
+            };
+            let search_affected = entry.record.enabled != update.enabled
+                || entry.record.scopes.search != update.scopes.search
+                || entry.record.roots != roots;
+            entry.record.note = note;
+            entry.record.enabled = update.enabled;
+            entry.record.scopes = update.scopes;
+            entry.record.roots = roots;
+            let updated_record = entry.record.clone();
+            agent_tokens::save_store(&self.agent_tokens_path, &next)
+                .map_err(|_| crate::profile::msg("无法保存 Agent 令牌配置，原配置仍有效", "Could not save the Agent token configuration; the original configuration is still valid", "エージェントトークンの設定を保存できませんでした。元の設定は引き続き有効です", "에이전트 토큰 구성을 저장할 수 없습니다. 원래 구성은 계속 유효합니다"))?;
+            active.tokens = next;
+            active.store_state = "loaded";
+            active.tokens_version = active.tokens_version.wrapping_add(1);
+            if search_affected {
+                self.invalidate_search(&mut active);
+            }
+            self.build_token_view(active.policy.as_ref(), &updated_record, global_exec_enabled)
         };
-        let search_affected = entry.record.enabled != update.enabled
-            || entry.record.scopes.search != update.scopes.search
-            || entry.record.roots != roots;
-        entry.record.note = note;
-        entry.record.enabled = update.enabled;
-        entry.record.scopes = update.scopes;
-        entry.record.roots = roots;
-        let updated_record = entry.record.clone();
-        agent_tokens::save_store(&self.agent_tokens_path, &next)
-            .map_err(|_| crate::profile::msg("无法保存 Agent 令牌配置，原配置仍有效", "Could not save the Agent token configuration; the original configuration is still valid", "エージェントトークンの設定を保存できませんでした。元の設定は引き続き有効です", "에이전트 토큰 구성을 저장할 수 없습니다. 원래 구성은 계속 유효합니다"))?;
-        active.tokens = next;
-        active.tokens_version = active.tokens_version.wrapping_add(1);
-        if search_affected {
-            self.invalidate_search(&mut active);
-        }
-        Ok(self.build_token_view(active.policy.as_ref(), &updated_record, global_exec_enabled))
+        on_committed();
+        Ok(view)
     }
 
     /// L1 紧急停用单个 Muse 专用令牌（不修改其目录或能力范围，仅立即设为禁用）。
-    pub(crate) fn disable_agent_token_only(&self, id: &str) -> Result<Option<String>, String> {
+    pub(crate) fn disable_agent_token_and_reconcile(
+        &self,
+        id: &str,
+        on_committed: impl FnOnce(),
+    ) -> Result<Option<String>, String> {
         let _requests = self.legacy_requests.write().unwrap();
-        let mut active = self.active.write().unwrap();
-        let mut next = active.tokens.clone();
-        let Some(entry) = next.iter_mut().find(|item| item.record.id == id) else {
-            return Err(crate::profile::msg(
-                "未找到指定的 Muse 专用令牌",
-                "The specified Muse token was not found",
-                "指定された Muse トークンが見つかりませんでした",
-                "지정한 Muse 토큰을 찾을 수 없습니다",
-            ));
+        let label = {
+            let mut active = self.active.write().unwrap();
+            let mut next = active.tokens.clone();
+            let Some(entry) = next.iter_mut().find(|item| item.record.id == id) else {
+                return Err(crate::profile::msg(
+                    "未找到指定的 Muse 专用令牌",
+                    "The specified Muse token was not found",
+                    "指定された Muse トークンが見つかりませんでした",
+                    "지정한 Muse 토큰을 찾을 수 없습니다",
+                ));
+            };
+            let label = entry
+                .record
+                .muse_name
+                .clone()
+                .filter(|s| !s.is_empty())
+                .or_else(|| (!entry.record.note.is_empty()).then(|| entry.record.note.clone()))
+                .unwrap_or_else(|| entry.record.id.clone());
+            if !entry.record.enabled {
+                return Ok(None);
+            }
+            entry.record.enabled = false;
+            agent_tokens::save_store(&self.agent_tokens_path, &next).map_err(|_| {
+                crate::profile::msg(
+                    "无法停用该 Muse 专用令牌，原配置仍有效",
+                    "Could not disable this Muse token; the original configuration is still valid",
+                    "この Muse トークンを無効化できませんでした。元の設定は引き続き有効です",
+                    "이 Muse 토큰을 비활성화할 수 없습니다. 원래 구성은 계속 유효합니다",
+                )
+            })?;
+            active.tokens = next;
+            active.store_state = "loaded";
+            active.tokens_version = active.tokens_version.wrapping_add(1);
+            self.invalidate_search(&mut active);
+            label
         };
-        let label = entry
-            .record
-            .muse_name
-            .clone()
-            .filter(|s| !s.is_empty())
-            .or_else(|| (!entry.record.note.is_empty()).then(|| entry.record.note.clone()))
-            .unwrap_or_else(|| entry.record.id.clone());
-        if !entry.record.enabled {
-            return Ok(None);
-        }
-        entry.record.enabled = false;
-        agent_tokens::save_store(&self.agent_tokens_path, &next).map_err(|_| {
-            crate::profile::msg(
-                "无法停用该 Muse 专用令牌，原配置仍有效",
-                "Could not disable this Muse token; the original configuration is still valid",
-                "この Muse トークンを無効化できませんでした。元の設定は引き続き有効です",
-                "이 Muse 토큰을 비활성화할 수 없습니다. 원래 구성은 계속 유효합니다",
-            )
-        })?;
-        active.tokens = next;
-        active.tokens_version = active.tokens_version.wrapping_add(1);
-        self.invalidate_search(&mut active);
+        on_committed();
         Ok(Some(label))
     }
 
+    #[cfg(test)]
     pub(crate) fn rotate_agent_token(
         &self,
         id: &str,
         global_exec_enabled: bool,
         protect: impl FnOnce(&str),
     ) -> Result<IssuedAgentToken, String> {
+        self.rotate_agent_token_and_reconcile(id, global_exec_enabled, protect, || {})
+    }
+
+    pub(crate) fn rotate_agent_token_and_reconcile(
+        &self,
+        id: &str,
+        global_exec_enabled: bool,
+        protect: impl FnOnce(&str),
+        on_committed: impl FnOnce(),
+    ) -> Result<IssuedAgentToken, String> {
         let _requests = self.legacy_requests.write().unwrap();
-        let mut active = self.active.write().unwrap();
-        let mut next = active.tokens.clone();
-        let Some(entry) = next.iter_mut().find(|item| item.record.id == id) else {
-            return Err(crate::profile::msg(
-                "未找到指定的 Muse 专用令牌",
-                "The specified Muse token was not found",
-                "指定された Muse トークンが見つかりませんでした",
-                "지정한 Muse 토큰을 찾을 수 없습니다",
-            ));
+        let issued = {
+            let mut active = self.active.write().unwrap();
+            let mut next = active.tokens.clone();
+            let Some(entry) = next.iter_mut().find(|item| item.record.id == id) else {
+                return Err(crate::profile::msg(
+                    "未找到指定的 Muse 专用令牌",
+                    "The specified Muse token was not found",
+                    "指定された Muse トークンが見つかりませんでした",
+                    "지정한 Muse 토큰을 찾을 수 없습니다",
+                ));
+            };
+            let (secret, token_hash, digest, token_hint) = agent_tokens::generate_secret();
+            entry.record.token_hash = token_hash;
+            entry.record.token_hint = token_hint;
+            entry.digest = digest;
+            let updated_record = entry.record.clone();
+            agent_tokens::save_store(&self.agent_tokens_path, &next).map_err(|_| {
+                crate::profile::msg(
+                    "无法轮换 Agent 令牌，原令牌仍有效",
+                    "Could not rotate the Agent token; the original token is still valid",
+                    "エージェントトークンをローテーションできませんでした。元のトークンは引き続き有効です",
+                    "에이전트 토큰을 교체할 수 없습니다. 원래 토큰은 계속 유효합니다",
+                )
+            })?;
+            protect(&secret);
+            self.pending_secrets
+                .lock()
+                .unwrap()
+                .insert(updated_record.id.clone(), secret.clone());
+            active.tokens = next;
+            active.store_state = "loaded";
+            active.tokens_version = active.tokens_version.wrapping_add(1);
+            self.invalidate_search(&mut active);
+            let view =
+                self.build_token_view(active.policy.as_ref(), &updated_record, global_exec_enabled);
+            IssuedAgentToken {
+                token: view,
+                secret,
+            }
         };
-        let (secret, token_hash, digest, token_hint) = agent_tokens::generate_secret();
-        entry.record.token_hash = token_hash;
-        entry.record.token_hint = token_hint;
-        entry.digest = digest;
-        let updated_record = entry.record.clone();
-        agent_tokens::save_store(&self.agent_tokens_path, &next).map_err(|_| {
-            crate::profile::msg(
-                "无法轮换 Agent 令牌，原令牌仍有效",
-                "Could not rotate the Agent token; the original token is still valid",
-                "エージェントトークンをローテーションできませんでした。元のトークンは引き続き有効です",
-                "에이전트 토큰을 교체할 수 없습니다. 원래 토큰은 계속 유효합니다",
-            )
-        })?;
-        protect(&secret);
-        self.pending_secrets
-            .lock()
-            .unwrap()
-            .insert(updated_record.id.clone(), secret.clone());
-        active.tokens = next;
-        active.tokens_version = active.tokens_version.wrapping_add(1);
-        self.invalidate_search(&mut active);
-        let view =
-            self.build_token_view(active.policy.as_ref(), &updated_record, global_exec_enabled);
-        Ok(IssuedAgentToken {
-            token: view,
-            secret,
-        })
+        on_committed();
+        Ok(issued)
     }
 
     pub(crate) fn pending_agent_token_secret(&self, id: &str) -> Option<String> {
@@ -844,29 +1042,20 @@ impl AccessRuntime {
         self.pending_secrets.lock().unwrap().clear();
     }
 
-    pub(crate) fn revoke_agent_token_by_id(&self, id: &str) -> Result<bool, String> {
+    pub(crate) fn revoke_agent_token_and_reconcile(
+        &self,
+        id: &str,
+        on_committed: impl FnOnce(),
+    ) -> Result<bool, String> {
         let _requests = self.legacy_requests.write().unwrap();
-        let mut active = self.active.write().unwrap();
-        let mut next = active.tokens.clone();
-        let before = next.len();
-        next.retain(|item| item.record.id != id);
-        if next.len() == before {
-            return Ok(false);
-        }
-        if next.is_empty() {
-            match std::fs::remove_file(&self.agent_tokens_path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(_) => {
-                    return Err(crate::profile::msg(
-                        "无法撤销 Agent 令牌，原令牌仍有效",
-                        "Could not revoke the Agent token; the original token is still valid",
-                        "エージェントトークンを取り消せませんでした。元のトークンは引き続き有効です",
-                        "에이전트 토큰을 취소할 수 없습니다. 원래 토큰은 계속 유효합니다",
-                    ));
-                }
+        {
+            let mut active = self.active.write().unwrap();
+            let mut next = active.tokens.clone();
+            let before = next.len();
+            next.retain(|item| item.record.id != id);
+            if next.len() == before {
+                return Ok(false);
             }
-        } else {
             agent_tokens::save_store(&self.agent_tokens_path, &next).map_err(|_| {
                 crate::profile::msg(
                     "无法撤销 Agent 令牌，原令牌仍有效",
@@ -875,33 +1064,45 @@ impl AccessRuntime {
                     "에이전트 토큰을 취소할 수 없습니다. 원래 토큰은 계속 유효합니다",
                 )
             })?;
+            self.pending_secrets.lock().unwrap().remove(id);
+            active.tokens = next;
+            active.store_state = "loaded";
+            active.tokens_version = active.tokens_version.wrapping_add(1);
+            self.invalidate_search(&mut active);
         }
-        self.pending_secrets.lock().unwrap().remove(id);
-        active.tokens = next;
-        active.tokens_version = active.tokens_version.wrapping_add(1);
-        self.invalidate_search(&mut active);
+        on_committed();
         Ok(true)
     }
 
+    #[cfg(test)]
     pub(crate) fn revoke_all_agent_tokens(&self) -> Result<(), String> {
+        self.revoke_all_agent_tokens_and_reconcile(|| {})
+    }
+
+    pub(crate) fn revoke_all_agent_tokens_and_reconcile(
+        &self,
+        on_committed: impl FnOnce(),
+    ) -> Result<(), String> {
         let _requests = self.legacy_requests.write().unwrap();
-        let mut active = self.active.write().unwrap();
-        match std::fs::remove_file(&self.agent_tokens_path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => {
-                return Err(crate::profile::msg(
+        {
+            let mut active = self.active.write().unwrap();
+            agent_tokens::save_store(&self.agent_tokens_path, &[]).map_err(|_| {
+                crate::profile::msg(
                     "无法撤销 Agent 令牌，原令牌仍有效",
                     "Could not revoke the Agent token; the original token is still valid",
                     "エージェントトークンを取り消せませんでした。元のトークンは引き続き有効です",
                     "에이전트 토큰을 취소할 수 없습니다. 원래 토큰은 계속 유효합니다",
-                ));
+                )
+            })?;
+            self.pending_secrets.lock().unwrap().clear();
+            active.tokens.clear();
+            if !active.blocked {
+                active.store_state = "loaded";
             }
+            active.tokens_version = active.tokens_version.wrapping_add(1);
+            self.invalidate_search(&mut active);
         }
-        self.pending_secrets.lock().unwrap().clear();
-        active.tokens.clear();
-        active.tokens_version = active.tokens_version.wrapping_add(1);
-        self.invalidate_search(&mut active);
+        on_committed();
         Ok(())
     }
 
@@ -948,6 +1149,23 @@ impl AccessRuntime {
             previous_name: previous,
             changed: true,
         })
+    }
+
+    // Called under `legacy_requests.read()`. Recomputes only the selected target's
+    // grant version from the same policy snapshot as `effective_exec`.
+    pub(crate) fn principal_for_grant(
+        &self,
+        token_id: &str,
+        version: &str,
+    ) -> Option<AgentPrincipal> {
+        let active = self.active.read().unwrap();
+        let item = active
+            .tokens
+            .iter()
+            .find(|item| item.record.enabled && item.record.id == token_id)?;
+        let view = self.build_token_view(active.policy.as_ref(), &item.record, true);
+        (view.effective_exec && view.grant_version == version)
+            .then(|| AgentPrincipal::from_record(&item.record))
     }
 
     pub(crate) fn principal_by_id(&self, token_id: &str) -> Option<AgentPrincipal> {
@@ -1722,6 +1940,7 @@ impl AccessRuntime {
                 }
                 let result = self.run_index_search(
                     &self.index,
+                    None,
                     &roots,
                     &authorized,
                     &request,
@@ -1770,6 +1989,7 @@ impl AccessRuntime {
         self.stop_search_engine();
         self.index.reset();
         self.scoped_indexes.lock().unwrap().clear();
+        self.mixed_pages.clear();
         let result = super::index_storage::clear(&self.index_home).and_then(|()| {
             super::storage::atomic_write(&self.index_home.join(INDEX_MARKER), b"cleared")
         });
@@ -1873,6 +2093,7 @@ impl AccessRuntime {
     fn invalidate_search(&self, access: &mut ActiveAccess) {
         access.cancel.store(true, Ordering::Release);
         access.cancel = Arc::new(AtomicBool::new(false));
+        self.mixed_pages.clear();
         self.changed_files();
     }
 
@@ -2220,7 +2441,9 @@ impl AccessRuntime {
             let index = self.scoped_index(&roots, index_scope_key);
             let allows = |alias: &str, relative: &str| {
                 !cancel.load(Ordering::Acquire)
-                    && principal.as_ref().is_none_or(|p| p.allows_root(alias))
+                    && principal
+                        .as_ref()
+                        .is_none_or(|p| p.allows_relative_path(alias, relative))
                     && policy
                         .resolve(
                             Operation::Search,
@@ -2234,6 +2457,7 @@ impl AccessRuntime {
             };
             let search_outcome = self.run_index_search(
                 &index,
+                principal.as_ref().map(|p| p.token_id.as_str()),
                 &roots,
                 &authorized_roots,
                 &request,
@@ -2374,6 +2598,7 @@ impl AccessRuntime {
     fn run_index_search(
         &self,
         index: &Arc<SearchIndex>,
+        principal_id: Option<&str>,
         roots: &BTreeMap<String, PathBuf>,
         authorized_roots: &[PathBuf],
         request: &SearchRequest,
@@ -2385,6 +2610,68 @@ impl AccessRuntime {
             .map(|(k, v)| (k.clone(), v.clone()))
             .partition(|(_, p)| super::access::is_network_path(p));
 
+        if !local_roots.is_empty() && !network_roots.is_empty() {
+            // Always run network roots in their own scoped index so they never starve
+            // behind a full-disk built-in scan (and local drives stay on Everything/Spotlight
+            // whenever available), with stateful cursor-backed merge pagination across both.
+            let net_index = self.scoped_index(&network_roots, Some("__network_roots__"));
+            let net_excluded = self.search_exclusions_for(&network_roots);
+            // Capture generations BEFORE fetching either stream so mid-fetch invalidations
+            // invalidate any cursor returned from this page.
+            let binding = super::search::mixed::Binding::new(
+                principal_id,
+                request,
+                roots,
+                index.generation(),
+                net_index.generation(),
+            )?;
+            let mut pending = Vec::new();
+            let merged = self.mixed_pages.page(
+                request,
+                binding,
+                cancel,
+                |stream, sub_request| {
+                    if stream == 0 {
+                        let (response, pending_local) = self.run_local_search(
+                            index,
+                            &local_roots,
+                            authorized_roots,
+                            sub_request,
+                            cancel,
+                            allows,
+                        )?;
+                        if let Some(local_idx) = pending_local {
+                            pending.push(local_idx);
+                        }
+                        Ok(response)
+                    } else {
+                        let response = net_index.search(
+                            &network_roots,
+                            &net_excluded,
+                            sub_request,
+                            cancel,
+                            allows,
+                        )?;
+                        if response.scanning {
+                            pending.push(net_index.clone());
+                        }
+                        Ok(response)
+                    }
+                },
+                || (index.generation(), net_index.generation()),
+                |hit| allows(&hit.root, &hit.path),
+            )?;
+            return Ok((merged, pending));
+        }
+
+        if request
+            .cursor
+            .as_deref()
+            .is_some_and(|cursor| cursor.starts_with(super::search::mixed::PREFIX))
+        {
+            return Err(SearchError::CursorExpired);
+        }
+
         if network_roots.is_empty() {
             let (response, pending) = self.run_local_search(
                 index,
@@ -2395,34 +2682,6 @@ impl AccessRuntime {
                 allows,
             )?;
             return Ok((response, pending.into_iter().collect()));
-        }
-
-        if !local_roots.is_empty() && request.cursor.is_none() {
-            // Always run network roots in their own scoped index so they never starve
-            // behind a full-disk built-in scan (and local drives stay on Everything
-            // whenever available).
-            let (local_response, pending_local) = self.run_local_search(
-                index,
-                &local_roots,
-                authorized_roots,
-                request,
-                cancel,
-                allows,
-            )?;
-            let net_index = self.scoped_index(&network_roots, Some("__network_roots__"));
-            let net_excluded = self.search_exclusions_for(&network_roots);
-            let net_response =
-                net_index.search(&network_roots, &net_excluded, request, cancel, allows)?;
-            let mut pending = Vec::new();
-            if let Some(local_idx) = pending_local {
-                pending.push(local_idx);
-            }
-            if net_response.scanning {
-                pending.push(net_index);
-            }
-            let limit = request.limit.unwrap_or(30).clamp(1, 100);
-            let merged = merge_mixed_search_responses(local_response, net_response, limit);
-            return Ok((merged, pending));
         }
 
         let excluded = self.search_exclusions_for(roots);
@@ -2799,47 +3058,6 @@ fn same_path(a: &Path, b: &Path) -> bool {
     super::path_guard::canonical_non_strict(a)
         .ok()
         .is_some_and(|a| super::path_guard::canonical_non_strict(b).is_ok_and(|b| a == b))
-}
-
-fn merge_mixed_search_responses(
-    local: SearchResponse,
-    network: SearchResponse,
-    limit: usize,
-) -> SearchResponse {
-    let mut hits = local.hits;
-    hits.extend(network.hits);
-    hits.sort_by(|a, b| {
-        b.modified_ms
-            .cmp(&a.modified_ms)
-            .then_with(|| a.root.cmp(&b.root))
-            .then_with(|| a.path.cmp(&b.path))
-    });
-    let truncated = hits.len() > limit;
-    hits.truncate(limit);
-
-    let mut scopes = local.scopes;
-    scopes.extend(network.scopes);
-    scopes.sort_by(|a, b| a.root.cmp(&b.root));
-
-    let scanning = local.scanning || network.scanning;
-    let complete = local.complete
-        && network.complete
-        && !truncated
-        && local.next_cursor.is_none()
-        && network.next_cursor.is_none();
-    let retry_after_ms = match (local.retry_after_ms, network.retry_after_ms) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    };
-    SearchResponse {
-        hits,
-        complete,
-        scanning,
-        next_cursor: None,
-        backend: local.backend,
-        scopes,
-        retry_after_ms,
-    }
 }
 
 fn inside(path: &Path, root: &Path) -> bool {
@@ -4056,64 +4274,108 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
-    #[test]
-    fn merge_mixed_search_responses_ranks_truncates_and_preserves_scanning_state() {
-        use super::super::search::{FileKind, SearchHit, SearchScope};
+    #[tokio::test]
+    async fn subfolder_scoped_search_hides_sibling_files_and_unauthorized_mx_cursor_stays_forbidden()
+     {
+        let base =
+            std::env::temp_dir().join(format!("muse-link-subscope-search-{}", token::generate()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root_dir = base.join("root");
+        let allowed_sub = root_dir.join("allowed");
+        let secret_sub = root_dir.join("secret");
+        let home = base.join("home");
+        std::fs::create_dir_all(&allowed_sub).unwrap();
+        std::fs::create_dir_all(&secret_sub).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(allowed_sub.join("ok.txt"), "hello").unwrap();
+        std::fs::write(secret_sub.join("hidden.txt"), "secret").unwrap();
+        std::fs::write(root_dir.join("top.txt"), "top").unwrap();
 
-        let local = SearchResponse {
-            hits: vec![
-                SearchHit {
-                    root: "drive-c".into(),
-                    path: "a.docx".into(),
-                    kind: FileKind::File,
-                    size: 10,
-                    modified_ms: Some(100),
-                },
-                SearchHit {
-                    root: "drive-d".into(),
-                    path: "b.docx".into(),
-                    kind: FileKind::File,
-                    size: 20,
-                    modified_ms: Some(300),
-                },
-            ],
-            complete: true,
-            scanning: false,
-            next_cursor: None,
-            backend: "everything",
-            scopes: vec![SearchScope {
-                root: "drive-c".into(),
-                state: "ready",
-            }],
-            retry_after_ms: None,
+        let profile = RuntimeProfile {
+            kind: crate::profile::ProfileKind::Development,
+            onboarding_qa: true,
+            home: home.clone(),
         };
-        let network = SearchResponse {
-            hits: vec![SearchHit {
-                root: "orders".into(),
-                path: "order.docx".into(),
-                kind: FileKind::File,
-                size: 30,
-                modified_ms: Some(250),
-            }],
-            complete: false,
-            scanning: true,
-            next_cursor: None,
-            backend: "built_in",
-            scopes: vec![SearchScope {
-                root: "orders".into(),
-                state: "scanning",
-            }],
-            retry_after_ms: Some(1200),
+        profile.initialize_development().unwrap();
+        let (runtime, open_error) = AccessRuntime::open(&profile);
+        assert!(open_error.is_none());
+        let policy = AccessPolicy {
+            mode: ScopeMode::Folders,
+            roots: BTreeMap::from([("work".into(), root_dir.clone())]),
+            network_roots: BTreeMap::new(),
+            folder_grants: None,
+            disks: None,
+            search: GrantScope::Folders,
+            read: GrantScope::Folders,
+            write: GrantScope::Off,
         };
-        let merged = merge_mixed_search_responses(local, network, 2);
-        assert_eq!(merged.backend, "everything");
-        assert_eq!(merged.hits.len(), 2);
-        assert_eq!(merged.hits[0].path, "b.docx");
-        assert_eq!(merged.hits[1].path, "order.docx");
-        assert!(merged.scanning);
-        assert!(!merged.complete);
-        assert_eq!(merged.retry_after_ms, Some(1200));
-        assert_eq!(merged.scopes.len(), 2);
+        runtime.save(policy, false).unwrap();
+
+        let scoped = runtime
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "sub-only".into(),
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: true,
+                        write: false,
+                        exec: false,
+                    },
+                    roots: Some(BTreeSet::from(["work/allowed".into()])),
+                },
+                false,
+                |_| {},
+            )
+            .unwrap();
+        let no_search = runtime
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "read-only".into(),
+                    scopes: AgentTokenScopes {
+                        search: false,
+                        read: true,
+                        write: false,
+                        exec: false,
+                    },
+                    roots: None,
+                },
+                false,
+                |_| {},
+            )
+            .unwrap();
+
+        let auth_scoped = format!("Bearer {}", scoped.secret);
+        let res = runtime
+            .clone()
+            .search_agent(
+                &auth_scoped,
+                SearchRequest {
+                    extensions: vec!["txt".into()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.hits.iter().map(|h| h.path.as_str()).collect::<Vec<_>>(),
+            vec!["allowed/ok.txt"]
+        );
+
+        // Unauthorized caller passing a mixed cursor must still receive 403 Forbidden (not 409)
+        let auth_no_search = format!("Bearer {}", no_search.secret);
+        let err = runtime
+            .search_agent(
+                &auth_no_search,
+                SearchRequest {
+                    cursor: Some("mx-fake-cursor".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AgentSearchError::Forbidden));
+
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

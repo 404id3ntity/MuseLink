@@ -454,7 +454,7 @@ pub(crate) fn spawn(
     ensure_no_error_dialog_mode();
 
     let created = if let Some(sid) = &sandbox_sid {
-        let restricted = create_write_restricted_token(sid.0)?;
+        let restricted = create_write_restricted_token(sid.0).map_err(super::backend_error)?;
         // SAFETY: all wide strings, env_block, and handles remain alive across the call.
         unsafe {
             CreateProcessAsUserW(
@@ -525,6 +525,13 @@ pub(crate) fn spawn(
         stderr: Some(File::from(stderr_read)),
         _git_guard_handles: git_guard_handles,
     })
+}
+
+/// Probe restricted-token creation without modifying workspace ACLs or spawning a process.
+pub(super) fn token_available() -> bool {
+    LocalSid::from_str(&format!("S-1-5-21-{SANDBOX_DOMAIN_PREFIX}-1-2-3"))
+        .and_then(|sid| create_write_restricted_token(sid.0))
+        .is_ok()
 }
 
 fn create_write_restricted_token(sid: PSID) -> io::Result<OwnedHandle> {

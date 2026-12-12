@@ -85,7 +85,8 @@ pub(super) fn spawn_exec(
         spec,
         cancel,
         None,
-    )?;
+    )
+    .map_err(|error| super::wrapper_error(error, Path::new(SANDBOX_EXEC_PATH)))?;
     Ok((proc, display_cmd))
 }
 

@@ -225,6 +225,7 @@ struct Inner {
     access: std::sync::OnceLock<Arc<AccessRuntime>>,
     exec: std::sync::OnceLock<Arc<ExecRuntime>>,
     remote_approval: std::sync::OnceLock<Arc<RemoteApprovalRuntime>>,
+    remote_state_revision: Mutex<u64>,
     runtime_logs: std::sync::OnceLock<Arc<Audit>>,
     device_names: std::sync::OnceLock<std::sync::Weak<crate::service::ServiceController>>,
 }
@@ -263,6 +264,7 @@ impl ApiState {
                     access: std::sync::OnceLock::new(),
                     exec: std::sync::OnceLock::new(),
                     remote_approval: std::sync::OnceLock::new(),
+                    remote_state_revision: Mutex::new(0),
                     runtime_logs: std::sync::OnceLock::new(),
                     device_names: std::sync::OnceLock::new(),
                 }),
@@ -301,6 +303,7 @@ impl ApiState {
                     access: std::sync::OnceLock::new(),
                     exec: std::sync::OnceLock::new(),
                     remote_approval: std::sync::OnceLock::new(),
+                    remote_state_revision: Mutex::new(0),
                     runtime_logs: std::sync::OnceLock::new(),
                     device_names: std::sync::OnceLock::new(),
                 }),
@@ -379,6 +382,9 @@ impl ApiState {
     }
     pub(crate) fn remote_approval(&self) -> Option<&Arc<RemoteApprovalRuntime>> {
         self.inner.remote_approval.get()
+    }
+    pub(crate) fn remote_state_revision(&self) -> &Mutex<u64> {
+        &self.inner.remote_state_revision
     }
     pub(crate) fn controller(&self) -> Option<Arc<crate::service::ServiceController>> {
         self.inner

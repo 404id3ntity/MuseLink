@@ -321,7 +321,7 @@ struct JobRecord {
     error: Option<String>,
     approval_id: Option<String>,
     risk_tags: Vec<&'static str>,
-    approval_expires: Option<Instant>,
+    approval_expires: Option<(Instant, u64)>,
     started_at_ms: u64,
     updated_at: Instant,
     cancel_flag: Arc<AtomicBool>,
@@ -330,6 +330,12 @@ struct JobRecord {
 }
 
 impl JobRecord {
+    fn approval_deadline(&self) -> Option<Instant> {
+        let (mono, wall) = self.approval_expires?;
+        let now = Instant::now();
+        Some(now + remaining(mono, wall, now, now_epoch_ms()))
+    }
+
     fn view(&self) -> ExecJobView {
         let approval = if self.status == ExecJobStatus::AwaitingApproval {
             self.approval_id.as_ref().map(|id| ExecApprovalHint {
@@ -337,8 +343,12 @@ impl JobRecord {
                 tier: self.tier,
                 risk_tags: self.risk_tags.clone(),
                 expires_in_sec: self
-                    .approval_expires
-                    .map(|exp| exp.saturating_duration_since(Instant::now()).as_secs())
+                    .approval_deadline()
+                    .map(|exp| {
+                        exp.saturating_duration_since(Instant::now())
+                            .as_millis()
+                            .div_ceil(1000) as u64
+                    })
                     .unwrap_or(0),
             })
         } else {
@@ -396,10 +406,28 @@ struct TimedGrantEntry {
     granted_by: String,
 }
 
+// Use the earlier of monotonic and wall-clock deadlines: monotonic defends
+// against clock rollback, wall clock covers hosts whose monotonic clock pauses
+// during sleep/hibernation.
+fn remaining(deadline: Instant, wall_deadline: u64, now: Instant, wall_ms: u64) -> Duration {
+    let mono = deadline.saturating_duration_since(now);
+    if wall_deadline == 0 {
+        mono
+    } else {
+        mono.min(Duration::from_millis(wall_deadline.saturating_sub(wall_ms)))
+    }
+}
+
+fn visible_expiry_at(deadline: Instant, wall_deadline: u64, now: Instant, wall_ms: u64) -> u64 {
+    let left_ms = remaining(deadline, wall_deadline, now, wall_ms)
+        .as_millis()
+        .min(u64::MAX as u128) as u64;
+    wall_ms.saturating_add(left_ms)
+}
+
 impl TimedGrantEntry {
     fn is_expired(&self, now: Instant, wall_ms: u64) -> bool {
-        // 同时校验单调时钟与挂钟时间：任一到期即失效，防休眠延寿也防时钟回拨绕过。
-        self.expires_at <= now || (self.expires_at_ms > 0 && wall_ms >= self.expires_at_ms)
+        remaining(self.expires_at, self.expires_at_ms, now, wall_ms).is_zero()
     }
 }
 
@@ -466,6 +494,10 @@ impl State {
 
     /// 返回清理后的状态变更与需要落盘的过期审批审计记录。
     fn prune_locked(&mut self, now: Instant) -> PruneOutcome {
+        self.prune_at(now, now_epoch_ms())
+    }
+
+    fn prune_at(&mut self, now: Instant, wall_ms: u64) -> PruneOutcome {
         let mut drained = false;
         let mut changed = false;
         let mut expired_approvals = Vec::new();
@@ -473,7 +505,7 @@ impl State {
         let expired_ids: Vec<String> = self
             .approvals
             .iter()
-            .filter(|(_, a)| a.expires_at <= now)
+            .filter(|(_, a)| remaining(a.expires_at, a.view.expires_at_ms, now, wall_ms).is_zero())
             .map(|(id, _)| id.clone())
             .collect();
         for id in expired_ids {
@@ -522,7 +554,9 @@ impl State {
         let expired_session_keys: Vec<(String, PathBuf)> = self
             .sessions
             .iter()
-            .filter(|(_, entry)| entry.expires_at <= now)
+            .filter(|(_, entry)| {
+                remaining(entry.expires_at, entry.expires_at_ms, now, wall_ms).is_zero()
+            })
             .map(|(k, _)| k.clone())
             .collect();
         for key in expired_session_keys {
@@ -531,13 +565,18 @@ impl State {
                 self.recent_expired_sessions.retain(|(_, s)| {
                     !(s.token_id == entry.token_id && s.workspace_path == entry.display_path)
                 });
+                let displayed_expiry = if entry.expires_at_ms > 0 {
+                    entry.expires_at_ms.min(wall_ms)
+                } else {
+                    wall_ms
+                };
                 self.recent_expired_sessions.push_front((
                     now,
                     SessionGrantView {
                         token_id: entry.token_id,
                         token_label: entry.token_label,
                         workspace_path: entry.display_path,
-                        expires_at_ms: entry.expires_at_ms,
+                        expires_at_ms: displayed_expiry,
                         expired: true,
                     },
                 ));
@@ -553,7 +592,6 @@ impl State {
         if self.recent_expired_sessions.len() != expired_retained_before {
             changed = true;
         }
-        let wall_ms = now_epoch_ms();
         let expired_grant_keys: Vec<String> = self
             .timed_grants
             .iter()
@@ -622,11 +660,40 @@ fn bump_state(tx: &tokio::sync::watch::Sender<u64>) {
     tx.send_modify(|seq| *seq = seq.wrapping_add(1));
 }
 
+pub(crate) const ERR_GRANT_CHANGED: &str = "grant_changed";
+
+#[derive(Default)]
+pub(crate) struct ExecViews {
+    pub pending_approvals: Vec<ApprovalView>,
+    pub sessions: Vec<SessionGrantView>,
+    pub timed_grants: Vec<TimedGrantView>,
+    pub recent_execs: Vec<RecentExecView>,
+    pub server_now_ms: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GrantExpectation {
+    run_id: String,
+    targets: HashMap<String, ExpectedGrant>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExpectedGrant {
+    grant_version: String,
+    grant_id: Option<String>,
+}
+
 pub(crate) struct ExecRuntime {
+    pub(crate) run_id: String,
     access: Arc<AccessRuntime>,
     home: PathBuf,
     temp_root: PathBuf,
-    capability: RwLock<(bool, sandbox::SandboxProbe)>,
+    /// `(preferred_enabled, cached_probe, probe_revision)` kept under a single lock so
+    /// workers read `(enabled, probe, revision)` atomically and `apply_probe` drops
+    /// the lock before running `abort_all` or notifier callbacks.
+    capability: RwLock<(bool, sandbox::SandboxProbe, u64)>,
     approval_ttl_secs: AtomicU64,
     exec_concurrency_limit: AtomicUsize,
     exec_memory_limit_mb: RwLock<Option<u64>>,
@@ -726,10 +793,11 @@ impl ExecRuntime {
         // 保留用户已保存的开启偏好：沙箱不可用时 effective_enabled 严格返回 false（fail-closed），
         // 待重新检测或重启沙箱可用后按原设置平滑恢复，不中断用户体验。
         Arc::new(Self {
+            run_id: token::generate(),
             access,
             home: home.to_path_buf(),
             temp_root: home.join("exec-tmp"),
-            capability: RwLock::new((initial_enabled, probe)),
+            capability: RwLock::new((initial_enabled, probe, 0)),
             approval_ttl_secs: AtomicU64::new(APPROVAL_TTL_LOCAL_SECS),
             exec_concurrency_limit: AtomicUsize::new(DEFAULT_EXEC_CONCURRENCY_LIMIT),
             exec_memory_limit_mb: RwLock::new(None),
@@ -743,21 +811,20 @@ impl ExecRuntime {
 
     fn clear_expiry_watcher(&self) {
         if let Ok(mut guard) = self.expiry_watcher.lock()
+            && {
+                let state = self.state.lock().unwrap();
+                state.timed_grants.is_empty()
+                    && state.approvals.is_empty()
+                    && state.sessions.is_empty()
+            }
             && let Some(handle) = guard.take()
         {
             handle.abort();
         }
     }
 
-    fn schedule_timed_grant_expiry(self: &Arc<Self>) {
-        let has_grants = {
-            let state = self.state.lock().unwrap();
-            !state.timed_grants.is_empty()
-        };
-        if !has_grants {
-            self.clear_expiry_watcher();
-            return;
-        }
+    fn schedule_expiry(self: &Arc<Self>) {
+        let mut guard = self.expiry_watcher.lock().unwrap();
         let weak: Weak<ExecRuntime> = Arc::downgrade(self);
         let task = tauri::async_runtime::spawn(async move {
             loop {
@@ -765,22 +832,27 @@ impl ExecRuntime {
                     return;
                 };
                 let (next_sleep, outcome) = {
+                    let mut state = runtime.state.lock().unwrap();
                     let now = Instant::now();
                     let wall_ms = now_epoch_ms();
-                    let mut state = runtime.state.lock().unwrap();
-                    let outcome = state.prune_locked(now);
+                    let outcome = state.prune_at(now, wall_ms);
                     let next = state
                         .timed_grants
                         .values()
-                        .map(|g| {
-                            let mono_left = g.expires_at.saturating_duration_since(now);
-                            let wall_left = if g.expires_at_ms > 0 {
-                                Duration::from_millis(g.expires_at_ms.saturating_sub(wall_ms))
-                            } else {
-                                mono_left
-                            };
-                            mono_left.min(wall_left)
-                        })
+                        .map(|g| (g.expires_at, g.expires_at_ms))
+                        .chain(
+                            state
+                                .approvals
+                                .values()
+                                .map(|a| (a.expires_at, a.view.expires_at_ms)),
+                        )
+                        .chain(
+                            state
+                                .sessions
+                                .values()
+                                .map(|s| (s.expires_at, s.expires_at_ms)),
+                        )
+                        .map(|(deadline, wall)| remaining(deadline, wall, now, wall_ms))
                         .min();
                     (next, outcome)
                 };
@@ -791,10 +863,10 @@ impl ExecRuntime {
                 let slice = wait
                     .min(TIMED_GRANT_EXPIRY_POLL_SLICE)
                     .max(Duration::from_millis(250));
+                drop(runtime);
                 tokio::time::sleep(slice).await;
             }
         });
-        let mut guard = self.expiry_watcher.lock().unwrap();
         if let Some(old) = guard.replace(task.inner().abort_handle()) {
             old.abort();
         }
@@ -954,12 +1026,26 @@ impl ExecRuntime {
         (state.1.backend != SandboxBackend::Unsupported).then(|| state.1.clone())
     }
 
+    fn worker_capability(&self) -> Option<(sandbox::SandboxProbe, u64)> {
+        let state = self.capability.read().unwrap();
+        (Self::effective_enabled(state.0, state.1.backend)).then(|| (state.1.clone(), state.2))
+    }
+
+    pub(crate) fn begin_probe(&self) -> u64 {
+        let mut state = self.capability.write().unwrap();
+        state.2 = state.2.wrapping_add(1);
+        state.2
+    }
+
     /// 用新的沙箱探测结果刷新缓存；探测失败时立即停用并中止运行中任务，
     /// 保留用户既有开关偏好以便沙箱恢复后按原设置平滑恢复。
-    pub(crate) fn apply_probe(&self, probe: sandbox::SandboxProbe) -> bool {
+    pub(crate) fn apply_probe(&self, revision: u64, probe: sandbox::SandboxProbe) -> Option<bool> {
         let backend = probe.backend;
         let previous = {
             let mut state = self.capability.write().unwrap();
+            if state.2 != revision {
+                return None;
+            }
             let prev = state.1.backend;
             state.1 = probe;
             prev
@@ -971,7 +1057,43 @@ impl ExecRuntime {
                 self.notify(ApprovalEvent::Updated);
             }
         }
-        backend != SandboxBackend::Unsupported
+        Some(backend != SandboxBackend::Unsupported)
+    }
+
+    /// Coalesce sandbox launch failures for a given probe revision and schedule
+    /// a bounded-timeout background probe without blocking the job worker or
+    /// replaying the failed command.
+    fn trigger_backend_recheck(self: &Arc<Self>, observed_revision: u64) {
+        let ticket = {
+            let mut state = self.capability.write().unwrap();
+            if state.2 != observed_revision {
+                return;
+            }
+            state.2 = state.2.wrapping_add(1);
+            state.2
+        };
+        let weak = Arc::downgrade(self);
+        #[cfg(test)]
+        let test_override = sandbox::TEST_BACKEND.get();
+        #[cfg(not(test))]
+        let test_override: Option<SandboxBackend> = None;
+        tauri::async_runtime::spawn(async move {
+            let probe = tokio::time::timeout(
+                Duration::from_secs(10),
+                tauri::async_runtime::spawn_blocking(move || {
+                    sandbox::probe_sandbox_with_override(test_override)
+                }),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_else(|| {
+                sandbox::probe_sandbox_with_override(Some(SandboxBackend::Unsupported))
+            });
+            if let Some(runtime) = weak.upgrade() {
+                let _ = runtime.apply_probe(ticket, probe);
+            }
+        });
     }
 
     pub(crate) fn set_enabled(&self, enabled: bool) {
@@ -1037,13 +1159,11 @@ impl ExecRuntime {
 
     pub(crate) fn request_local_fallback(&self) {
         let now = Instant::now();
-        let needed = self
-            .state
-            .lock()
-            .unwrap()
-            .approvals
-            .values()
-            .any(|a| !a.locally_notified && a.expires_at > now);
+        let wall_ms = now_epoch_ms();
+        let needed = self.state.lock().unwrap().approvals.values().any(|a| {
+            !a.locally_notified
+                && !remaining(a.expires_at, a.view.expires_at_ms, now, wall_ms).is_zero()
+        });
         if needed && let Some(notifier) = self.notifier.get() {
             notifier(ApprovalEvent::RemoteFallback);
         }
@@ -1054,9 +1174,18 @@ impl ExecRuntime {
     pub(crate) fn claim_local_prompt(&self) -> bool {
         let mut state = self.state.lock().unwrap();
         let now = Instant::now();
+        let wall_ms = now_epoch_ms();
         let mut needed = false;
         for approval in state.approvals.values_mut() {
-            if !approval.locally_notified && approval.expires_at > now {
+            if !approval.locally_notified
+                && !remaining(
+                    approval.expires_at,
+                    approval.view.expires_at_ms,
+                    now,
+                    wall_ms,
+                )
+                .is_zero()
+            {
                 approval.locally_notified = true;
                 needed = true;
             }
@@ -1064,20 +1193,59 @@ impl ExecRuntime {
         needed
     }
 
-    pub(crate) fn pending_approvals(&self) -> Vec<ApprovalView> {
+    pub(crate) fn views(&self) -> ExecViews {
         let mut state = self.state.lock().unwrap();
-        let outcome = state.prune_locked(Instant::now());
-        let mut list: Vec<ApprovalView> =
-            state.approvals.values().map(|a| a.view.clone()).collect();
+        let now = Instant::now();
+        let wall_ms = now_epoch_ms();
+        let outcome = state.prune_at(now, wall_ms);
+        let views = ExecViews {
+            pending_approvals: self.pending_approvals_locked(&state, now, wall_ms),
+            sessions: self.active_sessions_locked(&state, now, wall_ms),
+            timed_grants: self.active_timed_grants_locked(&state, now, wall_ms),
+            recent_execs: state.recent_execs.iter().cloned().collect(),
+            server_now_ms: wall_ms.min(i64::MAX as u64) as i64,
+        };
         drop(state);
         self.finish_prune(outcome);
-        list.sort_by(|a, b| a.expires_at_ms.cmp(&b.expires_at_ms));
+        views
+    }
+
+    pub(crate) fn pending_approvals(&self) -> Vec<ApprovalView> {
+        let mut state = self.state.lock().unwrap();
+        let now = Instant::now();
+        let wall_ms = now_epoch_ms();
+        let outcome = state.prune_at(now, wall_ms);
+        let list = self.pending_approvals_locked(&state, now, wall_ms);
+        drop(state);
+        self.finish_prune(outcome);
         list
     }
 
-    pub(crate) fn active_sessions(&self) -> Vec<SessionGrantView> {
-        let mut state = self.state.lock().unwrap();
-        let outcome = state.prune_locked(Instant::now());
+    fn pending_approvals_locked(
+        &self,
+        state: &State,
+        now: Instant,
+        wall_ms: u64,
+    ) -> Vec<ApprovalView> {
+        let mut list: Vec<ApprovalView> = state
+            .approvals
+            .values()
+            .map(|a| {
+                let mut v = a.view.clone();
+                v.expires_at_ms = visible_expiry_at(a.expires_at, v.expires_at_ms, now, wall_ms);
+                v
+            })
+            .collect();
+        list.sort_by_key(|item| item.expires_at_ms);
+        list
+    }
+
+    fn active_sessions_locked(
+        &self,
+        state: &State,
+        now: Instant,
+        wall_ms: u64,
+    ) -> Vec<SessionGrantView> {
         let mut list: Vec<SessionGrantView> = state
             .sessions
             .values()
@@ -1089,7 +1257,7 @@ impl ExecRuntime {
                     .map(|p| p.display_label())
                     .unwrap_or_else(|| s.token_label.clone()),
                 workspace_path: s.display_path.clone(),
-                expires_at_ms: s.expires_at_ms,
+                expires_at_ms: visible_expiry_at(s.expires_at, s.expires_at_ms, now, wall_ms),
                 expired: false,
             })
             .collect();
@@ -1104,21 +1272,33 @@ impl ExecRuntime {
                 view
             })
             .collect();
-        drop(state);
-        self.finish_prune(outcome);
         list.sort_by(|a, b| {
             a.token_label
                 .cmp(&b.token_label)
                 .then_with(|| a.workspace_path.cmp(&b.workspace_path))
         });
-        expired_list.sort_by(|a, b| b.expires_at_ms.cmp(&a.expires_at_ms));
+        expired_list.sort_by_key(|item| std::cmp::Reverse(item.expires_at_ms));
         list.extend(expired_list);
         list
     }
 
     pub(crate) fn active_timed_grants(&self) -> Vec<TimedGrantView> {
         let mut state = self.state.lock().unwrap();
-        let outcome = state.prune_locked(Instant::now());
+        let now = Instant::now();
+        let wall_ms = now_epoch_ms();
+        let outcome = state.prune_at(now, wall_ms);
+        let list = self.active_timed_grants_locked(&state, now, wall_ms);
+        drop(state);
+        self.finish_prune(outcome);
+        list
+    }
+
+    fn active_timed_grants_locked(
+        &self,
+        state: &State,
+        now: Instant,
+        wall_ms: u64,
+    ) -> Vec<TimedGrantView> {
         let mut running_counts: HashMap<String, usize> = HashMap::new();
         let mut running_previews: HashMap<String, (Instant, String)> = HashMap::new();
         let mut running_items_map: HashMap<String, Vec<RunningJobView>> = HashMap::new();
@@ -1167,7 +1347,7 @@ impl ExecRuntime {
                 tier: g.tier,
                 duration_sec: g.duration_sec,
                 created_at: g.created_at.clone(),
-                expires_at_ms: g.expires_at_ms,
+                expires_at_ms: visible_expiry_at(g.expires_at, g.expires_at_ms, now, wall_ms),
                 granted_by: g.granted_by.clone(),
                 running_jobs: running_counts.get(&g.token_id).copied().unwrap_or(0),
                 running_preview: running_previews
@@ -1180,18 +1360,7 @@ impl ExecRuntime {
                 active_sessions: session_counts.get(&g.token_id).copied().unwrap_or(0),
             })
             .collect();
-        drop(state);
-        self.finish_prune(outcome);
-        list.sort_by(|a, b| a.expires_at_ms.cmp(&b.expires_at_ms));
-        list
-    }
-
-    pub(crate) fn recent_executions(&self) -> Vec<RecentExecView> {
-        let mut state = self.state.lock().unwrap();
-        let outcome = state.prune_locked(Instant::now());
-        let list: Vec<RecentExecView> = state.recent_execs.iter().cloned().collect();
-        drop(state);
-        self.finish_prune(outcome);
+        list.sort_by_key(|item| item.expires_at_ms);
         list
     }
 
@@ -1201,6 +1370,7 @@ impl ExecRuntime {
         tier: TimedGrantTier,
         duration_sec: u64,
         actor: ApprovalActor,
+        intent: &GrantExpectation,
     ) -> Result<Vec<TimedGrantView>, String> {
         if !self.is_enabled() {
             return Err(crate::profile::msg(
@@ -1250,37 +1420,47 @@ impl ExecRuntime {
                 "전체 자동 승인은 Muse 토큰마다 하나씩만 활성화할 수 있습니다",
             ));
         }
+        // Keep token rotations, updates, and permission changes outside the check/commit window.
+        let access_guard = self.access.legacy_requests.read().unwrap();
+        if intent.run_id != self.run_id || intent.targets.len() != unique_ids.len() {
+            return Err(ERR_GRANT_CHANGED.into());
+        }
         let mut principals = Vec::with_capacity(unique_ids.len());
         for token_id in &unique_ids {
-            let Some(principal) = self.access.principal_by_id(token_id) else {
-                return Err(crate::profile::msg(
-                    "未找到已启用的指定 Muse 专用令牌",
-                    "The specified enabled Muse token was not found",
-                    "指定された有効な Muse トークンが見つかりませんでした",
-                    "지정한 활성화된 Muse 토큰을 찾을 수 없습니다",
-                ));
-            };
-            if !self.access.principal_can_exec(&principal) {
-                return Err(crate::profile::msg(
-                    "该 Muse 令牌当前未具备命令执行权限",
-                    "This Muse token does not currently have command execution permission",
-                    "この Muse トークンには現在コマンド実行の権限がありません",
-                    "이 Muse 토큰에는 현재 명령 실행 권한이 없습니다",
-                ));
-            }
+            let principal = intent
+                .targets
+                .get(token_id)
+                .and_then(|target| {
+                    self.access
+                        .principal_for_grant(token_id, &target.grant_version)
+                })
+                .ok_or_else(|| ERR_GRANT_CHANGED.to_owned())?;
             principals.push(principal);
         }
 
-        let now = Instant::now();
         let delta = Duration::from_secs(duration_sec);
-        let created_at = now_iso();
-        let expires_at = now + delta;
-        let expires_at_ms = epoch_ms_after(delta);
         let granted_by = actor.audit_label();
 
         let (views, replacements, outcome) = {
             let mut state = self.state.lock().unwrap();
+            let now = Instant::now();
             let outcome = state.prune_locked(now);
+            if !self.is_enabled()
+                || principals.iter().any(|p| {
+                    intent.targets.get(&p.token_id).is_none_or(|target| {
+                        target.grant_id.as_ref()
+                            != state.timed_grants.get(&p.token_id).map(|g| &g.grant_id)
+                    })
+                })
+            {
+                drop(state);
+                drop(access_guard);
+                self.finish_prune(outcome);
+                return Err(ERR_GRANT_CHANGED.into());
+            }
+            let created_at = now_iso();
+            let expires_at = now + delta;
+            let expires_at_ms = epoch_ms_after(delta);
             let mut views = Vec::with_capacity(principals.len());
             let mut replacements = Vec::with_capacity(principals.len());
             for principal in &principals {
@@ -1355,10 +1535,11 @@ impl ExecRuntime {
             }
             (views, replacements, outcome)
         };
+        drop(access_guard);
 
         self.record_expired_audits(outcome.expired_approvals);
         self.record_expired_timed_grant_audits(outcome.expired_timed_grants);
-        for (view, replaced) in views.iter().zip(replacements.into_iter()) {
+        for (view, replaced) in views.iter().zip(replacements) {
             let summary = match replaced {
                 Some(old_id) => format!(
                     "timed_grant_enabled ({}, {}s, grant={}, replaced_grant={old_id})",
@@ -1385,7 +1566,7 @@ impl ExecRuntime {
                 Some(&granted_by),
             );
         }
-        self.schedule_timed_grant_expiry();
+        self.schedule_expiry();
         self.notify(ApprovalEvent::Updated);
         Ok(views)
     }
@@ -1505,7 +1686,7 @@ impl ExecRuntime {
         }
 
         if has_remaining_grants {
-            self.schedule_timed_grant_expiry();
+            self.schedule_expiry();
         } else {
             self.clear_expiry_watcher();
         }
@@ -1867,7 +2048,7 @@ impl ExecRuntime {
         let workspace_key = normalize_workspace_key(&workspace_dir);
         let session_key = (principal.token_id.clone(), workspace_key.clone());
         let token_label = principal.display_label();
-        let now = Instant::now();
+        let workspace_display = display_clean_path(&workspace_dir);
 
         let job_id = format!("job_{}", &token::generate()[..20]);
         let done_signal = Arc::new((Mutex::new(false), Condvar::new()));
@@ -1879,9 +2060,12 @@ impl ExecRuntime {
             Auto(&'static str, Option<String>),
         }
 
-        let auto_decision = {
-            let mut state = self.state.lock().unwrap();
-            let outcome = state.prune_locked(now);
+        let mut state = self.state.lock().unwrap();
+        // Prune before entering the admission critical section; if dropping the
+        // lock to audit expired entries let another entry expire, re-prune once
+        // so pending caps and grants reflect current state.
+        for _ in 0..2 {
+            let outcome = state.prune_locked(Instant::now());
             if outcome.drained
                 || outcome.changed
                 || !outcome.expired_approvals.is_empty()
@@ -1890,19 +2074,27 @@ impl ExecRuntime {
                 drop(state);
                 self.finish_prune(outcome);
                 state = self.state.lock().unwrap();
+            } else {
+                break;
             }
-            let wall_ms = now_epoch_ms();
+        }
+        // Single critical section from checking admission and authorization to
+        // registering the job so concurrent revocations see every admitted job.
+        if !self.is_enabled() {
+            return Err(ExecSubmitError::Disabled);
+        }
+        let now = Instant::now();
+        let wall_ms = now_epoch_ms();
+        let auto_decision = {
             if state.running_count() >= self.exec_concurrency_limit() {
                 return Err(ExecSubmitError::Busy);
             }
             match verdict.tier {
                 RiskTier::Auto => AutoDecision::Auto("auto", None),
                 RiskTier::Session => {
-                    if state
-                        .sessions
-                        .get(&session_key)
-                        .is_some_and(|s| s.expires_at > now)
-                    {
+                    if state.sessions.get(&session_key).is_some_and(|s| {
+                        !remaining(s.expires_at, s.expires_at_ms, now, wall_ms).is_zero()
+                    }) {
                         AutoDecision::Auto("session", None)
                     } else if let Some(grant) = state
                         .timed_grants
@@ -1953,7 +2145,6 @@ impl ExecRuntime {
             }
         };
 
-        let workspace_display = display_clean_path(&workspace_dir);
         let (approval_source, auto_actor) = match auto_decision {
             AutoDecision::NeedsApproval => {
                 let approval_id = format!("apr_{}", &token::generate()[..20]);
@@ -2002,7 +2193,7 @@ impl ExecRuntime {
                     error: None,
                     approval_id: Some(approval_id.clone()),
                     risk_tags: verdict.risk_tags.clone(),
-                    approval_expires: Some(expires_at),
+                    approval_expires: Some((expires_at, expires_at_ms)),
                     started_at_ms: 0,
                     updated_at: now,
                     cancel_flag,
@@ -2013,7 +2204,6 @@ impl ExecRuntime {
                 let audit_root = validated.root.clone();
                 let audit_cwd = validated.cwd_rel.clone();
                 {
-                    let mut state = self.state.lock().unwrap();
                     let per_token_pending = state
                         .approvals
                         .values()
@@ -2039,6 +2229,7 @@ impl ExecRuntime {
                         },
                     );
                 }
+                drop(state);
                 self.audit_exec(
                     client,
                     "/agent/v1/exec",
@@ -2053,6 +2244,7 @@ impl ExecRuntime {
                     Some(&token_label),
                     None,
                 );
+                self.schedule_expiry();
                 self.notify(ApprovalEvent::Requested);
                 return Ok((202, job_view));
             }
@@ -2088,27 +2280,28 @@ impl ExecRuntime {
             done_signal: done_signal.clone(),
             state_tx,
         };
-        {
-            let mut state = self.state.lock().unwrap();
-            state.jobs.insert(job_id.clone(), record);
-            let ts = now_iso();
-            state.push_recent(RecentExecView {
-                job_id: job_id.clone(),
-                token_id: principal.token_id.clone(),
-                token_label: token_label.clone(),
-                command: display_command.clone(),
-                workspace_path: workspace_display.clone(),
-                sandboxed: !validated.unsandboxed,
-                tier: verdict.tier,
-                status: ExecJobStatus::Running,
-                exit_code: None,
-                approval_source: approval_source.to_owned(),
-                actor: auto_actor.clone(),
-                created_at: Some(ts.clone()),
-                expired_at: None,
-                updated_at: ts,
-            });
-        }
+        let fallback_tier = record.tier;
+        let fallback_sandboxed = record.sandboxed;
+        state.jobs.insert(job_id.clone(), record);
+        let ts = now_iso();
+        state.push_recent(RecentExecView {
+            job_id: job_id.clone(),
+            token_id: principal.token_id.clone(),
+            token_label: token_label.clone(),
+            command: display_command.clone(),
+            workspace_path: workspace_display.clone(),
+            sandboxed: !validated.unsandboxed,
+            tier: verdict.tier,
+            status: ExecJobStatus::Running,
+            exit_code: None,
+            approval_source: approval_source.to_owned(),
+            actor: auto_actor.clone(),
+            created_at: Some(ts.clone()),
+            expired_at: None,
+            updated_at: ts,
+        });
+        let has_timed_grant = !state.timed_grants.is_empty();
+        drop(state);
         self.spawn_worker(
             job_id.clone(),
             principal.token_id.clone(),
@@ -2124,10 +2317,6 @@ impl ExecRuntime {
             approval_source,
             auto_actor,
         );
-        let has_timed_grant = {
-            let state = self.state.lock().unwrap();
-            !state.timed_grants.is_empty()
-        };
         if has_timed_grant {
             self.notify(ApprovalEvent::Updated);
         } else {
@@ -2136,7 +2325,34 @@ impl ExecRuntime {
 
         drop(guard);
 
-        let view = self.get_job_for(&principal.token_id, &job_id).unwrap();
+        let view = self
+            .get_job_for(&principal.token_id, &job_id)
+            .unwrap_or_else(|| {
+                // Job finished and was evicted by MAX_RETAINED_JOBS before submit resumed;
+                // recover its terminal status from recent_execs so callers do not poll a 404.
+                let state = self.state.lock().unwrap();
+                let recent = state.recent_execs.iter().find(|r| r.job_id == job_id);
+                let status = recent
+                    .map(|r| r.status)
+                    .filter(|s| s.is_terminal())
+                    .unwrap_or(ExecJobStatus::Completed);
+                ExecJobView {
+                    job_id: job_id.clone(),
+                    status,
+                    sandboxed: fallback_sandboxed,
+                    tier: fallback_tier,
+                    exit_code: recent.and_then(|r| r.exit_code),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    truncated: true,
+                    duration_ms: None,
+                    error: (status != ExecJobStatus::Completed)
+                        .then(|| "job finished and was evicted from retention buffer".into()),
+                    sandbox_hint: None,
+                    retry_after_ms: None,
+                    approval: None,
+                }
+            });
         let status_code = if view.status.is_terminal() { 200 } else { 202 };
         Ok((status_code, view))
     }
@@ -2193,13 +2409,13 @@ impl ExecRuntime {
         decision: ApprovalDecision,
         actor: ApprovalActor,
     ) -> Result<bool, String> {
-        let now = Instant::now();
         let _guard = self.access.legacy_requests.read().unwrap();
         self.reconcile_access();
         let actor_label = actor.audit_label();
         let actor_client = actor.client_tag();
         let (pending, remaining_approvals, expired_audits, expired_grants) = {
             let mut state = self.state.lock().unwrap();
+            let now = Instant::now();
             let outcome = state.prune_locked(now);
             let Some(pending) = state.approvals.remove(approval_id) else {
                 drop(state);
@@ -2321,6 +2537,9 @@ impl ExecRuntime {
         self.record_expired_timed_grant_audits(expired_grants);
 
         if let Some((pending, worker_ctx)) = pending {
+            if decision == ApprovalDecision::AllowSession && pending.view.allow_session {
+                self.schedule_expiry();
+            }
             if let Some((cancel_flag, done_signal)) = worker_ctx {
                 let how =
                     if decision == ApprovalDecision::AllowSession && pending.view.allow_session {
@@ -2382,7 +2601,7 @@ impl ExecRuntime {
             .jobs
             .get(job_id)
             .filter(|job| job.token_id == token_id)
-            .map(|job| (job.view(), job.approval_expires));
+            .map(|job| (job.view(), job.approval_deadline()));
         drop(state);
         self.finish_prune(outcome);
         result
@@ -2406,7 +2625,7 @@ impl ExecRuntime {
             .map(|job| {
                 let mut rx = job.state_tx.subscribe();
                 let _ = rx.borrow_and_update();
-                (job.view(), rx, job.approval_expires)
+                (job.view(), rx, job.approval_deadline())
             });
         drop(state);
         self.finish_prune(outcome);
@@ -2475,11 +2694,12 @@ impl ExecRuntime {
             let started = Instant::now();
             let job_temp = runtime.temp_root.join(&job_id);
             let memory_limit_mb = runtime.exec_memory_limit_mb();
+            let mut backend_failed_revision: Option<u64> = None;
             let outcome = if !cancel_flag.load(Ordering::Acquire)
-                && runtime.is_enabled()
-                && let Some(probe) = runtime.cached_probe()
+                && let Some((probe, revision)) = runtime.worker_capability()
             {
-                run_process(
+                let mut backend_failed = false;
+                let res = run_process(
                     &probe,
                     &runtime.access,
                     &runtime.home,
@@ -2490,7 +2710,12 @@ impl ExecRuntime {
                     memory_limit_mb,
                     &cancel_flag,
                     Duration::from_secs(validated.timeout_sec),
-                )
+                    &mut backend_failed,
+                );
+                if backend_failed {
+                    backend_failed_revision = Some(revision);
+                }
+                res
             } else {
                 Err("command execution disabled or sandbox unavailable".into())
             };
@@ -2624,6 +2849,10 @@ impl ExecRuntime {
             } else {
                 runtime.bump_external_event();
             }
+            // Schedule bounded background sandbox recheck AFTER releasing the job slot.
+            if let Some(revision) = backend_failed_revision {
+                runtime.trigger_backend_recheck(revision);
+            }
         });
     }
 }
@@ -2649,6 +2878,7 @@ fn run_process(
     memory_limit_mb: Option<u64>,
     cancel: &AtomicBool,
     timeout: Duration,
+    backend_failed: &mut bool,
 ) -> Result<ProcessOutcome, String> {
     use super::config::BridgeConfig;
     use super::sandbox::{
@@ -2749,7 +2979,10 @@ fn run_process(
                 display_cmd: fallback_display,
             });
         }
-        Err(e) => return Err(format!("failed to launch sandboxed command: {e}")),
+        Err(e) => {
+            *backend_failed = !req.unsandboxed && sandbox::needs_recheck(&e);
+            return Err(format!("failed to launch sandboxed command: {e}"));
+        }
     };
 
     drop(launch);
@@ -3060,7 +3293,7 @@ mod tests {
                     error: None,
                     approval_id: Some("apr_exp".into()),
                     risk_tags: vec!["shell_cmd"],
-                    approval_expires: Some(past),
+                    approval_expires: Some((past, 1)),
                     started_at_ms: 0,
                     updated_at: past,
                     cancel_flag: Arc::new(AtomicBool::new(false)),
@@ -3132,9 +3365,10 @@ mod tests {
             !exec.claim_local_prompt(),
             "expired requests cannot wake the desktop"
         );
-        // Trigger prune via pending_approvals + active_sessions
-        assert!(exec.pending_approvals().is_empty());
-        let recent = exec.recent_executions();
+        // Trigger prune via views()
+        let views = exec.views();
+        assert!(views.pending_approvals.is_empty());
+        let recent = views.recent_execs;
         assert_eq!(recent.len(), 1);
         assert_eq!(recent[0].status, ExecJobStatus::Expired);
         assert_eq!(recent[0].actor.as_deref(), Some("expired"));
@@ -3151,15 +3385,73 @@ mod tests {
         assert!(audit_raw.contains("\"actor\":\"expired\""));
 
         // Expired session is retained in view with expired=true, removed from active map
-        let sessions = exec.active_sessions();
+        let sessions = exec.views().sessions;
         assert_eq!(sessions.len(), 1);
         assert!(sessions[0].expired);
         assert!(exec.state.lock().unwrap().sessions.is_empty());
 
         // Revoking sessions clears expired ones too
         exec.revoke_sessions();
-        assert!(exec.active_sessions().is_empty());
+        assert!(exec.views().sessions.is_empty());
 
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn deadlines_follow_first_clock_including_sleep_and_rollback() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(10);
+        assert_eq!(
+            remaining(deadline, 20_000, now, 10_000),
+            Duration::from_secs(10)
+        );
+        // Wall-clock rollback must never extend remaining duration past monotonic deadline.
+        assert_eq!(
+            remaining(deadline, 20_000, now, 1_000),
+            Duration::from_secs(10)
+        );
+        // Monotonic reaching deadline expires even if wall clock rolled back.
+        assert!(remaining(deadline, 20_000, deadline, 0).is_zero());
+        // Wall-clock advancing past wall deadline expires even if Instant paused during sleep.
+        assert!(remaining(deadline, 20_000, now, 20_000).is_zero());
+        assert!(remaining(deadline, 20_000, now, 90_000).is_zero());
+        // visible_expiry_at stays anchored to current wall_ms + remaining.
+        assert_eq!(visible_expiry_at(deadline, 20_000, now, 1_000), 11_000);
+    }
+
+    #[test]
+    fn sandbox_probe_revision_rejects_stale_results_and_needs_recheck_filters_errors() {
+        use std::io::{Error, ErrorKind};
+        assert!(!sandbox::needs_recheck(&Error::from(ErrorKind::NotFound)));
+        assert!(!sandbox::needs_recheck(&sandbox::backend_error(
+            Error::from(ErrorKind::Interrupted)
+        )));
+        assert!(sandbox::needs_recheck(&sandbox::backend_error(
+            Error::from(ErrorKind::NotFound)
+        )));
+
+        let home = std::env::temp_dir().join(format!("muse-probe-rev-{}", token::generate()));
+        std::fs::create_dir_all(&home).unwrap();
+        let (access, _) = AccessRuntime::open(&RuntimeProfile {
+            kind: ProfileKind::Development,
+            home: home.clone(),
+            onboarding_qa: false,
+        });
+        let exec = ExecRuntime::new(&home, true, access);
+        let first = exec.begin_probe();
+        let second = exec.begin_probe();
+        let mut unsupported = sandbox::probe_sandbox();
+        unsupported.backend = SandboxBackend::Unsupported;
+        assert_eq!(exec.apply_probe(second, unsupported), Some(false));
+        assert!(!exec.is_enabled());
+        let ok_probe = sandbox::probe_sandbox();
+        // Stale first revision must be ignored.
+        assert_eq!(exec.apply_probe(first, ok_probe.clone()), None);
+        assert!(!exec.is_enabled());
+        // Fresh revision recovers according to saved preference.
+        let third = exec.begin_probe();
+        assert_eq!(exec.apply_probe(third, ok_probe), Some(true));
+        assert!(exec.is_enabled());
         let _ = std::fs::remove_dir_all(home);
     }
 

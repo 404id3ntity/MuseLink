@@ -473,7 +473,7 @@ pub(crate) fn mkdir(target: &Resolved) -> Result<(), Error> {
     Ok(())
 }
 
-fn unlink_at(directory: &File, name: &OsStr) -> Result<(), Error> {
+pub(crate) fn unlink_at(directory: &File, name: &OsStr) -> Result<(), Error> {
     let c_name = cstring(name)?;
     if unsafe { libc::unlinkat(directory.as_raw_fd(), c_name.as_ptr(), 0) } != 0 {
         return Err(last_error());
@@ -482,29 +482,11 @@ fn unlink_at(directory: &File, name: &OsStr) -> Result<(), Error> {
 }
 
 pub(crate) fn write(target: &Resolved, bytes: &[u8]) -> Result<(), Error> {
-    let path = relative(target)?;
-    let name = path.file_name().ok_or(Error::IsDirectory)?;
-    let parent_path = path.parent().ok_or(Error::Escape)?;
-    let directory = ensure_directory(target, parent_path)?;
-    revalidate_directory(target, parent_path, &directory)?;
+    write_with(target, |temp| temp.write_all(bytes))
+}
 
-    let mut existing_mode: Option<libc::mode_t> = None;
-    match open_at(&directory, name, false) {
-        Ok(existing) => {
-            let mode = fstat(&existing)?.st_mode;
-            if is_dir(mode) {
-                return Err(Error::IsDirectory);
-            }
-            if !is_reg(mode) {
-                return Err(not_regular_file());
-            }
-            existing_mode = Some(mode & 0o0777);
-        }
-        Err(Error::Missing) => (),
-        Err(error) => return Err(error),
-    }
-
-    let (temp_name, mut temp) = (0..4)
+pub(crate) fn private_temp(directory: &File) -> Result<(String, File), Error> {
+    (0..4)
         .find_map(|_| {
             let temp_name = format!(".muse-{}.tmp", crate::core::token::generate());
             let c_name = match cstring(OsStr::new(&temp_name)) {
@@ -534,19 +516,64 @@ pub(crate) fn write(target: &Resolved, bytes: &[u8]) -> Result<(), Error> {
             }
             let file = owned_file(fd);
             if let Err(error) = fchmod(&file, 0o600) {
-                let _ = unlink_at(&directory, OsStr::new(&temp_name));
+                let _ = unlink_at(directory, OsStr::new(&temp_name));
                 return Some(Err(error));
             }
             Some(Ok((temp_name, file)))
         })
-        .ok_or(Error::Changed)??;
+        .ok_or(Error::Changed)?
+}
+
+pub(crate) fn write_with(
+    target: &Resolved,
+    write_body: impl FnOnce(&mut File) -> std::io::Result<()>,
+) -> Result<(), Error> {
+    let path = relative(target)?;
+    let name = path.file_name().ok_or(Error::IsDirectory)?;
+    let parent_path = path.parent().ok_or(Error::Escape)?;
+    let directory = ensure_directory(target, parent_path)?;
+    revalidate_directory(target, parent_path, &directory)?;
+
+    let existing = match open_at(&directory, name, false) {
+        Ok(existing) => {
+            let stat = fstat(&existing)?;
+            let mode = stat.st_mode;
+            if is_dir(mode) {
+                return Err(Error::IsDirectory);
+            }
+            if !is_reg(mode) {
+                return Err(not_regular_file());
+            }
+            Some((existing, stat))
+        }
+        Err(Error::Missing) => None,
+        Err(error) => return Err(error),
+    };
+
+    let (temp_name, mut temp) = private_temp(&directory)?;
+    let temp_stat = fstat(&temp)?;
+    let staged = || {
+        fstatat_name(&directory, OsStr::new(&temp_name))
+            .is_ok_and(|s| s.st_dev == temp_stat.st_dev && s.st_ino == temp_stat.st_ino)
+    };
 
     let result = (|| {
-        temp.write_all(bytes)?;
+        write_body(&mut temp)?;
         temp.sync_all()?;
         revalidate_directory(target, parent_path, &directory)?;
 
-        let final_mode = existing_mode.unwrap_or_else(|| 0o666 & !current_umask());
+        let final_mode = match (&existing, fstatat_name(&directory, name)) {
+            (Some((_, old)), Ok(current))
+                if old.st_dev == current.st_dev && old.st_ino == current.st_ino =>
+            {
+                old.st_mode & 0o0777
+            }
+            (None, Err(Error::Missing)) => 0o666 & !current_umask(),
+            _ => return Err(Error::Changed),
+        };
+        if !staged() {
+            return Err(Error::Changed);
+        }
         fchmod(&temp, final_mode)?;
 
         let c_temp = cstring(OsStr::new(&temp_name))?;
@@ -563,18 +590,15 @@ pub(crate) fn write(target: &Resolved, bytes: &[u8]) -> Result<(), Error> {
             return Err(last_error());
         }
 
-        // Capture inode identity from the still-open temp fd, then confirm the final name.
-        let temp_st = fstat(&temp)?;
-        drop(temp);
-        let final_st = fstatat_name(&directory, name)?;
-        if temp_st.st_dev != final_st.st_dev || temp_st.st_ino != final_st.st_ino {
+        let final_st = fstatat_name(&directory, name).map_err(|_| Error::Changed)?;
+        if temp_stat.st_dev != final_st.st_dev || temp_stat.st_ino != final_st.st_ino {
             return Err(Error::Changed);
         }
         revalidate_directory(target, parent_path, &directory)?;
         Ok(())
     })();
 
-    if result.is_err() {
+    if result.is_err() && staged() {
         let _ = unlink_at(&directory, OsStr::new(&temp_name));
     }
     result

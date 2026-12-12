@@ -204,8 +204,8 @@ fn spawn_with_bwrap(
     bwrap_args.push(program.as_os_str().to_os_string());
     bwrap_args.extend(prog_args);
 
-    let proc =
-        spawn_unix_command::<fn() -> io::Result<()>>(bwrap, &bwrap_args, spec, cancel, None)?;
+    let proc = spawn_unix_command::<fn() -> io::Result<()>>(bwrap, &bwrap_args, spec, cancel, None)
+        .map_err(|error| super::wrapper_error(error, bwrap))?;
     Ok((proc, display_cmd))
 }
 
@@ -305,11 +305,14 @@ fn spawn_with_landlock(
             0
         };
 
-    // 预先把所有字符串分配在 fork 之前，确保 pre_exec 闭包内不触发堆分配（async-signal-safe）
+    // 预先把所有字符串分配在 fork 之前，确保 pre_exec 闭包内不触发堆分配（async-signal-safe）。
+    // 子进程只能通过 errno 向 Command::spawn 返回错误；仅在 Landlock 系统调用本身失败时
+    // 返回保留 errno (ENOLINK)，避免把工作区 open() 失败或 EMFILE 误判为沙箱后端失效。
     let hook = move || -> io::Result<()> {
+        let landlock_err = || io::Error::from_raw_os_error(libc::ENOLINK);
         // 1) Landlock 要求进程先设置 PR_SET_NO_NEW_PRIVS
         if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
-            return Err(io::Error::last_os_error());
+            return Err(landlock_err());
         }
         // 2) 创建仅拦截所有写/改/删能力的规则集（保留常规只读与执行权限）
         let attr = LandlockRulesetAttr {
@@ -324,13 +327,14 @@ fn spawn_with_landlock(
             )
         };
         if ruleset_fd < 0 {
-            return Err(io::Error::last_os_error());
+            return Err(landlock_err());
         }
         let ruleset_fd = ruleset_fd as i32;
 
         let add_path_rule = |path: &CString, allowed: u64| -> io::Result<()> {
             let fd = unsafe { libc::open(path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
             if fd < 0 {
+                // 工作区/临时目录不可打开属于请求或系统 FD 错误，不标记为 Landlock 失效。
                 return Err(io::Error::last_os_error());
             }
             let path_attr = LandlockPathBeneathAttr {
@@ -346,15 +350,14 @@ fn spawn_with_landlock(
                     0u32,
                 )
             };
-            let err = if ret != 0 {
-                Some(io::Error::last_os_error())
-            } else {
-                None
-            };
             unsafe {
                 libc::close(fd);
             }
-            if let Some(e) = err { Err(e) } else { Ok(()) }
+            if ret != 0 {
+                Err(landlock_err())
+            } else {
+                Ok(())
+            }
         };
 
         for dir in &writable_dirs {
@@ -370,21 +373,25 @@ fn spawn_with_landlock(
         // 3) 将规则集施加到当前子进程（从此不可撤销并自动被所有后代进程继承）
         let restrict_ret =
             unsafe { libc::syscall(libc::SYS_landlock_restrict_self, ruleset_fd, 0u32) };
-        let restrict_err = if restrict_ret != 0 {
-            Some(io::Error::last_os_error())
-        } else {
-            None
-        };
         unsafe {
             libc::close(ruleset_fd);
         }
-        if let Some(e) = restrict_err {
-            return Err(e);
+        if restrict_ret != 0 {
+            return Err(landlock_err());
         }
         Ok(())
     };
 
-    let proc = spawn_unix_command(&program, &prog_args, spec, cancel, Some(hook))?;
+    let proc = spawn_unix_command(&program, &prog_args, spec, cancel, Some(hook)).map_err(|e| {
+        if e.raw_os_error() == Some(libc::ENOLINK) {
+            super::backend_error(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "landlock sandbox unavailable",
+            ))
+        } else {
+            e
+        }
+    })?;
     Ok((proc, display_cmd))
 }
 

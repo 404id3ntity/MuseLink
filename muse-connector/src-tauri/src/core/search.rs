@@ -7,9 +7,11 @@ use std::fs::{self, ReadDir};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
+
+pub(crate) mod mixed;
 
 use super::access::{
     canonicalize_direct, is_network_path, is_reparse, protected_path, reject_network_root_reparse,
@@ -17,9 +19,9 @@ use super::access::{
 };
 
 const INDEX_VERSION: u32 = 1;
-const DEFAULT_RESULTS: usize = 30;
-const MAX_RESULTS: usize = 100;
-const MAX_RESPONSE_BYTES: usize = 48 * 1024;
+pub(super) const DEFAULT_RESULTS: usize = 30;
+pub(super) const MAX_RESULTS: usize = 100;
+pub(super) const MAX_RESPONSE_BYTES: usize = 48 * 1024;
 const MAX_PATH_BYTES: usize = 8192;
 const MAX_INDEX_ENTRIES: usize = 4_000_000;
 const MAX_INDEX_PATH_BYTES: usize = 384 * 1024 * 1024;
@@ -27,7 +29,7 @@ const MAX_CACHE_BYTES: u64 = 768 * 1024 * 1024;
 const MAX_SCAN_DEPTH: usize = 256;
 const SCAN_BATCH: usize = 2048;
 const SCAN_SLICE: Duration = Duration::from_millis(180);
-const CURSOR_TTL: Duration = Duration::from_secs(300);
+pub(super) const CURSOR_TTL: Duration = Duration::from_secs(300);
 const MAX_CURSORS: usize = 128;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -453,6 +455,47 @@ impl Query {
         state.finish()
     }
 
+    pub(super) fn normalized_signature(request: &SearchRequest) -> Result<u64, SearchError> {
+        let limit = request.limit.unwrap_or(DEFAULT_RESULTS);
+        let invalid_dates = matches!((request.modified_since_ms, request.modified_before_ms),
+            (Some(since), Some(before)) if since >= before);
+        if request.name.len() > 512
+            || request.extensions.len() > 32
+            || !(1..=MAX_RESULTS).contains(&limit)
+            || invalid_dates
+            || request
+                .cursor
+                .as_ref()
+                .is_some_and(|token| token.len() > 64 || request.refresh)
+        {
+            return Err(SearchError::Invalid);
+        }
+        let mut extensions = Vec::with_capacity(request.extensions.len());
+        for extension in &request.extensions {
+            let extension = extension.trim_start_matches('.');
+            if extension.is_empty()
+                || extension.len() > 32
+                || extension.contains(['.', '/', '\\', ':'])
+            {
+                return Err(SearchError::Invalid);
+            }
+            extensions.push(extension.to_lowercase());
+        }
+        extensions.sort_unstable();
+        extensions.dedup();
+        let name = request.name.trim().to_lowercase();
+        let mut state = DefaultHasher::new();
+        (
+            request.root.as_deref(),
+            &name,
+            &extensions,
+            request.modified_since_ms,
+            request.modified_before_ms,
+        )
+            .hash(&mut state);
+        Ok(state.finish())
+    }
+
     fn matches_time(&self, modified_ms: Option<u64>) -> bool {
         self.since
             .is_none_or(|since| modified_ms.is_some_and(|time| time >= since))
@@ -576,6 +619,7 @@ pub struct SearchIndex {
     cache_write: Mutex<()>,
     state: Mutex<State>,
     dirty: AtomicBool,
+    generation: AtomicU64,
     #[cfg(any(windows, target_os = "macos"))]
     external_pages: Mutex<VecDeque<ExternalCursor>>,
 }
@@ -605,13 +649,19 @@ impl SearchIndex {
             cache_write: Mutex::new(()),
             state: Mutex::new(State::default()),
             dirty: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
             #[cfg(any(windows, target_os = "macos"))]
             external_pages: Mutex::new(VecDeque::new()),
         }
     }
 
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(AtomicOrdering::Acquire)
+    }
+
     pub fn mark_dirty(&self) {
         self.dirty.store(true, AtomicOrdering::Release);
+        self.generation.fetch_add(1, AtomicOrdering::AcqRel);
         #[cfg(any(windows, target_os = "macos"))]
         self.external_pages.lock().unwrap().clear();
     }
@@ -801,6 +851,7 @@ impl SearchIndex {
         } else {
             if request.refresh {
                 engine.clear_cache();
+                self.generation.fetch_add(1, AtomicOrdering::AcqRel);
             }
             let roots: Vec<_> = roots.values().cloned().collect();
             let Some(candidates) = engine.query(
@@ -995,6 +1046,7 @@ impl SearchIndex {
         if dirty || state.root_stamps != stamps {
             state.cursors.clear();
             state.current = false;
+            self.generation.fetch_add(1, AtomicOrdering::AcqRel);
         }
         if dirty {
             state.scan = None;
@@ -1060,6 +1112,7 @@ impl SearchIndex {
             state.cursors.clear();
             state.root_stamps = stamps;
             state.current = true;
+            self.generation.fetch_add(1, AtomicOrdering::AcqRel);
         }
 
         let completed = if state

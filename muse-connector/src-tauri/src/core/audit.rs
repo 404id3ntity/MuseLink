@@ -180,6 +180,168 @@ struct Buffer {
     entries: VecDeque<LogRecord>,
     error: Option<String>,
 }
+
+struct ClearFile {
+    path: PathBuf,
+    source: std::fs::File,
+    original: (u64, std::time::SystemTime),
+}
+
+pub(crate) struct ClearPlan<'a> {
+    log: &'a Audit,
+    state: std::sync::MutexGuard<'a, Buffer>,
+    dir: Option<std::fs::File>,
+    files: Vec<ClearFile>,
+}
+
+impl ClearPlan<'_> {
+    pub(crate) fn commit(mut self) -> Result<(), String> {
+        let Some(dir) = self.dir.take() else {
+            // Log directory did not exist at prepare time; clear in-memory entries cleanly.
+            let next = self.state.seq + 1;
+            *self.state = Buffer {
+                seq: next,
+                cleared_seq: next,
+                ..Buffer::default()
+            };
+            return Ok(());
+        };
+        let mut changed = false;
+        let same_parent = || {
+            self.log.path.parent().is_some_and(|path| {
+                super::handle::open_directory(path).is_ok_and(|current| same_object(&current, &dir))
+            })
+        };
+        let present = |path: &Path| {
+            !matches!(
+                std::fs::symlink_metadata(path),
+                Err(e) if e.kind() == io::ErrorKind::NotFound
+            )
+        };
+        let refresh_partial = |state: &mut Buffer| {
+            let memory = state
+                .entries
+                .iter()
+                .filter(|r| !r.persisted)
+                .cloned()
+                .collect();
+            self.log.rebuild_after_cleanup(state, memory, true)
+        };
+
+        // Preflight check before mutating any file. On failure with zero files
+        // removed, leave `cleared_seq` and the live cache untouched.
+        if !same_parent()
+            || self
+                .log
+                .retained_paths()
+                .any(|path| !self.files.iter().any(|file| file.path == path) && present(&path))
+        {
+            return Err(clear_changed_error());
+        }
+        #[cfg(unix)]
+        if self.files.iter().any(|file| {
+            !still_at(&file.source, &file.path) || stamp(&file.source).ok() != Some(file.original)
+        }) {
+            return Err(clear_changed_error());
+        }
+        #[cfg(windows)]
+        if self
+            .files
+            .iter()
+            .any(|file| stamp(&file.source).ok() != Some(file.original))
+        {
+            return Err(clear_changed_error());
+        }
+
+        for file in self.files {
+            let remove = || -> Result<(), String> {
+                if !same_parent() {
+                    return Err(clear_changed_error());
+                }
+                #[cfg(unix)]
+                if !still_at(&file.source, &file.path)
+                    || stamp(&file.source).ok() != Some(file.original)
+                {
+                    return Err(clear_changed_error());
+                }
+                #[cfg(windows)]
+                if stamp(&file.source).ok() != Some(file.original) {
+                    return Err(clear_changed_error());
+                }
+                #[cfg(test)]
+                if changed && FAIL_AFTER.with(|f| f.get() == Some(1)) {
+                    return Err(clear_io_error(io::ErrorKind::PermissionDenied.into()));
+                }
+                #[cfg(unix)]
+                let result = super::handle::unlink_at(&dir, file.path.file_name().unwrap());
+                #[cfg(windows)]
+                let result = super::handle::delete_on_close(&file.source);
+                result.map_err(|err| match err {
+                    super::handle::Error::Changed => clear_busy_error(),
+                    super::handle::Error::Io(io_err) => clear_io_error(io_err),
+                    _ => clear_changed_error(),
+                })
+            };
+            if let Err(err) = remove() {
+                if changed {
+                    let _ = refresh_partial(&mut self.state);
+                    return Err(Audit::partial_clear_error());
+                }
+                return Err(err);
+            }
+            changed = true;
+            // `file` drops here: on Windows the exclusive handle closes and NTFS
+            // immediately removes the directory entry (no DELETE_PENDING).
+        }
+
+        // Verify no unexpected external file appeared during removal.
+        if !same_parent() || self.log.retained_paths().any(|path| present(&path)) {
+            if changed {
+                let _ = refresh_partial(&mut self.state);
+                return Err(Audit::partial_clear_error());
+            }
+            return Err(clear_changed_error());
+        }
+        let next = self.state.seq + 1;
+        *self.state = Buffer {
+            seq: next,
+            cleared_seq: next,
+            ..Buffer::default()
+        };
+        Ok(())
+    }
+}
+
+fn clear_changed_error() -> String {
+    crate::profile::msg(
+        "日志文件已变化或无法安全读取，请重试。",
+        "Log files changed or could not be accessed safely. Retry.",
+        "ログファイルが変更されたか安全に読み取れません。再試行してください。",
+        "로그 파일이 변경되었거나 안전하게 읽을 수 없습니다. 다시 시도하세요.",
+    )
+}
+
+fn clear_busy_error() -> String {
+    crate::profile::msg(
+        "日志文件正被占用，请稍后重试。",
+        "A log file is currently in use. Try again shortly.",
+        "ログファイルが使用中です。しばらくしてから再試行してください。",
+        "로그 파일이 사용 중입니다. 잠시 후 다시 시도하세요.",
+    )
+}
+
+fn clear_io_error(e: io::Error) -> String {
+    match e.kind() {
+        io::ErrorKind::PermissionDenied => crate::profile::msg(
+            "清除日志文件失败，请检查日志目录权限。",
+            "Failed to clear the log file. Check log folder permissions.",
+            "ログファイルの消去に失敗しました。ログフォルダーの権限を確認してください。",
+            "로그 파일을 지우지 못했습니다. 로그 폴더 권한을 확인하세요.",
+        ),
+        _ if matches!(e.raw_os_error(), Some(32 | 33)) => clear_busy_error(),
+        _ => clear_changed_error(),
+    }
+}
 pub struct Audit {
     path: PathBuf,
     max_bytes: u64,
@@ -312,12 +474,30 @@ impl Audit {
                 && !parent.as_os_str().is_empty()
             {
                 std::fs::create_dir_all(parent)?;
+                super::access::reject_reparse_ancestors(parent).map_err(io::Error::other)?;
             }
-            let mut f = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.path)?;
-            if state.needs_separator && f.metadata()?.len() > 0 {
+            let mut options = std::fs::OpenOptions::new();
+            options.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .mode(0o600);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                options.custom_flags(
+                    windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+                );
+            }
+            let mut f = options.open(&self.path)?;
+            let metadata = f.metadata()?;
+            if !metadata.is_file() || super::access::is_reparse(&metadata) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            if state.needs_separator && metadata.len() > 0 {
                 writeln!(f)?;
             }
             let written = writeln!(f, "{line}");
@@ -411,6 +591,12 @@ impl Audit {
         }
         result
     }
+    pub(crate) fn cleared_seq(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cleared_seq
+    }
     pub fn recent(&self, after: Option<u64>, limit: usize) -> LogBatch {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let gap = after.is_some_and(|seq| {
@@ -441,6 +627,14 @@ impl Audit {
     }
     /// An export has its own snapshot. Never replace the live log or advance a subscriber's cursor.
     pub(crate) fn export_snapshot(&self, history: bool) -> LogBatch {
+        self.export_cancellable(history, &std::sync::atomic::AtomicBool::new(false))
+    }
+
+    pub(crate) fn export_cancellable(
+        &self,
+        history: bool,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> LogBatch {
         let (files, cached, cleared_seq) = {
             // Pin handles and lengths together with the buffer. Rotation/append may resume
             // while the worker reads, without moving the boundary of this export.
@@ -485,6 +679,15 @@ impl Audit {
             rows.push_back(record);
         };
         for file in files {
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                return LogBatch {
+                    entries: Vec::new(),
+                    last_seq: cleared_seq,
+                    gap: false,
+                    truncated: false,
+                    error: None,
+                };
+            }
             let (mut file, len) = match file {
                 Ok(f) => f,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -494,20 +697,52 @@ impl Audit {
                 }
             };
             let offset = len.saturating_sub(MAX_HISTORY_BYTES);
-            let mut bytes = Vec::with_capacity((len - offset) as usize);
-            if file.seek(SeekFrom::Start(offset)).is_err()
-                || file.take(len - offset).read_to_end(&mut bytes).is_err()
-                || bytes.len() as u64 != len - offset
-            {
+            if file.seek(SeekFrom::Start(offset)).is_err() {
                 incomplete = true;
                 continue;
             }
-            let mut lines = bytes.split(|&b| b == b'\n');
+            let mut input = io::BufReader::with_capacity(64 * 1024, file.take(len - offset));
             if offset > 0 {
-                lines.next();
                 truncated = true;
+                if input.skip_until(b'\n').is_err() {
+                    incomplete = true;
+                    continue;
+                }
             }
-            for line in lines {
+            let mut raw = Vec::new();
+            loop {
+                if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                    return LogBatch {
+                        entries: Vec::new(),
+                        last_seq: cleared_seq,
+                        gap: false,
+                        truncated: false,
+                        error: None,
+                    };
+                }
+                raw.clear();
+                match (&mut input)
+                    .take(MAX_EXPORT_LINE_BYTES as u64 + 1)
+                    .read_until(b'\n', &mut raw)
+                {
+                    Ok(0) => {
+                        incomplete |= input.get_ref().limit() != 0;
+                        break;
+                    }
+                    Err(_) => {
+                        incomplete = true;
+                        break;
+                    }
+                    Ok(n) if n > MAX_EXPORT_LINE_BYTES && !raw.ends_with(b"\n") => {
+                        incomplete = true;
+                        if input.skip_until(b'\n').is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    _ => (),
+                }
+                let line = raw.strip_suffix(b"\n").unwrap_or(&raw);
                 if line.is_empty() {
                     continue;
                 }
@@ -515,10 +750,6 @@ impl Audit {
                     incomplete = true;
                     continue;
                 };
-                if text.len() > MAX_EXPORT_LINE_BYTES {
-                    incomplete = true;
-                    continue;
-                }
                 push_bounded(
                     &mut rows,
                     &mut total_bytes,
@@ -646,220 +877,277 @@ impl Audit {
         }
         total
     }
-    pub fn clear(&self) -> Result<(), String> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        for path in
-            std::iter::once(self.path.clone()).chain((1..=self.keep).map(|n| suffix(&self.path, n)))
-        {
-            match std::fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    return Err(crate::profile::msgf(
-                        "清除日志文件失败：{}",
-                        "Failed to clear the log file: {}",
-                        "ログファイルの消去に失敗しました: {}",
-                        "로그 파일을 지우지 못했습니다: {}",
-                        &[&e.kind()],
-                    ));
-                }
-            }
-        }
-        state.entries.clear();
-        state.truncated = false;
-        state.needs_separator = false;
-        state.error = None;
-        state.seq += 1;
-        state.cleared_seq = state.seq;
-        Ok(())
+    pub(crate) fn partial_clear_error() -> String {
+        crate::profile::msg(
+            "仅清除了部分日志，请检查文件后重试。",
+            "Only some logs were cleared. Check the files and retry.",
+            "一部のログのみ削除しました。ファイルを確認して再試行してください。",
+            "일부 로그만 삭제했습니다. 파일을 확인하고 다시 시도하세요.",
+        )
     }
 
-    pub fn prune_deleted_muse_entries(
-        &self,
-        active_token_ids: &std::collections::HashSet<String>,
-        active_token_names: &std::collections::HashSet<String>,
-    ) -> Result<usize, String> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let fail = |kind: io::ErrorKind| {
-            crate::profile::msgf(
-                "清除日志文件失败：{}",
-                "Failed to clear the log file: {}",
-                "ログファイルの消去に失敗しました: {}",
-                "로그 파일을 지우지 못했습니다: {}",
-                &[&kind],
-            )
-        };
-        let mut removed_disk = 0usize;
-        let paths: Vec<PathBuf> = std::iter::once(self.path.clone())
-            .chain((1..=self.keep).map(|n| suffix(&self.path, n)))
-            .collect();
-        for (file_idx, path) in paths.iter().enumerate() {
-            let (mut file, _len) = match open_log_snapshot(path) {
-                Ok(opened) => opened,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(fail(e.kind())),
-            };
-            let mut raw = Vec::new();
-            let read_res = file.read_to_end(&mut raw);
-            drop(file);
-            if let Err(e) = read_res {
-                return Err(fail(e.kind()));
-            }
-            let mut kept = Vec::with_capacity(raw.len());
-            let mut removed_here = 0usize;
-            for line in raw.split(|&b| b == b'\n') {
-                if line.is_empty() {
-                    continue;
-                }
-                let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
-                let drop_line = std::str::from_utf8(trimmed).is_ok_and(|text| {
-                    is_deleted_muse_audit_line(text, active_token_ids, active_token_names)
+    fn retained_paths(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        std::iter::once(self.path.clone()).chain((1..=self.keep).map(|n| suffix(&self.path, n)))
+    }
+
+    /// Preflight all active and archived log files before removing anything.
+    /// On Windows, files are opened exclusively (`share_mode = 0`) so concurrent
+    /// readers fail cleanly at preflight rather than leaving NTFS DELETE_PENDING files.
+    pub(crate) fn prepare_clear(&self) -> Result<ClearPlan<'_>, String> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(clear_changed_error)?;
+        let dir = match super::handle::open_directory(parent) {
+            Ok(dir) => dir,
+            Err(super::handle::Error::Missing) => {
+                return Ok(ClearPlan {
+                    log: self,
+                    state,
+                    dir: None,
+                    files: Vec::new(),
                 });
-                if drop_line {
-                    removed_here += 1;
-                } else {
-                    kept.extend_from_slice(trimmed);
-                    kept.push(b'\n');
-                }
             }
-            if removed_here == 0 {
-                continue;
+            Err(super::handle::Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(ClearPlan {
+                    log: self,
+                    state,
+                    dir: None,
+                    files: Vec::new(),
+                });
             }
-            removed_disk += removed_here;
-            if kept.is_empty() {
-                match std::fs::remove_file(path) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(fail(e.kind())),
-                }
-                continue;
-            }
-            let parent = path.parent().unwrap_or_else(|| Path::new("."));
-            let stem = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("audit.log");
-            let mut tmp_file = None;
-            let mut tmp_path = PathBuf::new();
-            for attempt in 0..8u32 {
-                let candidate = parent.join(format!(
-                    ".{stem}.prune.{}.{}.{file_idx}.{attempt}.tmp",
-                    std::process::id(),
-                    state.seq
-                ));
-                let mut opts = std::fs::OpenOptions::new();
-                opts.write(true).create_new(true);
-                #[cfg(unix)]
+            Err(super::handle::Error::Io(e)) => return Err(clear_io_error(e)),
+            Err(_) => return Err(clear_changed_error()),
+        };
+        let mut files = Vec::new();
+        for path in self.retained_paths() {
+            let source = match open_log_file(&path, true) {
+                Ok((file, _)) => file,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(clear_io_error(e)),
+            };
+            let original = stamp(&source).map_err(clear_io_error)?;
+            files.push(ClearFile {
+                path,
+                source,
+                original,
+            });
+        }
+        Ok(ClearPlan {
+            log: self,
+            state,
+            dir: Some(dir),
+            files,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn clear(&self) -> Result<(), String> {
+        self.prepare_clear()?.commit()
+    }
+
+    /// Prune entries belonging to deleted Muse `token_id`s across active and archived
+    /// audit logs. Staging runs outside the append lock and only allocates a temp file
+    /// when a file actually contains entries to remove. Before releasing `self.state`,
+    /// all staged Windows handles are dropped so concurrent `append()` never hits
+    /// `ERROR_SHARING_VIOLATION`.
+    pub(crate) fn prune_deleted_muse_entries(
+        &self,
+        ids: &std::collections::HashSet<String>,
+        validate: impl FnOnce() -> Result<(), String>,
+    ) -> Result<usize, String> {
+        if self.kind != "audit" {
+            return Err(clear_changed_error());
+        }
+        let seq = self.state.lock().unwrap_or_else(|e| e.into_inner()).seq;
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(clear_changed_error)?;
+        let dir = match super::handle::open_directory(parent) {
+            Ok(dir) => Some(dir),
+            Err(super::handle::Error::Missing) => None,
+            Err(super::handle::Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(super::handle::Error::Io(e)) => return Err(clear_io_error(e)),
+            Err(_) => return Err(clear_changed_error()),
+        };
+
+        let mut staged = Vec::new();
+        if let Some(ref dir_handle) = dir {
+            for path in self.retained_paths() {
+                if let Some(item) =
+                    Replacement::prepare(dir_handle, path, ids).map_err(clear_io_error)?
                 {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    opts.mode(0o600);
+                    staged.push(item);
                 }
-                match opts.open(&candidate) {
-                    Ok(f) => {
-                        tmp_file = Some(f);
-                        tmp_path = candidate;
-                        break;
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                    Err(e) => return Err(fail(e.kind())),
-                }
-            }
-            let mut f = tmp_file.ok_or_else(|| fail(io::ErrorKind::AlreadyExists))?;
-            if let Err(e) = f.write_all(&kept).and_then(|()| f.sync_all()) {
-                drop(f);
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(fail(e.kind()));
-            }
-            drop(f);
-            if let Err(e) = std::fs::rename(&tmp_path, path) {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(fail(e.kind()));
             }
         }
 
-        let mut removed_unpersisted = 0usize;
-        let mut removed_mem = 0usize;
-        let mut surviving_unpersisted = Vec::new();
-        let mut surviving_mem = VecDeque::with_capacity(state.entries.len());
-        for entry in std::mem::take(&mut state.entries) {
-            if is_deleted_muse_audit_line(&entry.text, active_token_ids, active_token_names) {
-                removed_mem += 1;
-                if !entry.persisted {
-                    removed_unpersisted += 1;
+        // Verify token store + version while acquiring the append lock; release token
+        // verification lock before disk I/O so API traffic is not stalled.
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(err) = validate() {
+            drop(staged);
+            return Err(err);
+        }
+        if seq != state.seq
+            || dir
+                .as_ref()
+                .is_some_and(|d| staged.iter().any(|r| !r.valid(d)))
+        {
+            drop(staged);
+            return Err(clear_changed_error());
+        }
+
+        let mut removed = 0usize;
+        let mut failed = false;
+        if let Some(ref dir_handle) = dir {
+            for item in &mut staged {
+                #[cfg(test)]
+                if FAIL_AFTER.with(|f| f.get() == Some(removed)) {
+                    failed = true;
+                    break;
                 }
+                if !item.valid(dir_handle) || item.commit(dir_handle).is_err() {
+                    failed = true;
+                    break;
+                }
+                removed += item.removed;
+            }
+        }
+        // CRITICAL (Windows): drop all staged/renamed file handles BEFORE dropping
+        // `self.state` so subsequent `append()` calls never encounter ERROR_SHARING_VIOLATION.
+        drop(staged);
+        drop(dir);
+
+        if failed && removed == 0 {
+            return Err(clear_changed_error());
+        }
+
+        let mut memory = VecDeque::new();
+        for row in state.entries.iter().filter(|e| !e.persisted) {
+            if !failed && is_deleted_muse_audit_line(&row.text, ids) {
+                removed += 1;
             } else {
-                if !entry.persisted {
-                    surviving_unpersisted.push(entry.clone());
-                }
-                surviving_mem.push_back(entry);
+                memory.push_back(row.clone());
             }
         }
-
-        let removed_total = removed_disk + removed_unpersisted;
-        if removed_disk == 0 && removed_mem == 0 {
-            state.entries = surviving_mem;
+        if removed == 0 {
             return Ok(0);
         }
+        self.rebuild_after_cleanup(&mut state, memory, failed)?;
+        Ok(removed)
+    }
 
-        // 若磁盘有清理且当前活跃日志文件仍在，用最新磁盘尾部回填内存缓存并保留未落盘记录。
-        let mut next_entries = surviving_mem;
-        if removed_disk > 0 {
-            match open_log_snapshot(&self.path).and_then(|(file, _)| history_tail(file)) {
+    fn rebuild_after_cleanup(
+        &self,
+        state: &mut Buffer,
+        memory: VecDeque<LogRecord>,
+        mut failed: bool,
+    ) -> Result<(), String> {
+        state.seq += 1;
+        state.cleared_seq = state.seq;
+        state.entries.clear();
+        state.needs_separator = false;
+        state.truncated = false;
+        let mut remaining = MAX_HISTORY_BYTES;
+        for n in 0..=self.keep {
+            let path = if n == 0 {
+                self.path.clone()
+            } else {
+                suffix(&self.path, n)
+            };
+            let opened = match open_log_snapshot(&path) {
+                Ok((file, len)) => (file, len),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    failed = true;
+                    state.truncated = true;
+                    continue;
+                }
+            };
+            if state.entries.len() >= LOG_CACHE_LIMIT || remaining == 0 {
+                if opened.1 > 0 {
+                    state.truncated = true;
+                }
+                break;
+            }
+            match history_tail_bounded(opened.0, remaining) {
                 Ok((bytes, truncated)) => {
-                    state.truncated = truncated;
-                    state.needs_separator = !bytes.is_empty() && !bytes.ends_with(b"\n");
-                    let mut reloaded = VecDeque::new();
-                    for line in io::Cursor::new(bytes).lines().map_while(Result::ok) {
-                        reloaded.push_back(LogRecord {
+                    remaining = remaining.saturating_sub(bytes.len() as u64);
+                    state.truncated |= truncated;
+                    if n == 0 {
+                        state.needs_separator = !bytes.is_empty() && !bytes.ends_with(b"\n");
+                    }
+                    for raw in bytes
+                        .rsplit(|b| *b == b'\n')
+                        .filter(|line| !line.is_empty())
+                    {
+                        if state.entries.len() >= LOG_CACHE_LIMIT {
+                            state.truncated = true;
+                            break;
+                        }
+                        let Ok(text) = std::str::from_utf8(raw) else {
+                            failed = true;
+                            continue;
+                        };
+                        state.entries.push_front(LogRecord {
                             seq: 0,
                             kind: self.kind.clone(),
-                            text: line,
+                            text: self.redact(text.trim_end_matches('\r')),
                             persisted: true,
                         });
                     }
-                    for entry in surviving_unpersisted {
-                        if reloaded.len() >= LOG_CACHE_LIMIT {
-                            reloaded.pop_front();
-                            state.truncated = true;
-                        }
-                        reloaded.push_back(entry);
-                    }
-                    next_entries = reloaded;
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    state.truncated = false;
-                    state.needs_separator = false;
                 }
                 Err(_) => {
-                    state.needs_separator = false;
+                    failed = true;
+                    state.truncated = true;
                 }
             }
         }
-
-        state.seq += 1;
-        state.cleared_seq = state.seq;
-        for entry in &mut next_entries {
-            state.seq += 1;
-            entry.seq = state.seq;
+        for mut row in memory {
+            if state.entries.len() >= LOG_CACHE_LIMIT {
+                state.entries.pop_front();
+                state.truncated = true;
+            }
+            row.text = self.redact(&row.text);
+            state.entries.push_back(row);
         }
-        state.entries = next_entries;
+        let mut next = state.seq;
+        for row in &mut state.entries {
+            next += 1;
+            row.seq = next;
+        }
+        state.seq = next;
+        if failed {
+            let error = Self::partial_clear_error();
+            state.error = Some(error.clone());
+            return Err(error);
+        }
         state.error = None;
-        Ok(removed_total)
+        Ok(())
     }
+
     fn rotate_if_needed(&self) -> io::Result<()> {
-        match std::fs::metadata(&self.path) {
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(md) if !md.is_file() || super::access::is_reparse(&md) => {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
             Ok(md) if md.len() >= self.max_bytes => {}
             Ok(_) => return Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         }
         let oldest = suffix(&self.path, self.keep);
-        if oldest.exists() {
+        if std::fs::symlink_metadata(&oldest).is_ok() {
             std::fs::remove_file(oldest)?;
         }
         for n in (1..self.keep).rev() {
             let from = suffix(&self.path, n);
-            if from.exists() {
+            if std::fs::symlink_metadata(&from).is_ok() {
                 std::fs::rename(from, suffix(&self.path, n + 1))?;
             }
         }
@@ -873,45 +1161,309 @@ fn extract_log_ts(text: &str) -> Option<&str> {
     (!ts.is_empty()).then_some(ts)
 }
 
-fn is_deleted_muse_audit_line(
-    text: &str,
-    active_token_ids: &std::collections::HashSet<String>,
-    active_token_names: &std::collections::HashSet<String>,
-) -> bool {
-    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(text) else {
-        return false;
-    };
-    let token_id = map
-        .get("token_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if let Some(tid) = token_id {
-        return !active_token_ids.contains(tid);
+fn is_deleted_muse_audit_line(text: &str, ids: &std::collections::HashSet<String>) -> bool {
+    // Reject missing or malformed IDs; display names never prove ownership.
+    // Use Cow<'a, str> so JSON strings with escape sequences still parse cleanly.
+    #[derive(Deserialize)]
+    struct Owner<'a> {
+        token_id: std::borrow::Cow<'a, str>,
     }
-    let token_name = map
-        .get("token_name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if let Some(tname) = token_name {
-        return !active_token_names.contains(tname);
+    serde_json::from_str::<Owner>(text).is_ok_and(|owner| {
+        let id = owner.token_id.trim();
+        (1..=64).contains(&id.len()) && id.bytes().all(is_token_byte) && !ids.contains(id)
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+enum ReplacementAction {
+    Replace {
+        temp_name: String,
+        output: std::fs::File,
+        #[cfg(unix)]
+        dir_clone: std::fs::File,
+    },
+    Remove,
+}
+
+struct Replacement {
+    path: PathBuf,
+    source: Option<std::fs::File>,
+    original: (u64, std::time::SystemTime),
+    action: ReplacementAction,
+    removed: usize,
+    committed: bool,
+}
+
+fn stamp(file: &std::fs::File) -> io::Result<(u64, std::time::SystemTime)> {
+    let meta = file.metadata()?;
+    Ok((meta.len(), meta.modified()?))
+}
+
+fn same_object(a: &std::fs::File, b: &std::fs::File) -> bool {
+    matches!(
+        (super::handle::identify(a), super::handle::identify(b)),
+        (Ok(x), Ok(y)) if x == y
+    )
+}
+
+fn still_at(file: &std::fs::File, path: &Path) -> bool {
+    open_log_snapshot(path).is_ok_and(|(other, _)| same_object(file, &other))
+}
+
+impl Drop for Replacement {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        if let ReplacementAction::Replace {
+            temp_name,
+            output,
+            #[cfg(unix)]
+            dir_clone,
+        } = &self.action
+        {
+            #[cfg(unix)]
+            let _ = super::handle::unlink_at(dir_clone, std::ffi::OsStr::new(temp_name));
+            #[cfg(windows)]
+            {
+                let _ = temp_name;
+                let _ = super::handle::delete_on_close(output);
+            }
+        }
     }
-    false
+}
+
+impl Replacement {
+    fn prepare(
+        dir: &std::fs::File,
+        path: PathBuf,
+        ids: &std::collections::HashSet<String>,
+    ) -> io::Result<Option<Self>> {
+        let (mut source, len) = match open_log_snapshot(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            other => other?,
+        };
+        let original = stamp(&source)?;
+        if len == 0 {
+            return Ok(None);
+        }
+        // Pass 1 (read-only): count deleted vs surviving lines before creating any temp file.
+        let mut removed = 0usize;
+        let mut kept = 0usize;
+        {
+            let mut reader = io::BufReader::with_capacity(64 * 1024, (&mut source).take(len));
+            let mut buf = Vec::new();
+            let mut read = 0u64;
+            while read < len {
+                buf.clear();
+                let n = (&mut reader)
+                    .take(MAX_EXPORT_LINE_BYTES as u64 + 1)
+                    .read_until(b'\n', &mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                read += n as u64;
+                if n > MAX_EXPORT_LINE_BYTES && !buf.ends_with(b"\n") {
+                    // Preserve oversized lines verbatim instead of bricking cleanup.
+                    kept += 1;
+                    let skipped = reader.skip_until(b'\n')?;
+                    read += skipped as u64;
+                    continue;
+                }
+                let trimmed = buf
+                    .strip_suffix(b"\n")
+                    .unwrap_or(&buf)
+                    .strip_suffix(b"\r")
+                    .unwrap_or(buf.strip_suffix(b"\n").unwrap_or(&buf));
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if std::str::from_utf8(trimmed)
+                    .is_ok_and(|line| is_deleted_muse_audit_line(line, ids))
+                {
+                    removed += 1;
+                } else {
+                    kept += 1;
+                }
+            }
+        }
+        if removed == 0 {
+            return Ok(None);
+        }
+        if kept == 0 {
+            return Ok(Some(Self {
+                path,
+                source: Some(source),
+                original,
+                action: ReplacementAction::Remove,
+                removed,
+                committed: false,
+            }));
+        }
+
+        // Pass 2: stream surviving lines into an exclusive sibling temp file.
+        source.seek(SeekFrom::Start(0))?;
+        let (temp_name, output) = super::handle::private_temp(dir)
+            .map_err(|_| io::Error::other("temporary log unavailable"))?;
+        #[cfg(unix)]
+        let dir_clone = dir.try_clone()?;
+        let mut item = Self {
+            path,
+            source: Some(source),
+            original,
+            action: ReplacementAction::Replace {
+                temp_name,
+                output,
+                #[cfg(unix)]
+                dir_clone,
+            },
+            removed,
+            committed: false,
+        };
+        if let ReplacementAction::Replace { output, .. } = &mut item.action {
+            let mut reader =
+                io::BufReader::with_capacity(64 * 1024, item.source.as_mut().unwrap().take(len));
+            let mut out = io::BufWriter::with_capacity(64 * 1024, &*output);
+            let mut buf = Vec::new();
+            let mut read = 0u64;
+            while read < len {
+                buf.clear();
+                let n = (&mut reader)
+                    .take(MAX_EXPORT_LINE_BYTES as u64 + 1)
+                    .read_until(b'\n', &mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                read += n as u64;
+                if n > MAX_EXPORT_LINE_BYTES && !buf.ends_with(b"\n") {
+                    out.write_all(&buf)?;
+                    let mut rest = Vec::new();
+                    let extra = reader.read_until(b'\n', &mut rest)?;
+                    read += extra as u64;
+                    out.write_all(&rest)?;
+                    continue;
+                }
+                let trimmed = buf
+                    .strip_suffix(b"\n")
+                    .unwrap_or(&buf)
+                    .strip_suffix(b"\r")
+                    .unwrap_or(buf.strip_suffix(b"\n").unwrap_or(&buf));
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if !std::str::from_utf8(trimmed)
+                    .is_ok_and(|line| is_deleted_muse_audit_line(line, ids))
+                {
+                    out.write_all(trimmed)?;
+                    out.write_all(b"\n")?;
+                }
+            }
+            out.flush()?;
+            drop(out);
+            output.sync_all()?;
+        }
+        Ok(Some(item))
+    }
+
+    fn same_parent(&self, dir: &std::fs::File) -> bool {
+        self.path.parent().is_some_and(|parent| {
+            super::handle::open_directory(parent).is_ok_and(|d| same_object(dir, &d))
+        })
+    }
+
+    fn valid(&self, dir: &std::fs::File) -> bool {
+        let Some(source) = self.source.as_ref() else {
+            return false;
+        };
+        self.same_parent(dir)
+            && still_at(source, &self.path)
+            && stamp(source).ok() == Some(self.original)
+    }
+
+    fn commit(&mut self, dir: &std::fs::File) -> io::Result<()> {
+        let file_name = self
+            .path
+            .file_name()
+            .ok_or_else(|| io::Error::other("invalid log path"))?;
+        match &self.action {
+            ReplacementAction::Remove => {
+                #[cfg(unix)]
+                {
+                    super::handle::unlink_at(dir, file_name)
+                        .map_err(|_| io::Error::other("log removal failed"))?;
+                }
+                #[cfg(windows)]
+                {
+                    drop(self.source.take());
+                    let (del_handle, _) = open_log_file(&self.path, true)?;
+                    super::handle::delete_on_close(&del_handle)
+                        .map_err(|_| io::Error::other("log removal failed"))?;
+                    drop(del_handle);
+                }
+                self.committed = true;
+                Ok(())
+            }
+            ReplacementAction::Replace {
+                temp_name, output, ..
+            } => {
+                #[cfg(unix)]
+                {
+                    let _ = output;
+                    use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+                    let from = std::ffi::CString::new(temp_name.as_bytes())?;
+                    let to = std::ffi::CString::new(file_name.as_bytes())?;
+                    let fd = dir.as_raw_fd();
+                    if unsafe { libc::renameat(fd, from.as_ptr(), fd, to.as_ptr()) } != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    self.committed = true;
+                    Ok(())
+                }
+                #[cfg(windows)]
+                {
+                    let _ = temp_name;
+                    drop(self.source.take());
+                    super::handle::rename(output, dir, file_name)
+                        .map_err(|_| io::Error::other("path changed; retry"))?;
+                    self.committed = true;
+                    Ok(())
+                }
+            }
+        }
+    }
 }
 
 fn open_log_snapshot(path: &Path) -> io::Result<(std::fs::File, u64)> {
+    open_log_file(path, false)
+}
+
+fn open_log_file(path: &Path, for_removal: bool) -> io::Result<(std::fs::File, u64)> {
+    super::access::reject_reparse_ancestors(path).map_err(io::Error::other)?;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
+        let _ = for_removal;
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+        use windows_sys::Win32::{
+            Foundation::GENERIC_READ,
+            Storage::FileSystem::{DELETE, FILE_FLAG_OPEN_REPARSE_POINT},
+        };
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        if for_removal {
+            // Exclusive share mode (0) guarantees no concurrent reader can hold the
+            // file open and trap NTFS in STATUS_DELETE_PENDING after delete_on_close.
+            options.access_mode(GENERIC_READ | DELETE).share_mode(0);
+        }
     }
     let file = options.open(path)?;
     let metadata = file.metadata()?;
@@ -1906,18 +2458,17 @@ mod tests {
 
         let before = log.recent(None, 100);
         let active_ids = std::collections::HashSet::from(["tok-active".to_string()]);
-        let active_names = std::collections::HashSet::from(["Cursor".to_string()]);
 
+        // Only entries with a verified deleted `token_id` are removed; name-only legacy entries stay.
         let removed = log
-            .prune_deleted_muse_entries(&active_ids, &active_names)
+            .prune_deleted_muse_entries(&active_ids, || Ok(()))
             .unwrap();
-        assert_eq!(removed, 3);
+        assert_eq!(removed, 2);
 
         let after_gap = log.recent(Some(before.last_seq), 100);
         assert!(after_gap.gap);
         for row in &after_gap.entries {
             assert!(!row.text.contains("tok-deleted"));
-            assert!(!row.text.contains("LegacyGone"));
         }
         let next_poll = log.recent(Some(after_gap.last_seq), 100);
         assert!(!next_poll.gap);
@@ -1933,19 +2484,107 @@ mod tests {
             .join("\n");
         assert!(joined.contains("active-rotated"));
         assert!(joined.contains("legacy-active-name"));
+        assert!(joined.contains("legacy-deleted"));
         assert!(joined.contains("system-event"));
         assert!(!joined.contains("deleted-rotated"));
         assert!(!joined.contains("deleted-current"));
-        assert!(!joined.contains("legacy-deleted"));
+
+        // Immediate append after prune must succeed cleanly on Windows (no dangling handle lock).
+        log.record(&mk(Some("tok-active"), Some("Cursor"), "post-prune-write"));
+        assert!(log.error().is_none());
 
         // Second pass finds nothing to prune and does not force another gap.
+        let before_noop = log.recent(None, 100);
         let removed_again = log
-            .prune_deleted_muse_entries(&active_ids, &active_names)
+            .prune_deleted_muse_entries(&active_ids, || Ok(()))
             .unwrap();
         assert_eq!(removed_again, 0);
-        let stable_poll = log.recent(Some(after_gap.last_seq), 100);
+        let stable_poll = log.recent(Some(before_noop.last_seq), 100);
         assert!(!stable_poll.gap);
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn clear_preflight_handles_missing_dir_invalid_archive_and_preserves_seq_on_noop_failure() {
+        let missing_dir = std::env::temp_dir().join(format!(
+            "muse-audit-missing-{}",
+            crate::core::token::generate()
+        ));
+        let log_missing = Audit::runtime(missing_dir.join("server.log"));
+        log_missing.clear().unwrap();
+        assert!(!missing_dir.exists());
+
+        let dir = std::env::temp_dir().join(format!(
+            "muse-audit-preflight-{}",
+            crate::core::token::generate()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("server.log");
+        let log = Audit::runtime(path.clone());
+        log.runtime_entry("info", "retain on failure");
+        let seq = log.recent(None, 1).last_seq;
+        let cleared_before = log.cleared_seq();
+        let archive = suffix(&path, 1);
+        std::fs::create_dir(&archive).unwrap();
+        let err = log.clear().unwrap_err();
+        assert!(!err.contains("other error"), "err={err}");
+        assert!(path.is_file());
+        assert_eq!(log.cleared_seq(), cleared_before);
+        assert!(!log.recent(Some(seq), 1).gap);
+
+        std::fs::remove_dir(&archive).unwrap();
+        log.clear().unwrap();
+        assert!(log.recent(Some(seq), 1).gap);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_clear_preflight_fails_cleanly_on_active_reader_without_delete_pending() {
+        let dir = std::env::temp_dir().join(format!(
+            "muse-audit-win-reader-{}",
+            crate::core::token::generate()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("audit.log");
+        let (log, _rx) = Audit::new(path.clone(), 1024, 3);
+        log.runtime_entry("info", "active-line");
+        let reader = std::fs::File::open(&path).unwrap();
+        let cleared_before = log.cleared_seq();
+        assert!(log.clear().is_err());
+        assert_eq!(log.cleared_seq(), cleared_before);
+        // File must still be readable and writable (not stuck in DELETE_PENDING).
+        assert!(std::fs::metadata(&path).is_ok());
+        drop(reader);
+        log.clear().unwrap();
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn prune_preserves_oversized_lines_and_handles_json_escapes() {
+        let dir = std::env::temp_dir().join(format!(
+            "muse-audit-oversize-{}",
+            crate::core::token::generate()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("audit.log");
+        let huge = format!(
+            "{{\"msg\":\"{}\"}}\n",
+            "a".repeat(MAX_EXPORT_LINE_BYTES + 256)
+        );
+        let escaped = "{\"token_id\":\"tok\\u002dgone\",\"path\":\"bye\"}\n";
+        std::fs::write(&path, format!("{huge}{escaped}")).unwrap();
+        let (log, _rx) = Audit::new(path.clone(), 10 * 1024 * 1024, 3);
+        let active_ids = std::collections::HashSet::new();
+        let removed = log
+            .prune_deleted_muse_entries(&active_ids, || Ok(()))
+            .unwrap();
+        assert_eq!(removed, 1);
+        let remaining = std::fs::read_to_string(&path).unwrap();
+        assert!(remaining.len() > MAX_EXPORT_LINE_BYTES);
+        assert!(!remaining.contains("bye"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

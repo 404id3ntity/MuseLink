@@ -286,67 +286,83 @@ fn record_audit(
 }
 
 fn build_state_payload(state: &ApiState, auth: Option<&AuthenticatedRemoteDevice>) -> Value {
-    // Changes during snapshot construction must wake the following poll.
-    let seq = state.exec().map_or(0, |exec| exec.event_sequence());
-    let remote = state.remote_approval();
-    let remote_snap = remote.map(|r| r.snapshot());
-    let (host_name, language, exposure, exec_enabled) = match state.controller() {
-        Some(ctrl) => (
-            ctrl.remote_host_name(),
-            ctrl.language_code().to_owned(),
-            ctrl.exposure_mode().to_owned(),
-            ctrl.exec_enabled(),
-        ),
-        None => (
-            "MuseLink".to_owned(),
-            "zh-CN".to_owned(),
-            "local".to_owned(),
-            state.exec().is_some_and(|e| e.is_enabled()),
-        ),
-    };
-
     let Some(device) = auth else {
         return json!({
             "authenticated": false,
         });
     };
 
-    let (pending_approvals, timed_grants, sessions, recent_execs) = match state.exec() {
-        Some(exec) => (
-            exec.pending_approvals(),
-            exec.active_timed_grants(),
-            exec.active_sessions(),
-            exec.recent_executions(),
-        ),
-        None => (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
-    };
-
-    let tokens: Vec<Value> = state
-        .access()
-        .map(|access| {
-            access
-                .agent_token_views(exec_enabled)
-                .into_iter()
-                .map(|t| {
-                    let display_name = t
-                        .muse_name
-                        .clone()
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| (!t.note.is_empty()).then(|| t.note.clone()))
-                        .unwrap_or_else(|| t.token_hint.clone());
-                    json!({
-                        "id": t.id,
-                        "display_name": display_name,
-                        "note": t.note,
-                        "token_hint": t.token_hint,
-                        "enabled": t.enabled,
-                        "effective_exec": t.effective_exec,
-                        "effective_roots": t.effective_roots,
+    // Order state captures per ApiState instance (never a global static Mutex)
+    // so equal-seq refreshes (expiry, device name, token updates) are monotonic.
+    let (revision, seq, remote_snap, host_name, language, exposure, exec_enabled, views, tokens) = {
+        let mut rev_guard = state
+            .remote_state_revision()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *rev_guard = rev_guard.wrapping_add(1);
+        let revision = *rev_guard;
+        // Changes during snapshot construction must wake the following poll.
+        let seq = state.exec().map_or(0, |exec| exec.event_sequence());
+        let remote = state.remote_approval();
+        let remote_snap = remote.map(|r| r.snapshot());
+        let (host_name, language, exposure, exec_enabled) = match state.controller() {
+            Some(ctrl) => (
+                ctrl.remote_host_name(),
+                ctrl.language_code().to_owned(),
+                ctrl.exposure_mode().to_owned(),
+                ctrl.exec_enabled(),
+            ),
+            None => (
+                "MuseLink".to_owned(),
+                "zh-CN".to_owned(),
+                "local".to_owned(),
+                state.exec().is_some_and(|e| e.is_enabled()),
+            ),
+        };
+        let views = state.exec().map(|e| e.views()).unwrap_or_else(|| {
+            let mut empty = super::exec_runtime::ExecViews::default();
+            empty.server_now_ms = chrono::Utc::now().timestamp_millis();
+            empty
+        });
+        let tokens: Vec<Value> = state
+            .access()
+            .map(|access| {
+                access
+                    .agent_token_views(exec_enabled)
+                    .into_iter()
+                    .map(|t| {
+                        let display_name = t
+                            .muse_name
+                            .clone()
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| (!t.note.is_empty()).then(|| t.note.clone()))
+                            .unwrap_or_else(|| t.token_hint.clone());
+                        json!({
+                            "id": t.id,
+                            "display_name": display_name,
+                            "note": t.note,
+                            "token_hint": t.token_hint,
+                            "grant_version": t.grant_version,
+                            "enabled": t.enabled,
+                            "effective_exec": t.effective_exec,
+                            "effective_roots": t.effective_roots,
+                        })
                     })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+                    .collect()
+            })
+            .unwrap_or_default();
+        (
+            revision,
+            seq,
+            remote_snap,
+            host_name,
+            language,
+            exposure,
+            exec_enabled,
+            views,
+            tokens,
+        )
+    };
 
     json!({
         "authenticated": true,
@@ -364,11 +380,14 @@ fn build_state_payload(state: &ApiState, auth: Option<&AuthenticatedRemoteDevice
         "pin_locked_until_ms": remote_snap.as_ref().and_then(|s| s.pin_locked_until_ms),
         "active_clients": remote_snap.as_ref().map_or(0, |s| s.active_clients),
         "seq": seq,
-        "pending_approvals": pending_approvals,
-        "timed_grants": timed_grants,
-        "sessions": sessions,
+        "run_id": state.exec().map(|exec| &exec.run_id),
+        "revision": revision,
+        "server_now_ms": views.server_now_ms,
+        "pending_approvals": views.pending_approvals,
+        "timed_grants": views.timed_grants,
+        "sessions": views.sessions,
         "tokens": tokens,
-        "recent_execs": recent_execs,
+        "recent_execs": views.recent_execs,
     })
 }
 
@@ -806,6 +825,7 @@ async fn api_decide_approval(
 
 #[derive(Deserialize)]
 struct TimedGrantRequest {
+    expected: Option<super::exec_runtime::GrantExpectation>,
     #[serde(default)]
     token_id: Option<String>,
     #[serde(default)]
@@ -887,12 +907,23 @@ async fn api_grant_timed(State(state): State<ApiState>, req: Request) -> Respons
         }
     }
 
+    let Some(expected) = payload.expected.as_ref() else {
+        return json_response(
+            StatusCode::CONFLICT,
+            json!({"error": super::exec_runtime::ERR_GRANT_CHANGED}),
+        );
+    };
     let actor = ApprovalActor::RemoteWeb {
         device_id: device.device_id.clone(),
         label: device.label.clone(),
     };
-    match exec.grant_timed_auto_approve_batch(&token_ids, payload.tier, payload.duration_sec, actor)
-    {
+    match exec.grant_timed_auto_approve_batch(
+        &token_ids,
+        payload.tier,
+        payload.duration_sec,
+        actor,
+        expected,
+    ) {
         Ok(views) => {
             let joined_ids: Vec<&str> = views.iter().map(|v| v.token_id.as_str()).collect();
             record_audit(
@@ -918,6 +949,9 @@ async fn api_grant_timed(State(state): State<ApiState>, req: Request) -> Respons
                     "state": build_state_payload(&state, Some(&device)),
                 }),
             )
+        }
+        Err(msg) if msg == super::exec_runtime::ERR_GRANT_CHANGED => {
+            json_response(StatusCode::CONFLICT, json!({"error": msg}))
         }
         Err(msg) => json_response(StatusCode::BAD_REQUEST, json!({"error": msg})),
     }
@@ -1063,21 +1097,22 @@ async fn api_disable_token(
     let result = if let Some(ctrl) = state.controller() {
         ctrl.disable_agent_token_emergency(&token_id, &actor_label)
     } else if let Some(access) = state.access() {
-        match access.disable_agent_token_only(&token_id) {
-            Ok(Some(_)) => {
-                if let Some(exec) = state.exec() {
-                    exec.abort_token(
-                        &token_id,
-                        &crate::profile::msg(
-                            "Muse 专用令牌已被远程紧急停用",
-                            "The Muse token was emergency-disabled remotely",
-                            "Muse 専用トークンがリモートから緊急無効化されました",
-                            "Muse 전용 토큰이 원격으로 긴급 비활성화되었습니다",
-                        ),
-                    );
-                }
-                Ok(true)
+        let exec = state.exec().cloned();
+        let tid = token_id.clone();
+        match access.disable_agent_token_and_reconcile(&token_id, move || {
+            if let Some(exec) = exec {
+                exec.abort_token(
+                    &tid,
+                    &crate::profile::msg(
+                        "Muse 专用令牌已被远程紧急停用",
+                        "The Muse token was emergency-disabled remotely",
+                        "Muse 専用トークンがリモートから緊急無効化されました",
+                        "Muse 전용 토큰이 원격으로 긴급 비활성화되었습니다",
+                    ),
+                );
             }
+        }) {
+            Ok(Some(_)) => Ok(true),
             Ok(None) => Ok(false),
             Err(e) => Err(e),
         }

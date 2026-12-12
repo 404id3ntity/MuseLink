@@ -137,6 +137,34 @@ impl AgentPrincipal {
                 .any(|entry| split_root_scope(entry).0 == alias)
     }
 
+    pub(crate) fn allows_relative_path(&self, alias: &str, relative: &str) -> bool {
+        let Some(allowed) = self.roots.as_ref() else {
+            return true;
+        };
+        if allowed.contains(alias) {
+            return true;
+        }
+        let norm_rel = relative.replace('\\', "/");
+        let norm_trimmed = norm_rel.trim_matches('/');
+        if norm_trimmed.is_empty()
+            || norm_trimmed
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return false;
+        }
+        allowed.iter().any(|entry| {
+            let (root_alias, sub) = split_root_scope(entry);
+            root_alias == alias
+                && sub.is_some_and(|prefix| {
+                    norm_trimmed == prefix
+                        || norm_trimmed
+                            .strip_prefix(prefix)
+                            .is_some_and(|rest| rest.starts_with('/'))
+                })
+        })
+    }
+
     pub(crate) fn scope_entries(&self) -> Option<&BTreeSet<String>> {
         self.roots.as_ref()
     }
@@ -181,6 +209,7 @@ pub struct AgentTokenUpdate {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentTokenView {
+    pub grant_version: String,
     pub id: String,
     pub muse_name: Option<String>,
     pub previous_muse_name: Option<String>,

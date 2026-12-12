@@ -112,7 +112,11 @@ pub(crate) fn probe_sandbox_with_override(test_override: Option<SandboxBackend>)
     #[cfg(target_os = "linux")]
     let backend = linux::detect_backend(&linux);
     #[cfg(windows)]
-    let backend = SandboxBackend::WindowsRestrictedToken;
+    let backend = if windows::token_available() {
+        SandboxBackend::WindowsRestrictedToken
+    } else {
+        SandboxBackend::Unsupported
+    };
     #[cfg(target_os = "macos")]
     let backend = macos::detect_backend();
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
@@ -145,6 +149,60 @@ impl SpawnedProcess {
     pub(crate) fn terminate(&self) {
         self.inner.terminate();
     }
+}
+
+#[derive(Debug)]
+struct BackendLaunchError(io::Error);
+
+impl std::fmt::Display for BackendLaunchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for BackendLaunchError {}
+
+pub(super) fn backend_error(error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::Interrupted {
+        return error;
+    }
+    io::Error::new(error.kind(), BackendLaunchError(error))
+}
+
+#[cfg(unix)]
+fn wrapper_executable(wrapper: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = CString::new(wrapper.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let is_file = wrapper.metadata().is_ok_and(|meta| meta.is_file());
+    // Use effective access check (access X_OK) rather than mode & 0o111 so
+    // root-only 0700 wrappers are correctly detected as unavailable.
+    is_file && unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
+}
+
+// A sandbox wrapper can fail for request or resource reasons unrelated to the
+// sandbox backend (vanished cwd, E2BIG, EMFILE, ENOMEM). Only recheck when the
+// wrapper itself is missing, non-executable, or corrupt.
+#[cfg(unix)]
+pub(super) fn wrapper_error(error: io::Error, wrapper: &Path) -> io::Error {
+    let unavailable = match error.raw_os_error() {
+        Some(libc::ENOEXEC) => true,
+        Some(libc::ENOENT | libc::EACCES | libc::EPERM) => !wrapper_executable(wrapper),
+        _ => false,
+    };
+    if unavailable {
+        backend_error(error)
+    } else {
+        error
+    }
+}
+
+pub(super) fn needs_recheck(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<BackendLaunchError>())
 }
 
 /// 按当前平台启动受控命令，返回统一进程句柄与供审计记录使用的展示命令串。
