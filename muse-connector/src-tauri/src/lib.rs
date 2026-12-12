@@ -1442,8 +1442,25 @@ fn open_tool_setup(tool: String, app: tauri::AppHandle) -> Result<(), String> {
                 ));
             }
         }
+        "macos_files" if cfg!(target_os = "macos") => {
+            #[cfg(target_os = "macos")]
+            if objc2::available!(macos = 10.15) {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders"
+            } else {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy"
+            }
+            #[cfg(not(target_os = "macos"))]
+            unreachable!()
+        }
         "macos_full_disk_access" if cfg!(target_os = "macos") => {
-            "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
+            #[cfg(target_os = "macos")]
+            if objc2::available!(macos = 10.14) {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
+            } else {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy"
+            }
+            #[cfg(not(target_os = "macos"))]
+            unreachable!()
         }
         _ => {
             return Err(profile::msg(
@@ -2174,8 +2191,6 @@ pub fn run() {
                     }
                 });
             }
-            startup.spawn_supervisor();
-            startup.prewarm_file_search();
             {
                 use crate::core::exec_runtime::ApprovalEvent;
                 use crate::core::tunnel_switch::SwitchPromptEvent;
@@ -2301,6 +2316,10 @@ pub fn run() {
                                 .unwrap_or(false);
                             match event {
                                 SwitchPromptEvent::Requested => {
+                                    if !events.has_pending_connection_switch() {
+                                        tray::refresh(&main_handle);
+                                        return;
+                                    }
                                     if !visible {
                                         auto_shown.store(true, Ordering::Release);
                                     }
@@ -2360,6 +2379,10 @@ pub fn run() {
                     }));
                 }
             }
+            // Silent login launches have no window yet; install both notifiers
+            // before the supervisor can accept its first request.
+            startup.spawn_supervisor();
+            startup.prewarm_file_search();
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

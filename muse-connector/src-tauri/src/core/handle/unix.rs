@@ -550,15 +550,22 @@ pub(crate) fn write_with(
         Err(error) => return Err(error),
     };
 
-    let (temp_name, mut temp) = private_temp(&directory)?;
-    let temp_stat = fstat(&temp)?;
-    let staged = || {
-        fstatat_name(&directory, OsStr::new(&temp_name))
-            .is_ok_and(|s| s.st_dev == temp_stat.st_dev && s.st_ino == temp_stat.st_ino)
+    let (temp_name, temp) = private_temp(&directory)?;
+    // Keep ownership of the original fd even if the writer replaces its &mut File.
+    // macOS exFAT can reassign file IDs on allocation, chmod, or rename, so compare
+    // each directory entry against the live handle at that step.
+    let matches_temp = |entry: &OsStr| {
+        let Ok(current) = fstat(&temp) else {
+            return false;
+        };
+        is_reg(current.st_mode)
+            && fstatat_name(&directory, entry).is_ok_and(|s| {
+                is_reg(s.st_mode) && s.st_dev == current.st_dev && s.st_ino == current.st_ino
+            })
     };
 
     let result = (|| {
-        write_body(&mut temp)?;
+        write_body(&mut temp.try_clone()?)?;
         temp.sync_all()?;
         revalidate_directory(target, parent_path, &directory)?;
 
@@ -571,10 +578,13 @@ pub(crate) fn write_with(
             (None, Err(Error::Missing)) => 0o666 & !current_umask(),
             _ => return Err(Error::Changed),
         };
-        if !staged() {
+        if !matches_temp(OsStr::new(&temp_name)) {
             return Err(Error::Changed);
         }
         fchmod(&temp, final_mode)?;
+        if !matches_temp(OsStr::new(&temp_name)) {
+            return Err(Error::Changed);
+        }
 
         let c_temp = cstring(OsStr::new(&temp_name))?;
         let c_final = cstring(name)?;
@@ -590,15 +600,14 @@ pub(crate) fn write_with(
             return Err(last_error());
         }
 
-        let final_st = fstatat_name(&directory, name).map_err(|_| Error::Changed)?;
-        if temp_stat.st_dev != final_st.st_dev || temp_stat.st_ino != final_st.st_ino {
+        if !matches_temp(name) {
             return Err(Error::Changed);
         }
         revalidate_directory(target, parent_path, &directory)?;
         Ok(())
     })();
 
-    if result.is_err() && staged() {
+    if result.is_err() && matches_temp(OsStr::new(&temp_name)) {
         let _ = unlink_at(&directory, OsStr::new(&temp_name));
     }
     result
@@ -639,6 +648,28 @@ mod tests {
 
     fn file_mode(path: &Path) -> u32 {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[test]
+    fn swapped_staging_entry_cannot_be_committed_or_removed() {
+        let fixture = Fixture::new();
+        let target = fixture.target("note");
+        std::fs::write(&target.path, b"original").unwrap();
+        let mut replacement = PathBuf::new();
+        let result = write_with(&target, |writer| {
+            writer.write_all(b"new")?;
+            replacement = std::fs::read_dir(&fixture.0)?
+                .flatten()
+                .find(|entry| entry.file_name().to_string_lossy().starts_with(".muse-"))
+                .unwrap()
+                .path();
+            std::fs::rename(&replacement, fixture.0.join("moved"))?;
+            *writer = File::create(&replacement)?;
+            writer.write_all(b"other")
+        });
+        assert!(matches!(result, Err(Error::Changed)));
+        assert_eq!(std::fs::read(&target.path).unwrap(), b"original");
+        assert_eq!(std::fs::read(replacement).unwrap(), b"other");
     }
 
     #[test]

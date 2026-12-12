@@ -2,7 +2,7 @@
 //! - 参考 Codex / Anthropic `sandbox-runtime` / `ai-jail` 的成熟基线；
 //! - 启动时通过一次性轻探针核实 `/usr/bin/sandbox-exec` 真实可用，不可用时严格 fail-closed；
 //! - 默认拒绝全盘写入，仅放行当前工作区（写模式）、单任务临时目录与标准设备节点；
-//! - 显式锁死工作区内 `.git/hooks` 不可写、禁止重命名/删除 `.git` 目录本身，
+//! - 显式锁死工作区内 `.git/hooks` 与 `.git/config` 不可写、禁止重命名/删除或覆写 `.git` 本身（含 worktree `.git` 文件），
 //!   拦截 `LaunchAgents`/`LaunchDaemons` 持久化写入，并遮蔽 `~/.muse-bridge`、`~/Library/Keychains` 等敏感目录读/写；
 //! - 当单任务临时目录位于敏感目录（如 `~/.muse-bridge/exec-tmp/job_xxx`）下时，仅对中间祖先目录逐级放行
 //!   `file-read-metadata`（使 `realpath`/`lstat` 正常遍历），同时保持敏感目录列举与同级凭证文件完全不可读、不可写。
@@ -219,15 +219,23 @@ pub(crate) fn build_seatbelt_profile(
             "(allow file-write* (subpath \"{}\"))",
             escape_sbpl(canonical_cwd)
         ));
-        // 锁定工作区内 .git/hooks，并禁止重命名/删除 .git 目录本身绕过该规则
+        // 锁定工作区内 .git/hooks 与 .git/config，并禁止重命名/删除或覆写 .git 自身（含 worktree .git 文件）
         let git_dir = canonical_cwd.join(".git");
         let git_hooks = git_dir.join("hooks");
+        lines.push(format!(
+            "(deny file-write* (subpath \"{}\"))",
+            escape_sbpl(&git_dir.join("config"))
+        ));
         lines.push(format!(
             "(deny file-write* (subpath \"{}\"))",
             escape_sbpl(&git_hooks)
         ));
         lines.push(format!(
             "(deny file-write-unlink (literal \"{}\"))",
+            escape_sbpl(&git_dir)
+        ));
+        lines.push(format!(
+            "(deny file-write-data (literal \"{}\"))",
             escape_sbpl(&git_dir)
         ));
     }
@@ -334,10 +342,17 @@ mod tests {
         assert!(profile.contains("(deny file-write*)"));
         assert!(profile.contains("(allow file-write* (subpath \"/Users/tester/work/demo\"))"));
         assert!(
+            profile
+                .contains("(deny file-write* (subpath \"/Users/tester/work/demo/.git/config\"))")
+        );
+        assert!(
             profile.contains("(deny file-write* (subpath \"/Users/tester/work/demo/.git/hooks\"))")
         );
         assert!(
             profile.contains("(deny file-write-unlink (literal \"/Users/tester/work/demo/.git\"))")
+        );
+        assert!(
+            profile.contains("(deny file-write-data (literal \"/Users/tester/work/demo/.git\"))")
         );
         assert!(
             profile
@@ -460,7 +475,8 @@ mod tests {
         assert_ne!(code, 0, "symlink escape write must fail under Seatbelt");
         assert!(!outside.join("via-link.txt").exists());
 
-        // 4) 工作区内 .git/hooks 不可写，且禁止通过重命名 .git 目录绕过
+        // 4) 工作区内 .git/hooks 与 .git/config 不可写，且禁止通过重命名 .git 目录绕过；
+        //    同时正常 git 索引锁（.git/index.lock）仍可读写，不误伤正常 git 操作。
         let hook_file = hooks.join("pre-commit");
         let (code, _, _) = run_shell(
             ExecMode::Sh,
@@ -474,6 +490,38 @@ mod tests {
         assert!(!hook_file.exists());
 
         let git_dir = workspace.join(".git");
+        let config = git_dir.join("config");
+        std::fs::write(&config, "original").unwrap();
+        for command in [
+            "echo altered > .git/config",
+            "mv .git/config .git/other",
+            "echo altered > replacement && mv -f replacement .git/config",
+        ] {
+            let (code, _, _) = run_shell(
+                ExecMode::Sh,
+                command,
+                &workspace,
+                &temp_dir,
+                Some(&muse_home),
+                true,
+            );
+            assert_ne!(code, 0, "Seatbelt must block: {command}");
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), "original");
+        }
+
+        let (code, _, err) = run_shell(
+            ExecMode::Sh,
+            "touch .git/index.lock && rm .git/index.lock",
+            &workspace,
+            &temp_dir,
+            Some(&muse_home),
+            true,
+        );
+        assert_eq!(
+            code, 0,
+            "normal git operations inside .git/ must keep working, stderr={err}"
+        );
+
         let git_bak = workspace.join(".git.bak");
         let (code, _, _) = run_shell(
             ExecMode::Sh,
@@ -580,5 +628,33 @@ mod tests {
         assert!(validate_sbpl_path(Path::new("/tmp/bad\npath")).is_err());
         assert!(validate_sbpl_path(Path::new("/tmp/bad\rpath")).is_err());
         assert!(validate_sbpl_path(Path::new("/tmp/bad\0path")).is_err());
+    }
+
+    #[test]
+    fn macos_seatbelt_blocks_overwriting_worktree_git_file() {
+        let base = std::env::temp_dir().join(format!(
+            "muse-macos-worktree-{}",
+            crate::core::token::generate()
+        ));
+        let _cleanup = Cleanup(base.clone());
+        let workspace = base.join("wt");
+        let temp_dir = base.join("tmp");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let git_file = workspace.join(".git");
+        std::fs::write(&git_file, "gitdir: /tmp/real-git\n").unwrap();
+
+        for command in [
+            "echo 'gitdir: /tmp/evil' > .git",
+            "mv .git .git.bak",
+            "rm .git",
+        ] {
+            let (code, _, _) = run_shell(ExecMode::Sh, command, &workspace, &temp_dir, None, true);
+            assert_ne!(code, 0, "Seatbelt must protect worktree .git: {command}");
+            assert_eq!(
+                std::fs::read_to_string(&git_file).unwrap(),
+                "gitdir: /tmp/real-git\n"
+            );
+        }
     }
 }

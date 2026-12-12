@@ -514,6 +514,7 @@ jobs:
             echo "Missing macOS .app bundle." >&2
             exit 1
           fi
+          bash muse-connector/tests/mac-compat.sh "$app_bundle"
           ditto "$app_bundle" "${dmg_stage}/MuseLink.app"
           codesign --force --deep --sign - "${dmg_stage}/MuseLink.app"
           ditto -c -k --sequesterRsrc --keepParent "${dmg_stage}/MuseLink.app" "${out_dir}/MuseLink-${version}-macos-universal.app.zip"

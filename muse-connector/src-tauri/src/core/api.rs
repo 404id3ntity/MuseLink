@@ -2709,7 +2709,16 @@ fn file_error(
         handle::Error::NotDirectory => (400, "not a directory".to_owned()),
         handle::Error::Io(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
             #[cfg(target_os = "macos")]
-            let message = "macOS denied access to this location; allow MuseLink in System Settings -> Privacy & Security (Files & Folders or Full Disk Access)".to_owned();
+            let message = match error.raw_os_error() {
+                Some(libc::EPERM) => {
+                    "macOS denied access. Check Files and Folders in Privacy settings."
+                }
+                Some(libc::EACCES) => {
+                    "Access denied. Check folder permissions for the current account."
+                }
+                _ => "macOS denied access to this location.",
+            }
+            .to_owned();
             #[cfg(not(target_os = "macos"))]
             let message = format!("operating system denied access: {error}");
             (403, message)
