@@ -19,6 +19,8 @@
   - `core/exec_runtime.rs`, `core/access_runtime.rs`, `service.rs`, `core/remote_approval_api.rs`에 `GrantExpectation`, `*_and_reconcile` 메서드 및 단일 임계 구역 `submit()`을 도입하고, 승인·세션·시간 제한 권한의 이중 시계 만료 및 자동 정리를 통합했습니다.
 - **3개 플랫폼 샌드박스 런타임 재확인 및 Windows 안전 로그 정리**: Windows에서 삭제된 Muse 로그 정리 직후의 공유 위반과 실패 시 잘못된 세대 증가를 수정했으며, 선택 삭제 전 토큰 저장소 검증을 강제하고 `token_id`가 없는 기록은 「소유자 불명」으로 분리해 보존합니다. 명령 실행 중 샌드박스 백엔드 오류가 발생하면 동시 실행 슬롯을 즉시 해제한 뒤 타임아웃이 있는 비동기 재확인을 수행합니다.
   - `core/audit.rs`에서 잠금 해제 전 임시 핸들 명시적 해제, Windows 배타적 사전 열기로 `STATUS_DELETE_PENDING` 방지, 초대형 로그 줄 보존 및 빈 아카이브 삭제를 구현했습니다. `core/sandbox/`에서 Windows `WRITE_RESTRICTED` 프로브 추가, Unix 래퍼 실행 권한 검사 및 Linux Landlock `ENOLINK` 오보고를 수정했습니다.
+- **macOS 보안 강화 및 구형 Intel Mac·구버전 WebKit 호환성 개선**: 무음 자동 시작 시 알림 등록 경합을 수정하고, macOS Seatbelt에서 `.git/config` 및 worktree `.git` 파일 쓰기를 차단했으며, ExFAT 쓰기 핸들 검증·`EPERM`/`EACCES` 오류 구분·최소 권한 개인정보 보호 설정 안내와 구형 Intel macOS(10.13+) 및 구버전 WebKit 런타임 호환성을 강화했습니다.
+  - `lib.rs`에서 알림 등록 이후 `spawn_supervisor`를 시작하고 대기 중인 연결 전환 요청을 검증했습니다. `core/sandbox/macos.rs`에 `.git/config`와 worktree `.git` 쓰기 거부 규칙을 추가하고, `core/handle/unix.rs`에 ExFAT 대응 실시간 핸들 검증을 적용했으며, `Cargo.lock`에서 `security-framework`를 `3.6.0`으로 고정하고 `tests/mac-compat.sh`를 macOS 릴리스 워크플로에 연결했습니다. 프런트엔드에는 `src/lib/webkit.ts` 폴리필과 `safari11.1` JS 빌드 타깃을 추가하고 개인정보 설정 버튼을 「파일 및 폴더」(`macos_files`)로 전환했습니다.
 
 ## [v0.6.4] - 2026-12-12
 

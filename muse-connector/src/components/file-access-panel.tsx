@@ -268,7 +268,11 @@ function AccessEditor({ bridge, saved, initialRoots, warnings, platform, develop
     }
     const path = result.data;
     if (!path) return;
-    if (Object.values(roots).some(existing => existing.toLowerCase() === path.toLowerCase())) {
+    if (
+      Object.values(roots).some(existing =>
+        platform === "windows" ? existing.toLowerCase() === path.toLowerCase() : existing === path,
+      )
+    ) {
       if (autoSave) toast.info(t("该文件夹已在授权列表中"));
       return;
     }
@@ -667,7 +671,7 @@ function AccessEditor({ bridge, saved, initialRoots, warnings, platform, develop
           {showDisks && platform === "macos" ? (
             <div className="flex flex-col gap-2">
               <p className="text-caption text-muted-foreground">
-                {t("在 macOS 上访问桌面、文稿或下载等目录时，请在系统弹窗中允许访问，或在「系统设置 → 隐私与安全性」为 MuseLink 开启对应权限或「完全磁盘访问权限」。")}
+                {t("访问桌面、文稿或下载时，请按需允许 MuseLink 访问相应文件夹。")}
               </p>
               <Button
                 type="button"
@@ -677,11 +681,11 @@ function AccessEditor({ bridge, saved, initialRoots, warnings, platform, develop
                 disabled={busy}
                 onClick={async () => {
                   setError(null);
-                  const result = await bridge.run(t("正在打开系统隐私设置"), "open_tool_setup", { tool: "macos_full_disk_access" }, undefined, false);
+                  const result = await bridge.run(t("正在打开系统隐私设置"), "open_tool_setup", { tool: "macos_files" }, undefined, false);
                   if (!result.ok) setError(result.error);
                 }}
               >
-                {t("打开完全磁盘访问权限设置")}
+                {t("打开隐私设置")}
                 <ExternalLink data-icon="inline-end" />
               </Button>
             </div>

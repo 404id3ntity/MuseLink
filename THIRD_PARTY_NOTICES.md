@@ -31,3 +31,8 @@ SOFTWARE.
 ## voidtools Everything & ES (bundled in Windows release packages)
 
 Official Windows release builds (portable ZIP and NSIS installer) bundle unmodified, Authenticode-signed `Everything.exe` and `es.exe` binaries from [voidtools](https://www.voidtools.com/) under the `everything/` directory alongside their respective license files (`Everything-License.txt` and `ES-License.txt`). Those binaries are not committed to this Git repository and remain governed by their respective upstream licenses.
+
+## Frontend WebKit compatibility polyfills
+
+- **[core-js](https://github.com/zloirock/core-js)** — MIT License, Copyright (c) 2014-2026 Denis Pushkarev.
+- **[resize-observer-polyfill](https://github.com/que-etc/resize-observer-polyfill)** — MIT License, Copyright (c) 2016 Denis Rul.

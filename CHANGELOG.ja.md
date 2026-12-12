@@ -19,6 +19,8 @@
   - `core/exec_runtime.rs`・`core/access_runtime.rs`・`service.rs`・`core/remote_approval_api.rs` に `GrantExpectation`・`*_and_reconcile`・単一クリティカルセクションの `submit()` を追加し、承認・セッション・期限付き許可の二重クロック失効と自動クリーンアップを統合しました。
 - **3 プラットフォームのサンドボックス実行時再検証と Windows 向けログ消去の安定化**：Windows で削除済み Muse のログを整理した直後の共有違反や失敗時の不要な世代更新を修正し、選択消去前のトークン保存先検証と所有者不明レコード（「所有者不明」）の保護を徹底しました。コマンド実行中にサンドボックス起動障害が起きた場合も即座にスロットを解放し、タイムアウト付きで非同期再検出を行います。
   - `core/audit.rs` でロック解放前の一時ハンドル解放、Windows 排他事前オープンによる `STATUS_DELETE_PENDING` 回避、長大行保持と空アーカイブ削除を実装。`core/sandbox/` で Windows の `WRITE_RESTRICTED` プローブ追加、Unix ラッパー実行権限検査、Linux Landlock の `ENOLINK` 誤報を修正しました。
+- **macOS セキュリティ強化と旧 Intel Mac／旧 WebKit 互換性向上**：サイレント自動起動時の通知登録競合を修正し、macOS Seatbelt で `.git/config` と worktree `.git` ファイルへの書き込みを遮断、ExFAT 書き込み時のハンドル検証と `EPERM`／`EACCES` エラー判別・最小権限のプライバシー設定案内を改善し、旧 Intel macOS（10.13 以降）および旧版 WebKit への互換性を高めました。
+  - `lib.rs` で通知器登録後に `spawn_supervisor` を起動し未処理の接続切替要求を検証。`core/sandbox/macos.rs` に `.git/config` と worktree `.git` 書き込み拒否規則を追加、`core/handle/unix.rs` で ExFAT 対応のライブハンドル照合を実装、`Cargo.lock` の `security-framework` を `3.6.0` に固定し `tests/mac-compat.sh` を macOS リリースビルドに統合しました。フロントエンドは `src/lib/webkit.ts` と `safari11.1` JS ターゲットを追加し、プライバシー設定ボタンを「ファイルとフォルダ」（`macos_files`）へ切り替えました。
 
 ## [v0.6.4] - 2026-12-12
 

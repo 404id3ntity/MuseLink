@@ -14,6 +14,10 @@ export default defineConfig(() => ({
     },
   },
 
+  build: {
+    target: ["safari11.1", "chrome87", "firefox78"],
+  },
+
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //
   // 1. prevent Vite from obscuring rust errors
