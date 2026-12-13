@@ -20,7 +20,7 @@
 - **Windows / Linux / macOS 沙箱运行时复检与日志清理安全修复**：修复 Windows 清理已删除 Muse 日志后偶发共享占用及清空失败误递增序列号的问题，按 Muse 清理前强制核验令牌存储并将无 `token_id` 历史记录单独归类为「未关联 Muse」予以保留；命令执行期间触发沙箱后端故障时立即释放并发槽并异步带超时重检。
   - 在 `core/audit.rs` 显式先释放暂存句柄再释放锁、为 Windows 清空预检启用独占共享模式以规避 `STATUS_DELETE_PENDING`、保留超长日志行并清理空归档；在 `core/sandbox/` 为 Windows 补齐 `WRITE_RESTRICTED` 探针、修复 Unix 包装器执行权限检查与 Linux Landlock `ENOLINK` 错报。
 - **macOS 兼容性与安全加固（含旧款 Intel 设备与旧版 WebKit 支持）**：修复静默自启动时通知器注册竞态、加强 macOS Seatbelt 对 `.git/config`、`.git/config.worktree` 及 `.git` 创建/worktree 覆写的写保护、兼容 ExFAT 写入句柄校验、改进隐私权限引导与 `EPERM`/`EACCES` 报错区分，并提升对旧款 macOS（Intel 10.13+）及旧版 WebKit 运行时的兼容性。
-  - 在 `lib.rs` 调整 `spawn_supervisor` 顺序并校验待处理连接切换事件；在 `core/sandbox/macos.rs` 新增 `.git/config` 与 worktree `.git` 写保护规则；在 `core/handle/unix.rs` 对齐 ExFAT 实时句柄身份校验；在 `Cargo.lock` 将 `security-framework` 锁定为 `3.6.0` 并新增 `tests/mac-compat.sh` 接入 macOS 发布构建校验；前端新增最小化 `src/lib/webkit.ts` polyfill 与 `safari11.1` JS 编译目标，文件权限面板在 macOS 磁盘模式下提供精简的「设置完全磁盘访问权限」引导入口（10.13 自动回退至系统隐私主页）。
+  - 在 `lib.rs` 调整 `spawn_supervisor` 顺序并校验待处理连接切换事件；在 `core/sandbox/macos.rs` 新增 `.git/config`、`.git/config.worktree` 及 `.git` 创建/worktree 覆写写保护规则；在 `core/handle/unix.rs` 对齐 ExFAT 实时句柄身份校验；在 `Cargo.toml` 与 `Cargo.lock` 将 `security-framework` 锁定为 `3.6.0`（`< 3.7`）并新增 `tests/mac-compat.sh` 接入 macOS 发布构建校验；前端新增最小化 `src/lib/webkit.ts` polyfill、`safari11.1` JS 编译目标与 `scrollTo` 安全回退（完整桌面界面样式推荐 macOS 13+，10.13–12.2 受旧版 WKWebView CSS 限制可能存在样式降级），文件权限面板在 macOS 磁盘模式下提供精简的「设置完全磁盘访问权限」引导入口（10.13 自动回退至系统隐私主页）。
 
 ## [v0.6.4] - 2026-12-12
 

@@ -126,7 +126,7 @@ MuseLink의 방향은 분명합니다. Muse가 로컬 컴퓨터에 닿지 못하
 | Windows 설치 프로그램 | `MuseLink-<version>-windows-x64-setup.exe`를 다운로드해 설치 프로그램을 실행합니다(**정보 → 업데이트 확인**에서 Minisign 서명 검증 기반 앱 내 업데이트 및 자동 재시작 지원). |
 | Linux AppImage | `MuseLink-<version>-x86_64.AppImage`를 다운로드해 실행 권한을 부여한 뒤 바로 실행합니다(Minisign 서명 검증 기반 앱 내 업데이트 및 자동 재시작과 함께 AppImageUpdate용 업데이트 정보 및 `.zsync` 지원). |
 | Linux deb | `MuseLink-<version>-linux-x64.deb`를 다운로드해 패키지 관리자로 설치합니다(업데이트 알림, 릴리스 노트, 직접 다운로드 링크 지원). |
-| macOS 설치 이미지(Universal) | `MuseLink-<version>-macos-universal.dmg`를 열고 `MuseLink.app`을 `Applications` 폴더로 드래그합니다(Apple Silicon 및 Intel 지원, 업데이트 알림 및 직접 다운로드 링크 지원). |
+| macOS 설치 이미지(Universal) | `MuseLink-<version>-macos-universal.dmg`를 열고 `MuseLink.app`을 `Applications` 폴더로 드래그합니다(Apple Silicon 및 Intel 지원, 완전한 UI 표시에는 macOS 13 이상 권장, 네이티브 바이너리는 Apple Silicon 11.0+ / Intel 10.13+ 호환, 업데이트 알림 및 직접 다운로드 링크 지원). |
 | macOS 포터블(Universal) | `MuseLink-<version>-macos-universal.app.zip`의 압축을 풀어 `MuseLink.app`을 바로 사용합니다. |
 
 같은 릴리스의 `SHA256SUMS.txt`를 사용해 다운로드한 파일의 무결성을 검증할 수 있습니다. MuseLink 실행 파일과 설치 프로그램은 코드 서명이 되어 있지 않으므로 Windows에서 알 수 없는 게시자 경고가 표시될 수 있습니다. Windows 릴리스용 무료 코드 서명을 [SignPath Foundation](https://signpath.org)에 신청했으며, 서명 정책은 [CODE_SIGNING_POLICY.md](./CODE_SIGNING_POLICY.md)에서 확인할 수 있습니다.
