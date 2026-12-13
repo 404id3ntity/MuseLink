@@ -671,7 +671,7 @@ function AccessEditor({ bridge, saved, initialRoots, warnings, platform, develop
           {showDisks && platform === "macos" ? (
             <div className="flex flex-col gap-2">
               <p className="text-caption text-muted-foreground">
-                {t("在 macOS 上，若仅在访问时响应系统弹窗，无人值守期间访问桌面、文稿或下载等受保护目录可能会被打断。建议在「完全磁盘访问权限」中一次为 MuseLink 开启授权，或仅在「文件与文件夹」中按需勾选。")}
+                {t("建议提前在系统设置中开启完全磁盘访问，避免任务运行时被系统弹窗中断；也可按目录单独授权。")}
               </p>
               <div className="flex flex-wrap items-center gap-2">
                 <Button
@@ -685,7 +685,7 @@ function AccessEditor({ bridge, saved, initialRoots, warnings, platform, develop
                     if (!result.ok) setError(result.error);
                   }}
                 >
-                  {t("打开完全磁盘访问权限设置")}
+                  {t("完全磁盘访问权限")}
                   <ExternalLink data-icon="inline-end" />
                 </Button>
                 <Button
@@ -699,7 +699,7 @@ function AccessEditor({ bridge, saved, initialRoots, warnings, platform, develop
                     if (!result.ok) setError(result.error);
                   }}
                 >
-                  {t("打开「文件与文件夹」设置")}
+                  {t("文件与文件夹")}
                   <ExternalLink data-icon="inline-end" />
                 </Button>
               </div>
