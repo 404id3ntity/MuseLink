@@ -831,14 +831,14 @@
   function announceGrants(now) {
     const active = new Map();
     const changes = [];
-    for (const grant of appState?.timed_grants || []) {
+    for (const grant of (appState && appState.timed_grants) || []) {
       const old = announced.get(grant.grant_id);
       const ending = grant.expires_at_ms - now <= 60000;
       const label = `${grant.token_label} · ${grant.tier === "full" ? t().tmTierFull : t().tmTierSandbox}`;
       if (!old || (ending && !old.ending)) {
         changes.push(`${label} · ${ending ? t().grantEnding : t().grantActive}`);
       }
-      active.set(grant.grant_id, { label, ending: ending || !!old?.ending });
+      active.set(grant.grant_id, { label, ending: ending || !!(old && old.ending) });
     }
     for (const [id, old] of announced) {
       if (!active.has(id)) changes.push(`${old.label} · ${t().grantEnded}`);
@@ -1771,18 +1771,21 @@
 
   function applyState(next) {
     if (!next) return;
-    if (next.authenticated && appState?.authenticated) {
+    const nextRevision = next.revision != null ? next.revision : 0;
+    if (next.authenticated && appState && appState.authenticated) {
       if (retiredRuns.has(next.run_id)) return;
       if (next.run_id !== appState.run_id) {
+        const timedWasOpen = !$("timed-modal-backdrop").classList.contains("hidden");
         retiredRuns.add(appState.run_id);
         closeTimedModal();
         closeRevokeModal();
+        if (timedWasOpen) showToast(t().tmGrantChanged);
         captureRevision = 0;
         session++;
         knownPendingIds.clear();
       } else if (
         next.seq < currentSeq
-        || (next.seq === currentSeq && (next.revision ?? 0) < captureRevision)
+        || (next.seq === currentSeq && nextRevision < captureRevision)
       ) {
         return;
       }
@@ -1800,7 +1803,7 @@
       $("grant-announcement").textContent = "";
       closeRevokeModal();
     }
-    captureRevision = next.revision ?? 0;
+    captureRevision = nextRevision;
 
     if (!next.authenticated) {
       session++;
@@ -1852,7 +1855,7 @@
     renderBanner();
     renderPending();
     renderTimedGrants();
-    if (!$("timed-modal-backdrop").classList.contains("hidden")) updateModalCopy();
+    if (!$("timed-modal-backdrop").classList.contains("hidden")) updateModalCopy(true);
     renderSessions();
     renderTokens();
     renderRecent();
@@ -1923,13 +1926,14 @@
     $("revoke-modal-backdrop").classList.remove("hidden");
     $("revoke-modal-backdrop").querySelector(".modal-body").scrollTop = 0;
     renderRevokeModal();
-    $("revoke-modal-backdrop").querySelector(".modal-card")?.focus();
+    const revokeCard = $("revoke-modal-backdrop").querySelector(".modal-card");
+    if (revokeCard) revokeCard.focus();
   }
 
   function closeRevokeModal() {
     const wasOpen = !$("revoke-modal-backdrop").classList.contains("hidden");
     $("revoke-modal-backdrop").classList.add("hidden");
-    if (wasOpen) revokeModalTrigger?.focus();
+    if (wasOpen && revokeModalTrigger) revokeModalTrigger.focus();
     revokeModalTrigger = null;
   }
 
@@ -2120,19 +2124,22 @@
 
   function expectedGrants(ids) {
     const tokens = getExecTokens();
-    const grants = appState?.timed_grants || [];
+    const grants = (appState && appState.timed_grants) || [];
+    const targets = {};
+    const sorted = Array.from(ids).sort();
+    for (let i = 0; i < sorted.length; i++) {
+      const id = sorted[i];
+      const tok = tokens.find((item) => item.id === id);
+      if (!tok) continue;
+      const existing = grants.find((grant) => grant.token_id === id);
+      targets[id] = {
+        grant_version: tok.grant_version,
+        grant_id: existing && existing.grant_id != null ? existing.grant_id : null,
+      };
+    }
     return {
-      run_id: appState?.run_id,
-      targets: Object.fromEntries(
-        [...ids].sort().flatMap((id) => {
-          const tok = tokens.find((item) => item.id === id);
-          if (!tok) return [];
-          return [[id, {
-            grant_version: tok.grant_version,
-            grant_id: grants.find((grant) => grant.token_id === id)?.grant_id ?? null,
-          }]];
-        }),
-      ),
+      run_id: appState ? appState.run_id : undefined,
+      targets,
     };
   }
 
@@ -2310,9 +2317,10 @@
   }
 
   let modalIntent;
+  let modalPreserveConflictError = false;
   let modalSubmitting = false;
   let modalGeneration = 0;
-  function updateModalCopy() {
+  function updateModalCopy(fromPoll) {
     const d = t();
     const isFull = modalTier === "full";
     if (isFull && modalPreset === "custom_days") {
@@ -2331,7 +2339,12 @@
     if (modalIntent !== intent) {
       modalIntent = intent;
       $("tm-pin-input").value = "";
-      $("tm-error").classList.add("hidden");
+      if (fromPoll && modalPreserveConflictError) {
+        modalPreserveConflictError = false;
+      } else {
+        modalPreserveConflictError = false;
+        $("tm-error").classList.add("hidden");
+      }
       $("tm-ack-checkbox").checked = false;
       $("tm-long-confirm-input").value = "";
       startModalCountdownIfNeeded();
@@ -2474,20 +2487,23 @@
     $("tm-ack-checkbox").checked = false;
     $("tm-pin-input").value = "";
     $("tm-error").classList.add("hidden");
+    modalPreserveConflictError = false;
     $("timed-modal-backdrop").classList.remove("hidden");
     $("timed-modal-backdrop").querySelector(".modal-body").scrollTop = 0;
     updateModalCopy();
-    $("timed-modal-backdrop").querySelector(".modal-card")?.focus();
+    const timedCard = $("timed-modal-backdrop").querySelector(".modal-card");
+    if (timedCard) timedCard.focus();
   }
 
   function closeTimedModal() {
     modalGeneration++;
     modalSubmitting = false;
+    modalPreserveConflictError = false;
     $("tm-pin-input").value = "";
     clearInterval(modalCountdownTimer);
     const wasOpen = !$("timed-modal-backdrop").classList.contains("hidden");
     $("timed-modal-backdrop").classList.add("hidden");
-    if (wasOpen) timedModalTrigger?.focus();
+    if (wasOpen && timedModalTrigger) timedModalTrigger.focus();
     timedModalTrigger = null;
   }
 
@@ -2500,6 +2516,7 @@
     const pin = $("tm-pin-input").value.trim();
     const errEl = $("tm-error");
     errEl.classList.add("hidden");
+    modalPreserveConflictError = false;
     const generation = modalGeneration;
     modalSubmitting = true;
     $("tm-confirm-btn").disabled = true;
@@ -2518,6 +2535,7 @@
     } catch (err) {
       if (generation !== modalGeneration || err.name === "AbortError") return;
       if (err.code === "grant_changed") {
+        modalPreserveConflictError = true;
         $("tm-ack-checkbox").checked = false;
         $("tm-long-confirm-input").value = "";
         $("tm-pin-input").value = "";
@@ -2600,7 +2618,7 @@
   }
   async function bootstrap() {
     const generation = session;
-    if (generation !== session || appState?.authenticated) return;
+    if (generation !== session || (appState && appState.authenticated)) return;
     if (!bootstrapPrepared) {
       // Only once: a retry must not overwrite what the user typed meanwhile.
       bootstrapPrepared = true;
@@ -2613,10 +2631,10 @@
     } catch (_) {
       // The first request failed (for example the tunnel was still coming
       // up). Try again instead of leaving the page stuck until a reload.
-      if (generation === session && !appState?.authenticated) scheduleBootstrapRetry();
+      if (generation === session && !(appState && appState.authenticated)) scheduleBootstrapRetry();
       return;
     }
-    if (generation !== session || appState?.authenticated) return;
+    if (generation !== session || (appState && appState.authenticated)) return;
     try {
       if (resp.status === 502 || resp.status === 503 || resp.status === 504) {
         scheduleBootstrapRetry();
@@ -2627,7 +2645,7 @@
         return;
       }
       const data = await resp.json();
-      if (generation !== session || appState?.authenticated) return;
+      if (generation !== session || (appState && appState.authenticated)) return;
       bootstrapBackoff = 3000;
       applyState(data);
       if (data.authenticated) {
@@ -2635,12 +2653,12 @@
         startPolling();
       }
     } catch (_) {
-      if (generation === session && !appState?.authenticated) scheduleBootstrapRetry();
+      if (generation === session && !(appState && appState.authenticated)) scheduleBootstrapRetry();
     }
   }
 
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && appState?.authenticated && !logoutInFlight) {
+    if (!document.hidden && appState && appState.authenticated && !logoutInFlight) {
       stopPolling();
       startPolling(true);
     }
@@ -2649,7 +2667,7 @@
   // ---- Live 1-second countdown ticker ----
   setInterval(() => {
     const now = serverTime();
-    if (appState?.authenticated) announceGrants(now);
+    if (appState && appState.authenticated) announceGrants(now);
     document.querySelectorAll("[data-expires-at]").forEach((el) => {
       const target = Number(el.dataset.expiresAt || "0");
       if (!target) return;
@@ -2693,20 +2711,23 @@
         .filter((el) => !el.disabled && el.tabIndex >= 0 && el.getClientRects().length);
       if (stops.length > 0) {
         const idx = stops.indexOf(document.activeElement);
+        const firstStop = stops[0];
+        const lastStop = stops[stops.length - 1];
         if (idx === -1) {
           e.preventDefault();
-          (e.shiftKey ? stops.at(-1) : stops[0])?.focus();
+          const targetStop = e.shiftKey ? lastStop : firstStop;
+          if (targetStop) targetStop.focus();
         } else if (e.shiftKey && idx === 0) {
           e.preventDefault();
-          stops.at(-1)?.focus();
+          if (lastStop) lastStop.focus();
         } else if (!e.shiftKey && idx === stops.length - 1) {
           e.preventDefault();
-          stops[0]?.focus();
+          if (firstStop) firstStop.focus();
         }
       }
     }
     if (e.key !== "Escape") return;
-    if (modal?.id === "revoke-modal-backdrop") closeRevokeModal();
+    if (modal && modal.id === "revoke-modal-backdrop") closeRevokeModal();
     closeLangMenu();
     if (!$("timed-modal-backdrop").classList.contains("hidden")) {
       closeTimedModal();

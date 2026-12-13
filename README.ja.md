@@ -126,7 +126,7 @@ MuseLink の立ち位置は「安全な接続」です。Muse がローカル PC
 | Windows インストーラー版 | `MuseLink-<version>-windows-x64-setup.exe` をダウンロードしてインストールします（「アプリ情報 → 更新を確認」から Minisign 署名検証付きのアプリ内更新・自動再起動に対応）。 |
 | Linux AppImage | `MuseLink-<version>-x86_64.AppImage` をダウンロードし、実行権限を付与してそのまま起動します（Minisign 署名検証付きのアプリ内更新・自動再起動に加え、AppImageUpdate 用の更新情報と `.zsync` にも対応）。 |
 | Linux deb | `MuseLink-<version>-linux-x64.deb` をダウンロードし、パッケージマネージャーでインストールします（新バージョン通知・リリースノート表示・ダウンロードリンクに対応）。 |
-| macOS インストーラー（Universal） | `MuseLink-<version>-macos-universal.dmg` を開き、`MuseLink.app` を `Applications` へドラッグしてインストールします（Apple Silicon・Intel 両対応、新バージョン通知とダウンロードリンクに対応）。 |
+| macOS インストーラー（Universal） | `MuseLink-<version>-macos-universal.dmg` を開き、`MuseLink.app` を `Applications` へドラッグしてインストールします（Apple Silicon・Intel 両対応、完全な UI 表示は macOS 13 以降を推奨、ネイティブバイナリは Apple Silicon 11.0+／Intel 10.13+ に対応、新バージョン通知とダウンロードリンクに対応）。 |
 | macOS ポータブル版（Universal） | `MuseLink-<version>-macos-universal.app.zip` を展開してそのまま `MuseLink.app` を利用できます。 |
 
 同じリリースに含まれる `SHA256SUMS.txt` でダウンロードしたファイルを検証できます。MuseLink の実行ファイルとインストーラーはコード署名されていないため、Windows で不明な発行元の警告が表示される場合があります。Windows リリース向けの無料コード署名について [SignPath Foundation](https://signpath.org) へ申請済みです。署名ポリシーは [CODE_SIGNING_POLICY.md](./CODE_SIGNING_POLICY.md) をご覧ください。

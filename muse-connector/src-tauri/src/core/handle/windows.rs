@@ -463,13 +463,16 @@ pub(crate) fn write_with(
         })
         .ok_or(Error::Changed)??;
     let result: Result<_, Error> = (|| {
-        write_body(&mut temp)?;
+        // Keep ownership of the original handle even if `write_body` replaces its `&mut File`.
+        write_body(&mut temp.try_clone()?)?;
         temp.sync_all()?;
         if identity().map_err(|_| Error::Changed)? != original {
             return Err(Error::Changed);
         }
-        let id = file_id(&temp)?;
         rename(&temp, directory, name)?;
+        // Query `file_id` AFTER rename (while handle is still open) so FAT32/exFAT
+        // volumes that reassign `FileIndex` on rename match the live post-rename ID.
+        let id = file_id(&temp)?;
         Ok(id)
     })();
     if result.is_err() {

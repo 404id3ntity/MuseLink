@@ -49,6 +49,9 @@ libc = "0.2"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSPasteboard", "NSPasteboardItem", "bitflags"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSData", "NSLocale", "NSString"] }
+# security-framework 3.7+ directly imports macOS 10.14 `_SecTrustEvaluateWithError` (crashing Intel 10.13);
+# 3.6.x resolves it dynamically and falls back to `SecTrustEvaluate`.
+security-framework = { version = ">=3.6.0, <3.7.0", default-features = false }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

@@ -405,4 +405,56 @@ mod tests {
             );
         }
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_wrapper_error_distinguishes_missing_or_corrupt_wrapper_from_request_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "muse-sandbox-wrapper-{}",
+            super::super::token::generate()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exec_wrapper = dir.join("ok-wrapper");
+        let non_exec_wrapper = dir.join("no-exec-wrapper");
+        let missing_wrapper = dir.join("missing-wrapper");
+        std::fs::write(&exec_wrapper, "#!/bin/sh\n").unwrap();
+        std::fs::write(&non_exec_wrapper, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&exec_wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&non_exec_wrapper, std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+
+        assert!(wrapper_executable(&exec_wrapper));
+        assert!(!wrapper_executable(&non_exec_wrapper));
+        assert!(!wrapper_executable(&missing_wrapper));
+
+        // Corrupt wrapper (ENOEXEC), missing wrapper (ENOENT), and non-executable wrapper (EACCES)
+        // must trigger backend recheck.
+        assert!(needs_recheck(&wrapper_error(
+            io::Error::from_raw_os_error(libc::ENOEXEC),
+            &exec_wrapper
+        )));
+        assert!(needs_recheck(&wrapper_error(
+            io::Error::from_raw_os_error(libc::ENOENT),
+            &missing_wrapper
+        )));
+        assert!(needs_recheck(&wrapper_error(
+            io::Error::from_raw_os_error(libc::EACCES),
+            &non_exec_wrapper
+        )));
+
+        // Healthy executable wrapper failing with ENOENT (e.g. vanished cwd) or ENOMEM must NOT
+        // falsely mark the sandbox backend unavailable.
+        assert!(!needs_recheck(&wrapper_error(
+            io::Error::from_raw_os_error(libc::ENOENT),
+            &exec_wrapper
+        )));
+        assert!(!needs_recheck(&wrapper_error(
+            io::Error::from_raw_os_error(libc::ENOMEM),
+            &exec_wrapper
+        )));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

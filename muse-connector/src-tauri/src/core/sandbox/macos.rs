@@ -219,16 +219,33 @@ pub(crate) fn build_seatbelt_profile(
             "(allow file-write* (subpath \"{}\"))",
             escape_sbpl(canonical_cwd)
         ));
-        // 锁定工作区内 .git/hooks 与 .git/config，并禁止重命名/删除或覆写 .git 自身（含 worktree .git 文件）
+        // 锁定工作区内 .git/hooks、.git/config 与 .git/config.worktree，
+        // 并禁止创建、重命名、删除或覆写 .git 自身（含 worktree .git 文件与空目录伪造 .git）
         let git_dir = canonical_cwd.join(".git");
+        let git_config = git_dir.join("config");
+        let git_config_worktree = git_dir.join("config.worktree");
         let git_hooks = git_dir.join("hooks");
+        for protected in [&git_config, &git_config_worktree, &git_hooks] {
+            lines.push(format!(
+                "(deny file-write* (subpath \"{}\"))",
+                escape_sbpl(protected)
+            ));
+            // If `.git/hooks` or `.git/config*` is a symlink pointing elsewhere inside
+            // `canonical_cwd`, deny writes to its canonical target too.
+            if let Ok(resolved) = std::fs::canonicalize(protected)
+                && resolved != *protected
+                && resolved.starts_with(canonical_cwd)
+                && !has_sbpl_control_chars(&resolved)
+            {
+                lines.push(format!(
+                    "(deny file-write* (subpath \"{}\"))",
+                    escape_sbpl(&resolved)
+                ));
+            }
+        }
         lines.push(format!(
-            "(deny file-write* (subpath \"{}\"))",
-            escape_sbpl(&git_dir.join("config"))
-        ));
-        lines.push(format!(
-            "(deny file-write* (subpath \"{}\"))",
-            escape_sbpl(&git_hooks)
+            "(deny file-write-create (literal \"{}\"))",
+            escape_sbpl(&git_dir)
         ));
         lines.push(format!(
             "(deny file-write-unlink (literal \"{}\"))",
@@ -648,6 +665,7 @@ mod tests {
             "echo 'gitdir: /tmp/evil' > .git",
             "mv .git .git.bak",
             "rm .git",
+            "echo 'gitdir: /tmp/evil' > replacement && mv -f replacement .git",
         ] {
             let (code, _, _) = run_shell(ExecMode::Sh, command, &workspace, &temp_dir, None, true);
             assert_ne!(code, 0, "Seatbelt must protect worktree .git: {command}");
@@ -656,5 +674,57 @@ mod tests {
                 "gitdir: /tmp/real-git\n"
             );
         }
+    }
+
+    #[test]
+    fn macos_seatbelt_blocks_creating_git_in_empty_workspace_and_config_worktree() {
+        let base = std::env::temp_dir().join(format!(
+            "muse-macos-git-create-{}",
+            crate::core::token::generate()
+        ));
+        let _cleanup = Cleanup(base.clone());
+        let empty_ws = base.join("empty");
+        let repo_ws = base.join("repo");
+        let temp_dir = base.join("tmp");
+        std::fs::create_dir_all(&empty_ws).unwrap();
+        std::fs::create_dir_all(repo_ws.join(".git/hooks")).unwrap();
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let wt_cfg = repo_ws.join(".git/config.worktree");
+        std::fs::write(&wt_cfg, "original\n").unwrap();
+
+        for command in [
+            "echo 'gitdir: ./.evil' > .git",
+            "echo 'gitdir: ./.evil' > tmp && mv tmp .git",
+            "mkdir -p .evil && ln -s .evil .git",
+        ] {
+            let (code, _, _) = run_shell(ExecMode::Sh, command, &empty_ws, &temp_dir, None, true);
+            assert_ne!(
+                code, 0,
+                "Seatbelt must block creating .git in empty workspace: {command}"
+            );
+            assert!(!empty_ws.join(".git").exists());
+        }
+
+        let (code, _, _) = run_shell(
+            ExecMode::Sh,
+            "echo altered >> .git/config.worktree",
+            &repo_ws,
+            &temp_dir,
+            None,
+            true,
+        );
+        assert_ne!(code, 0, "Seatbelt must block .git/config.worktree writes");
+        assert_eq!(std::fs::read_to_string(&wt_cfg).unwrap(), "original\n");
+
+        // Normal `.git/index.lock` inside `.git/` must remain unaffected by `literal` `.git` rules.
+        let (code, _, err) = run_shell(
+            ExecMode::Sh,
+            "touch .git/index.lock && rm .git/index.lock",
+            &repo_ws,
+            &temp_dir,
+            None,
+            true,
+        );
+        assert_eq!(code, 0, "normal .git/index.lock must keep working: {err}");
     }
 }

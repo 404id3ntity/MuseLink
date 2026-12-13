@@ -134,7 +134,12 @@ function AppContent({ bridge }: { bridge: BridgeModel }) {
   useEffect(() => {
     if (!deviceName.pending) toast.dismiss("device-name-update");
   }, [deviceName.pending]);
-  useEffect(() => { scroll.current?.querySelector('[data-slot="scroll-area-viewport"]')?.scrollTo(0, 0); }, [page]);
+  useEffect(() => {
+    const viewport = scroll.current?.querySelector('[data-slot="scroll-area-viewport"]');
+    if (!viewport) return;
+    if (typeof viewport.scrollTo === "function") viewport.scrollTo(0, 0);
+    else viewport.scrollTop = 0;
+  }, [page]);
   useEffect(() => {
     if (!guideVisible) return;
     const checkDialogs = () => setDialogOpen(!!document.querySelector('[data-slot="dialog-content"], [data-slot="alert-dialog-content"]'));

@@ -69,9 +69,10 @@ test("legacy WebKit shim preserves existing native globals without overwriting",
   assert.equal(fakeWindow.AbortSignal, nativeAS);
 });
 
-test("built frontend assets avoid ES2019+ syntax unsupported by Safari 11.1 and lower oklch()", () => {
+test("built frontend assets avoid ES2019+ syntax unsupported by Safari 11.1 and lower oklch()", (t) => {
   const assetsDir = path.join(root, "dist", "assets");
   if (!fs.existsSync(assetsDir)) {
+    t.skip("dist/assets not built; run pnpm build first");
     return;
   }
   const files = fs.readdirSync(assetsDir);
@@ -91,5 +92,21 @@ test("built frontend assets avoid ES2019+ syntax unsupported by Safari 11.1 and 
     for (const [label, pattern] of forbidden) {
       assert.equal(pattern.test(code), false, `${file} contains ${label} unsupported by Safari 11.1`);
     }
+  }
+});
+
+test("un-transpiled remote approval app.js avoids ES2019-ES2022 syntax/APIs unsupported by older Safari", () => {
+  const appJsPath = path.join(root, "src-tauri", "src", "core", "remote_approval_assets", "app.js");
+  const code = fs.readFileSync(appJsPath, "utf8");
+  const forbidden = [
+    ["optional-chaining", /\?\.[a-zA-Z_$(\[]/],
+    ["nullish-coalescing", /\?\?/],
+    ["Object.fromEntries", /\bObject\.fromEntries\b/],
+    ["Array.prototype.flatMap", /\.flatMap\(/],
+    ["Array.prototype.at", /\.at\(-?\d+\)/],
+    ["logical-assignment", /(\|\|=|&&=|\?\?=)/],
+  ];
+  for (const [label, pattern] of forbidden) {
+    assert.equal(pattern.test(code), false, `remote_approval_assets/app.js contains ${label}`);
   }
 });

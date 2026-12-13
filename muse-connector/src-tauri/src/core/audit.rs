@@ -253,7 +253,8 @@ impl ClearPlan<'_> {
             return Err(clear_changed_error());
         }
 
-        for file in self.files {
+        let mut files = self.files.into_iter();
+        while let Some(file) = files.next() {
             let remove = || -> Result<(), String> {
                 if !same_parent() {
                     return Err(clear_changed_error());
@@ -284,6 +285,11 @@ impl ClearPlan<'_> {
             };
             if let Err(err) = remove() {
                 if changed {
+                    // Release all remaining exclusive (`share_mode(0)`) handles before
+                    // rebuilding the in-memory cache from surviving files on disk.
+                    drop(file);
+                    drop(files);
+                    drop(dir);
                     let _ = refresh_partial(&mut self.state);
                     return Err(Audit::partial_clear_error());
                 }
@@ -1091,7 +1097,8 @@ impl Audit {
                             break;
                         }
                         let Ok(text) = std::str::from_utf8(raw) else {
-                            failed = true;
+                            // Preserved non-UTF-8 lines are skipped from the UTF-8 cache
+                            // without treating a completed cleanup as a partial failure.
                             continue;
                         };
                         state.entries.push_front(LogRecord {
@@ -1227,7 +1234,13 @@ impl Drop for Replacement {
         } = &self.action
         {
             #[cfg(unix)]
-            let _ = super::handle::unlink_at(dir_clone, std::ffi::OsStr::new(temp_name));
+            if self
+                .path
+                .parent()
+                .is_some_and(|parent| still_at(output, &parent.join(temp_name)))
+            {
+                let _ = super::handle::unlink_at(dir_clone, std::ffi::OsStr::new(temp_name));
+            }
             #[cfg(windows)]
             {
                 let _ = temp_name;
@@ -1341,10 +1354,23 @@ impl Replacement {
                 read += n as u64;
                 if n > MAX_EXPORT_LINE_BYTES && !buf.ends_with(b"\n") {
                     out.write_all(&buf)?;
-                    let mut rest = Vec::new();
-                    let extra = reader.read_until(b'\n', &mut rest)?;
-                    read += extra as u64;
-                    out.write_all(&rest)?;
+                    loop {
+                        let available = reader.fill_buf()?;
+                        if available.is_empty() {
+                            break;
+                        }
+                        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+                            let take = pos + 1;
+                            out.write_all(&available[..take])?;
+                            reader.consume(take);
+                            read += take as u64;
+                            break;
+                        }
+                        let take = available.len();
+                        out.write_all(available)?;
+                        reader.consume(take);
+                        read += take as u64;
+                    }
                     continue;
                 }
                 let trimmed = buf
@@ -1398,8 +1424,19 @@ impl Replacement {
                 }
                 #[cfg(windows)]
                 {
+                    let source_id = self
+                        .source
+                        .as_ref()
+                        .and_then(|file| super::handle::identify(file).ok());
                     drop(self.source.take());
                     let (del_handle, _) = open_log_file(&self.path, true)?;
+                    if !self.same_parent(dir)
+                        || source_id.is_none()
+                        || super::handle::identify(&del_handle).ok() != source_id
+                        || stamp(&del_handle).ok() != Some(self.original)
+                    {
+                        return Err(io::Error::other("path changed; retry"));
+                    }
                     super::handle::delete_on_close(&del_handle)
                         .map_err(|_| io::Error::other("log removal failed"))?;
                     drop(del_handle);
@@ -1799,7 +1836,7 @@ fn redact_tunnel_domains(text: &str) -> String {
 fn is_host_path_literal(literal: &str) -> bool {
     let bytes = literal.as_bytes();
     literal.starts_with('/')
-        || literal.starts_with(r"\\?\")
+        || literal.starts_with(r"\\")
         || (bytes.len() >= 3
             && bytes[0].is_ascii_alphabetic()
             && bytes[1] == b':'
@@ -2585,6 +2622,58 @@ mod tests {
         let remaining = std::fs::read_to_string(&path).unwrap();
         assert!(remaining.len() > MAX_EXPORT_LINE_BYTES);
         assert!(!remaining.contains("bye"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn partial_clear_preserves_surviving_entries_and_prune_handles_non_utf8_and_empty_archives() {
+        let dir = std::env::temp_dir().join(format!(
+            "muse-audit-partial-{}",
+            crate::core::token::generate()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("audit.log");
+        let archive = suffix(&path, 1);
+        // Active file has one non-UTF-8 line + one deleted Muse line; rotated archive has only deleted lines.
+        let mut active_bytes = b"{\"token_id\":\"gone\",\"path\":\"drop1\"}\n".to_vec();
+        active_bytes.extend_from_slice(b"{\"msg\":\"bad-\xff-utf8\"}\n");
+        active_bytes.extend_from_slice(b"{\"token_id\":\"keep\",\"path\":\"stay\"}\n");
+        std::fs::write(&path, &active_bytes).unwrap();
+        std::fs::write(&archive, "{\"token_id\":\"gone\",\"path\":\"drop2\"}\n").unwrap();
+
+        let (log, _rx) = Audit::new(path.clone(), 1024 * 1024, 3);
+        let active_ids = std::collections::HashSet::from(["keep".to_owned()]);
+        // Pruning must succeed cleanly despite the preserved non-UTF-8 line, and remove emptied archive.
+        let removed = log
+            .prune_deleted_muse_entries(&active_ids, || Ok(()))
+            .unwrap();
+        assert_eq!(removed, 2);
+        assert!(!archive.exists(), "emptied archive should be removed");
+        assert!(
+            log.recent(None, 10)
+                .entries
+                .iter()
+                .any(|r| r.text.contains("stay"))
+        );
+
+        // Partial ClearPlan failure (FAIL_AFTER = 1) must still rebuild surviving archive entries in cache.
+        std::fs::write(
+            &archive,
+            "{\"token_id\":\"keep\",\"path\":\"surviving-archive\"}\n",
+        )
+        .unwrap();
+        FAIL_AFTER.with(|f| f.set(Some(1)));
+        let clear_res = log.clear();
+        FAIL_AFTER.with(|f| f.set(None));
+        assert!(clear_res.is_err());
+        let recent = log.recent(None, 10);
+        assert!(
+            recent
+                .entries
+                .iter()
+                .any(|r| r.text.contains("surviving-archive")),
+            "surviving file entries must remain readable in cache after partial clear failure"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

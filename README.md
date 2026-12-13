@@ -126,7 +126,7 @@ MuseLink 的定位是安全连接：解决 Muse 碰不到本地电脑的问题�
 | Windows 安装版 | 下载 `MuseLink-<version>-windows-x64-setup.exe`，运行安装程序（支持在「关于 → 检查更新」应用内验签下载并自动重启升级）。 |
 | Linux AppImage | 下载 `MuseLink-<version>-x86_64.AppImage`，赋予执行权限后直接运行（支持应用内验签下载并自动重启升级，并附带 `.zsync` 支持 AppImageUpdate 增量更新）。 |
 | Linux deb | 下载 `MuseLink-<version>-linux-x64.deb` 使用包管理器安装（支持新版本提醒、查看更新详情与跳转下载）。 |
-| macOS 安装镜像（通用版） | 下载 `MuseLink-<version>-macos-universal.dmg`，打开后将 `MuseLink.app` 拖入 `Applications`（支持 Apple Silicon 与 Intel，支持新版本提醒与跳转下载）。 |
+| macOS 安装镜像（通用版） | 下载 `MuseLink-<version>-macos-universal.dmg`，打开后将 `MuseLink.app` 拖入 `Applications`（Apple Silicon & Intel 通用版，完整界面样式推荐 macOS 13+，原生二进制兼容 Apple Silicon 11.0+ / Intel 10.13+；支持新版本提醒与跳转下载）。 |
 | macOS 便携包（通用版） | 下载 `MuseLink-<version>-macos-universal.app.zip`，解压后即可得到 `MuseLink.app`（免挂载镜像）。 |
 
 可用同一 Release 中的 `SHA256SUMS.txt` 校验下载文件。MuseLink 主程序及安装包尚未进行商业代码签名，Windows 可能提示未知发布者。本项目已申请 [SignPath Foundation](https://signpath.org) 免费代码签名，Windows 发布文件将由 SignPath Foundation 提供代码签名，政策见 [CODE_SIGNING_POLICY.md](./CODE_SIGNING_POLICY.md)。

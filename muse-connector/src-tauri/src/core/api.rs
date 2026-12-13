@@ -2711,7 +2711,7 @@ fn file_error(
             #[cfg(target_os = "macos")]
             let message = match error.raw_os_error() {
                 Some(libc::EPERM) => {
-                    "macOS denied access. Allow MuseLink in System Settings -> Privacy & Security (Full Disk Access or Files & Folders)."
+                    "macOS denied access. Allow MuseLink in System Settings -> Privacy & Security (Full Disk Access or Files and Folders)."
                 }
                 Some(libc::EACCES) => {
                     "Access denied. Check folder permissions for the current account."
@@ -5851,6 +5851,58 @@ mod tests {
         assert!(serde_json::to_vec(&capped).unwrap().len() <= MAX_AGENT_LOGS_BYTES);
 
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_file_error_distinguishes_eperm_from_eacces() {
+        let e = setup(false, ApiOptions::default());
+        let req = Request::builder()
+            .method("GET")
+            .uri("/agent/v1/read")
+            .body(Body::empty())
+            .unwrap();
+        let (parts, _) = req.into_parts();
+
+        let eperm_resp = file_error(
+            &e.state,
+            &parts,
+            "work",
+            "Desktop/a.txt",
+            handle::Error::Io(std::io::Error::from_raw_os_error(libc::EPERM)),
+            None,
+        );
+        assert_eq!(eperm_resp.status(), 403);
+        let eperm_body: Value =
+            serde_json::from_slice(&to_bytes(eperm_resp.into_body(), 64 * 1024).await.unwrap())
+                .unwrap();
+        assert!(
+            eperm_body["error"]
+                .as_str()
+                .unwrap()
+                .contains("Full Disk Access or Files and Folders"),
+            "unexpected EPERM message: {eperm_body}"
+        );
+
+        let eacces_resp = file_error(
+            &e.state,
+            &parts,
+            "work",
+            "locked/a.txt",
+            handle::Error::Io(std::io::Error::from_raw_os_error(libc::EACCES)),
+            None,
+        );
+        assert_eq!(eacces_resp.status(), 403);
+        let eacces_body: Value =
+            serde_json::from_slice(&to_bytes(eacces_resp.into_body(), 64 * 1024).await.unwrap())
+                .unwrap();
+        assert!(
+            eacces_body["error"]
+                .as_str()
+                .unwrap()
+                .contains("folder permissions for the current account"),
+            "unexpected EACCES message: {eacces_body}"
+        );
     }
 
     fn urlencode(s: &str) -> String {
