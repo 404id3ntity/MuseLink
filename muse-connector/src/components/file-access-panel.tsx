@@ -670,9 +670,16 @@ function AccessEditor({ bridge, saved, initialRoots, warnings, platform, develop
           ) : null}
           {showDisks && platform === "macos" ? (
             <div className="flex flex-col gap-2">
-              <p className="text-caption text-muted-foreground">
-                {t("建议提前在系统设置中开启完全磁盘访问，避免任务运行时被系统弹窗中断；也可按目录单独授权。")}
-              </p>
+              <div className="flex flex-col gap-1 text-caption text-muted-foreground">
+                <p>
+                  <span className="font-medium text-foreground">{t("完全磁盘访问权限（推荐）")}</span>
+                  {t("：一次授权全部受保护目录，不打断后台或无人值守任务。")}
+                </p>
+                <p>
+                  <span className="font-medium text-foreground">{t("文件与文件夹")}</span>
+                  {t("：仅按需放行桌面、文稿、下载等指定目录。")}
+                </p>
+              </div>
               <div className="flex flex-wrap items-center gap-2">
                 <Button
                   type="button"
