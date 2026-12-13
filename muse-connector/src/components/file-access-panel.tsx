@@ -671,23 +671,38 @@ function AccessEditor({ bridge, saved, initialRoots, warnings, platform, develop
           {showDisks && platform === "macos" ? (
             <div className="flex flex-col gap-2">
               <p className="text-caption text-muted-foreground">
-                {t("访问桌面、文稿或下载时，请按需允许 MuseLink 访问相应文件夹。")}
+                {t("在 macOS 上，若仅在访问时响应系统弹窗，无人值守期间访问桌面、文稿或下载等受保护目录可能会被打断。建议在「完全磁盘访问权限」中一次为 MuseLink 开启授权，或仅在「文件与文件夹」中按需勾选。")}
               </p>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="self-start"
-                disabled={busy}
-                onClick={async () => {
-                  setError(null);
-                  const result = await bridge.run(t("正在打开系统隐私设置"), "open_tool_setup", { tool: "macos_files" }, undefined, false);
-                  if (!result.ok) setError(result.error);
-                }}
-              >
-                {t("打开隐私设置")}
-                <ExternalLink data-icon="inline-end" />
-              </Button>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={busy}
+                  onClick={async () => {
+                    setError(null);
+                    const result = await bridge.run(t("正在打开系统隐私设置"), "open_tool_setup", { tool: "macos_full_disk_access" }, undefined, false);
+                    if (!result.ok) setError(result.error);
+                  }}
+                >
+                  {t("打开完全磁盘访问权限设置")}
+                  <ExternalLink data-icon="inline-end" />
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={busy}
+                  onClick={async () => {
+                    setError(null);
+                    const result = await bridge.run(t("正在打开系统隐私设置"), "open_tool_setup", { tool: "macos_files" }, undefined, false);
+                    if (!result.ok) setError(result.error);
+                  }}
+                >
+                  {t("打开「文件与文件夹」设置")}
+                  <ExternalLink data-icon="inline-end" />
+                </Button>
+              </div>
             </div>
           ) : null}
           {showFolders ? (

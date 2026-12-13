@@ -212,8 +212,13 @@ export default function TimedGrantDialog({
           </DialogTitle>
           <div data-slot="grant-summary" className="flex min-w-0 items-center gap-1 text-caption leading-5 text-muted-foreground">
             <span className="truncate font-medium text-foreground" title={selectedNames.join(", ")}>
-              {selectedNames.join(", ") || t("请选择 Muse")}
+              {selectedNames[0] || t("请选择 Muse")}
             </span>
+            {selectedNames.length > 1 ? (
+              <span className="shrink-0 font-medium text-foreground">
+                {t("等 {0} 个 Muse", selectedNames.length)}
+              </span>
+            ) : null}
             <span className="shrink-0">· {isFull ? t("完全放行") : t("沙箱内免审批")} · {durationLabel}</span>
           </div>
         </DialogHeader>

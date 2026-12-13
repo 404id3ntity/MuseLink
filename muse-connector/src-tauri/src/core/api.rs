@@ -2711,7 +2711,7 @@ fn file_error(
             #[cfg(target_os = "macos")]
             let message = match error.raw_os_error() {
                 Some(libc::EPERM) => {
-                    "macOS denied access. Check Files and Folders in Privacy settings."
+                    "macOS denied access. Allow MuseLink in System Settings -> Privacy & Security (Full Disk Access or Files & Folders)."
                 }
                 Some(libc::EACCES) => {
                     "Access denied. Check folder permissions for the current account."

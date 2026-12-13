@@ -116,7 +116,7 @@ export function LogTokenSelectItems({
       </SelectGroup>
       {unknownOptions.length > 0 ? (
         <SelectGroup>
-          <SelectLabel>{t("归属不明")}</SelectLabel>
+          <SelectLabel>{t("未关联 Muse")}</SelectLabel>
           {unknownOptions.map(opt => (
             <SelectItem key={opt.value} value={opt.value}>
               {opt.label}

@@ -126,8 +126,8 @@ export default function ClearLogsDialog({
               </span>
               <span className="text-caption leading-5 text-muted-foreground">
                 {untrusted
-                  ? t("无法核实令牌列表，暂不能按 Muse 清理。")
-                  : t("清理所有已删除 Muse 的访问日志及归档，不受当前筛选限制。保留归属不明的记录和运行日志。")}
+                  ? t("当前无法读取 Muse 令牌配置，暂不能按已删除 Muse 清理。")
+                  : t("清理所有已删除 Muse 的访问日志及归档（不受当前筛选限制），保留当前活跃 Muse、未关联记录与运行日志。")}
               </span>
             </div>
           </label>

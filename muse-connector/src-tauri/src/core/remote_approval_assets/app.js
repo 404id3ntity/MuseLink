@@ -154,6 +154,7 @@
       tmGrantChanged: "授权对象或权限已变化，请重新确认。",
       tmInvalidDuration: "请填写范围内的整数时长。",
       tmChoose: "请选择 Muse",
+      tmMultiCount: "等 {0} 个 Muse",
       grantActive: "授权已生效",
       grantEnding: "授权将在一分钟内结束",
       grantEnded: "授权已结束",
@@ -353,6 +354,7 @@
       tmGrantChanged: "The selected Muse or its permissions changed. Review and confirm again.",
       tmInvalidDuration: "Enter a whole number within the allowed range.",
       tmChoose: "Select a Muse",
+      tmMultiCount: "({0} Muses)",
       grantActive: "Grant active",
       grantEnding: "Grant ends within a minute",
       grantEnded: "Grant ended",
@@ -552,6 +554,7 @@
       tmGrantChanged: "対象の Muse または権限が変更されました。もう一度確認してください。",
       tmInvalidDuration: "範囲内の整数を入力してください。",
       tmChoose: "Muse を選択してください",
+      tmMultiCount: "ほか計 {0} 件",
       grantActive: "許可が有効になりました",
       grantEnding: "許可は 1 分以内に終了します",
       grantEnded: "許可が終了しました",
@@ -751,6 +754,7 @@
       tmGrantChanged: "선택한 Muse 또는 권한이 변경되었습니다. 다시 확인하세요.",
       tmInvalidDuration: "허용 범위 안의 정수를 입력하세요.",
       tmChoose: "Muse를 선택하세요",
+      tmMultiCount: "외 총 {0}개",
       grantActive: "권한이 활성화되었습니다",
       grantEnding: "1분 이내에 권한이 만료됩니다",
       grantEnded: "권한이 종료되었습니다",
@@ -2334,12 +2338,15 @@
     }
     $("tm-title").textContent = isFull ? d.tmTitleFull : d.tmTitleSandbox;
     const names = getExecTokens().filter((tok) => selectedIds.includes(tok.id)).map((tok) => tok.display_name);
-    $("tm-target").textContent = names.join(", ") || d.tmChoose;
+    $("tm-target").textContent = names[0] || d.tmChoose;
     $("tm-target").title = names.join(", ");
     const sec = getSelectedDurationSec();
     const duration = ({ 900: d.tmPreset15, 1800: d.tmPreset30, 3600: d.tmPreset60 })[sec]
       || (sec ? formatDuration(sec * 1000, true) : "—");
-    $("tm-summary").textContent = `· ${isFull ? d.tmTierFull : d.tmTierSandbox} · ${duration}`;
+    const tierText = isFull ? d.tmTierFull : d.tmTierSandbox;
+    $("tm-summary").textContent = names.length > 1
+      ? `${d.tmMultiCount.replace("{0}", String(names.length))} · ${tierText} · ${duration}`
+      : `· ${tierText} · ${duration}`;
     $("tm-close-btn").setAttribute("aria-label", d.closeDialog);
     $("tm-risk").textContent = isFull
       ? d.tmLeadFull

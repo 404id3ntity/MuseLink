@@ -619,9 +619,9 @@ test("unresolved names and unknown stores do not offer selective cleanup", async
   await page.waitForFunction(() => window.reads.length >= 2);
   await page.evaluate(rows => rows.forEach(window.emitLog), [log(1, null), log(2, "deleted")]);
   await page.locator("#log-token").click();
-  await page.getByText("归属不明", { exact: true }).waitFor();
+  await page.getByText("未关联 Muse", { exact: true }).waitFor();
   await page.getByRole("option", { name: "A", exact: true }).click();
-  await page.getByText(/无法确认这些记录/).waitFor();
+  await page.getByText(/未关联到具体 Muse/).waitFor();
   assert.equal(await page.getByText("前往清除日志").count(), 0);
   await choose(page, "#log-token", "A · deleted");
   await page.getByText("前往清除日志").click();
@@ -721,7 +721,7 @@ test("a store that becomes unreadable while running blocks selective cleanup", a
   await page.evaluate(() => { window.unreadableStore = true; });
   await update({ clearOpen: true, clearDefaultScope: "deleted_muses" });
   const dialog = page.getByRole("dialog");
-  await dialog.getByText("无法核实令牌列表，暂不能按 Muse 清理。").waitFor();
+  await dialog.getByText("当前无法读取 Muse 令牌配置，暂不能按已删除 Muse 清理。").waitFor();
   assert(await dialog.locator('input[value="deleted_muses"]').isDisabled());
   assert(await dialog.getByRole("button", { name: "清除日志", exact: true }).isDisabled());
   assert(!(await dialog.locator('input[value="all"]').isChecked()));
@@ -884,7 +884,7 @@ test("clear logs allows missing empty store without flashing errors and keeps fu
   const dialog = page.getByRole("dialog");
   await dialog.waitFor();
   // While can_prune_audit is still in flight, must NOT flash the untrusted error copy.
-  assert.equal(await dialog.getByText("无法核实令牌列表，暂不能按 Muse 清理。").count(), 0);
+  assert.equal(await dialog.getByText("当前无法读取 Muse 令牌配置，暂不能按已删除 Muse 清理。").count(), 0);
   await page.evaluate(() => window.resolveCanPrune(true));
   await page.waitForFunction(() => !document.querySelector('input[value="deleted_muses"]').disabled);
   await dialog.getByRole("button", { name: "清除日志", exact: true }).click();
@@ -893,7 +893,7 @@ test("clear logs allows missing empty store without flashing errors and keeps fu
   // When token_store_state becomes invalid, selective cleanup is blocked but clearing all logs remains usable.
   await page.evaluate(() => { window.deferCanPrune = false; });
   await update({ token_store_state: "invalid", clearOpen: true, clearDefaultScope: "deleted_muses" });
-  await dialog.getByText("无法核实令牌列表，暂不能按 Muse 清理。").waitFor();
+  await dialog.getByText("当前无法读取 Muse 令牌配置，暂不能按已删除 Muse 清理。").waitFor();
   assert(await dialog.getByRole("button", { name: "清除日志", exact: true }).isDisabled());
   await dialog.locator('input[value="all"]').click();
   assert(!(await dialog.getByRole("button", { name: "清除日志", exact: true }).isDisabled()));
@@ -908,3 +908,28 @@ test("history archive failure renders a single diagnostic message without duplic
   const text = await notice.innerText();
   assert.equal((text.match(/archive snapshot failed/g) ?? []).length, 1, text);
 });
+
+for (const remote of [false, true]) {
+  test(`${remote ? "remote" : "desktop"} multi-select grant summary always keeps the exact Muse count visible`, async t => {
+    const longTokens = [
+      ["t1", "Workstation Alpha Very Long Name"],
+      ["t2", "Studio Beta Secondary Machine"],
+      ["t3", "Research Gamma Build Runner"],
+    ].map(([id, name]) => ({
+      id, note: name, display_name: name, enabled: true, effective_exec: true, token_hint: "test-" + id, grant_version: "v1-" + id,
+    }));
+    const { page } = await setup(t, remote, { tokens: longTokens });
+    await page.setViewportSize({ width: 390, height: 520 });
+    await page.locator(remote ? "#timed-switch" : "#auto-exec-switch").click();
+    const choices = page.locator(remote ? '[name="tm-token-choice"]' : '[name="timed-grant-token"]');
+    for (let i = 0; i < longTokens.length; i += 1) {
+      if (!(await choices.nth(i).isChecked())) await choices.nth(i).check();
+    }
+    const summary = page.locator(remote ? "#tm-lead" : '[data-slot="grant-summary"]');
+    const text = await summary.innerText();
+    assert(text.includes("Workstation Alpha"), text);
+    assert(text.includes("等 3 个 Muse"), text);
+    const targetTitle = await page.locator(remote ? "#tm-target" : '[data-slot="grant-summary"] > span:first-child').getAttribute("title");
+    assert(targetTitle?.includes("Workstation Alpha Very Long Name") && targetTitle?.includes("Research Gamma Build Runner"), targetTitle);
+  });
+}

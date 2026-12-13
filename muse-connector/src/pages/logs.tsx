@@ -512,7 +512,7 @@ function LogView({
         </div>
       </Notice>
     ) : selectedTokenOption?.unknown ? (
-      <Notice title={t("归属不明")}>{t("无法确认这些记录所属的 Muse，按 Muse 清理时会保留这些记录。")}</Notice>
+      <Notice title={t("未关联 Muse")}>{t("这些记录未关联到具体 Muse 令牌，按已删除 Muse 清理时会保留。")}</Notice>
     ) : selectedArchivedToken ? (
       <Notice title={t("该 Muse 令牌已删除")}>
         <p>{t("当前展示的是保留在本机的历史记录。如需清理，可前往设置页清除已删除 Muse 的日志。")}</p>
