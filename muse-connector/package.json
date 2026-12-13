@@ -14,7 +14,7 @@
   "scripts": {
     "dev": "vite",
     "build": "node scripts/check-en-purity.mjs && tsc && vite build",
-    "test:reliability": "node --test tests/reliability.test.mjs",
+    "test:reliability": "node --test tests/reliability.test.mjs tests/webkit.test.mjs",
     "check:en": "node scripts/check-en-purity.mjs",
     "preview": "vite preview",
     "tauri": "tauri"

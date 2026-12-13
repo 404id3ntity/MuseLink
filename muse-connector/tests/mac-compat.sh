@@ -19,26 +19,42 @@ if [[ "$archs" != *" x86_64 "* || "$archs" != *" arm64 "* ]]; then
   exit 1
 fi
 
+version_lte() {
+  local actual="$1" max_allowed="$2"
+  [[ "$actual" =~ ^[0-9]+(\.[0-9]+)*$ ]] || return 1
+  awk -v a="$actual" -v b="$max_allowed" 'BEGIN {
+    na = split(a, av, "."); nb = split(b, bv, ".");
+    n = (na > nb) ? na : nb;
+    for (i = 1; i <= n; i++) {
+      va = (i <= na) ? av[i] + 0 : 0;
+      vb = (i <= nb) ? bv[i] + 0 : 0;
+      if (va < vb) exit 0;
+      if (va > vb) exit 1;
+    }
+    exit 0;
+  }'
+}
+
 check_minimum() {
-  local arch="$1" expected="$2" version
+  local arch="$1" max_allowed="$2" version
   version=$(otool -arch "$arch" -l "$bin" | awk '
     $1 == "cmd" { mac = ($2 == "LC_VERSION_MIN_MACOSX" || $2 == "LC_BUILD_VERSION") }
     mac && ($1 == "version" || $1 == "minos") { print $2; mac = 0; exit }
   ')
   echo "$arch minimum $version"
-  if [[ "$version" != "$expected" && "$version" != "${expected}.0" ]]; then
-    echo "Unexpected $arch minimum version: got '$version', expected '$expected' (or '${expected}.0')" >&2
+  if ! version_lte "$version" "$max_allowed"; then
+    echo "Unexpected $arch minimum version: got '$version', expected <= '$max_allowed'" >&2
     exit 1
   fi
 }
 
-check_minimum x86_64 10.13
-check_minimum arm64 11.0
+check_minimum x86_64 10.13.0
+check_minimum arm64 11.0.0
 
 plist_min=$(plutil -extract LSMinimumSystemVersion raw "$plist")
 echo "Info.plist LSMinimumSystemVersion=$plist_min"
-if [[ "$plist_min" != "10.13" && "$plist_min" != "10.13.0" ]]; then
-  echo "Unexpected Info.plist LSMinimumSystemVersion: '$plist_min'" >&2
+if ! version_lte "$plist_min" "10.13.0"; then
+  echo "Unexpected Info.plist LSMinimumSystemVersion: '$plist_min' (expected <= 10.13.0)" >&2
   exit 1
 fi
 
@@ -50,4 +66,4 @@ if grep -E 'external _SecTrustEvaluateWithError([[:space:]]|$)' <<< "$imports" |
   exit 1
 fi
 
-echo "macOS Universal compatibility check passed (x86_64 >= 10.13, arm64 >= 11.0)"
+echo "macOS Universal compatibility check passed (x86_64 <= 10.13.0, arm64 <= 11.0.0)"
