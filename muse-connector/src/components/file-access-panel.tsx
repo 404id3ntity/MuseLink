@@ -1,7 +1,7 @@
 import { toast } from "sonner";
 import { useLanguage, type Translate } from "@/lib/i18n";
 import { useId, useRef, useState } from "react";
-import { Check, ChevronDown, ExternalLink, FolderOpen, Network, Trash2 } from "lucide-react";
+import { Check, ChevronDown, FolderOpen, Network, Trash2 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { DropdownMenu } from "radix-ui";
 import { Notice, type Confirmation } from "@/components/feedback";
@@ -670,46 +670,22 @@ function AccessEditor({ bridge, saved, initialRoots, warnings, platform, develop
           ) : null}
           {showDisks && platform === "macos" ? (
             <div className="flex flex-col gap-2">
-              <div className="flex flex-col gap-1 text-caption text-muted-foreground">
-                <p>
-                  <span className="font-medium text-foreground">{t("完全磁盘访问权限（推荐）")}</span>
-                  {t("：一次授权全部受保护目录，不打断后台或无人值守任务。")}
-                </p>
-                <p>
-                  <span className="font-medium text-foreground">{t("文件与文件夹")}</span>
-                  {t("：仅按需放行桌面、文稿、下载等指定目录。")}
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={busy}
-                  onClick={async () => {
-                    setError(null);
-                    const result = await bridge.run(t("正在打开系统隐私设置"), "open_tool_setup", { tool: "macos_full_disk_access" }, undefined, false);
-                    if (!result.ok) setError(result.error);
-                  }}
-                >
-                  {t("完全磁盘访问权限")}
-                  <ExternalLink data-icon="inline-end" />
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={busy}
-                  onClick={async () => {
-                    setError(null);
-                    const result = await bridge.run(t("正在打开系统隐私设置"), "open_tool_setup", { tool: "macos_files" }, undefined, false);
-                    if (!result.ok) setError(result.error);
-                  }}
-                >
-                  {t("文件与文件夹")}
-                  <ExternalLink data-icon="inline-end" />
-                </Button>
-              </div>
+              <p className="text-caption text-muted-foreground">
+                {t("建议开启完全磁盘访问权限，开启后访问桌面、文稿或下载文件夹时将不会被系统弹窗打断。")}
+              </p>
+              <Button
+                type="button"
+                size="sm"
+                className="self-start"
+                disabled={busy}
+                onClick={async () => {
+                  setError(null);
+                  const result = await bridge.run(t("正在打开系统隐私设置"), "open_tool_setup", { tool: "macos_full_disk_access" }, undefined, false);
+                  if (!result.ok) setError(result.error);
+                }}
+              >
+                {t("设置完全磁盘访问权限")}
+              </Button>
             </div>
           ) : null}
           {showFolders ? (
