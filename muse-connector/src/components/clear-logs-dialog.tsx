@@ -70,7 +70,7 @@ export default function ClearLogsDialog({
     if (blocked) return;
     setSubmitting(true);
     setError(null);
-    const res = await bridge.run<ClearLogsOutcome>(t("正在清除日志"), "clear_logs", { scope });
+    const res = await bridge.run<ClearLogsOutcome>(t("正在清除日志"), "clear_logs", { scope }, undefined, false);
     setSubmitting(false);
     if (!res.ok) {
       setError(res.error);

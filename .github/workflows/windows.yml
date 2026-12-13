@@ -138,6 +138,9 @@ jobs:
       - name: Build frontend
         run: pnpm -C muse-connector build
 
+      - name: Verify WebKit and remote approval JS compatibility
+        run: node --test muse-connector/tests/webkit.test.mjs
+
       - name: Run Rust tests on ${{ matrix.os }}
         run: cargo test --manifest-path muse-connector/src-tauri/Cargo.toml --locked
 

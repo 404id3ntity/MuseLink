@@ -1843,13 +1843,16 @@ select,
 
 #tm-lead {
   display: flex;
-  align-items: center;
-  gap: 4px;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 4px;
+  row-gap: 2px;
   min-width: 0;
 }
 
 #tm-target {
   min-width: 0;
+  max-width: 100%;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -1857,6 +1860,7 @@ select,
 
 #tm-summary {
   flex-shrink: 0;
+  max-width: 100%;
 }
 
 .announcement {
@@ -1864,5 +1868,7 @@ select,
   width: 1px;
   height: 1px;
   overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  -webkit-clip-path: inset(50%);
   clip-path: inset(50%);
 }

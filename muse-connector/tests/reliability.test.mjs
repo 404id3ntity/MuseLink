@@ -834,8 +834,8 @@ for (const remote of [false, true]) {
   });
 }
 
-test("a conflicting grant response requires fresh consent and never retries the grant", async t => {
-  const { page } = await setup(t, true, { run_id: "host" });
+test("a conflicting grant response requires fresh consent, keeps error across refresh poll, and never retries", async t => {
+  const { page, update } = await setup(t, true, { run_id: "host" });
   await page.evaluate(() => {
     const original = window.fetch;
     window.attempts = 0;
@@ -857,6 +857,13 @@ test("a conflicting grant response requires fresh consent and never retries the 
   assert(!(await ack.isChecked()));
   assert(await confirm.isDisabled());
   assert.equal(await page.evaluate(() => window.attempts), 1);
+
+  // When the triggered refresh poll delivers the rotated grant_version, #tm-error must stay visible.
+  await update({
+    seq: 11,
+    tokens: tokens.map((tok, idx) => idx === 0 ? { ...tok, grant_version: "v2-rotated" } : tok),
+  });
+  assert(await page.locator("#tm-error").isVisible(), "conflict banner must remain visible after immediate poll refresh");
 });
 
 test("remote modal traps Shift+Tab on open and restores focus to trigger on Escape", async t => {
@@ -933,3 +940,29 @@ for (const remote of [false, true]) {
     assert(targetTitle?.includes("Workstation Alpha Very Long Name") && targetTitle?.includes("Research Gamma Build Runner"), targetTitle);
   });
 }
+
+test("remote narrow 320px Japanese 7-day multi-select keeps Muse name visible without horizontal overflow", async t => {
+  const longTokens = [
+    ["t1", "Workstation Alpha Very Long Name"],
+    ["t2", "Studio Beta Secondary Machine"],
+    ["t3", "Research Gamma Build Runner"],
+  ].map(([id, name]) => ({
+    id, note: name, display_name: name, enabled: true, effective_exec: true, token_hint: "test-" + id, grant_version: "v1-" + id,
+  }));
+  const { page } = await setup(t, true, { tokens: longTokens, language: "ja" });
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.locator("#timed-switch").click();
+  const choices = page.locator('[name="tm-token-choice"]');
+  for (let i = 0; i < longTokens.length; i += 1) {
+    if (!(await choices.nth(i).isChecked())) await choices.nth(i).check();
+  }
+  await page.locator("#tm-custom-days-btn").click();
+  await page.locator("#tm-days-input").fill("7");
+  const targetBox = await page.locator("#tm-target").boundingBox();
+  const overflow = await page.evaluate(() => {
+    const el = document.getElementById("tm-lead");
+    return el.scrollWidth - el.clientWidth;
+  });
+  assert(targetBox && targetBox.width > 40, `expected #tm-target to stay visible, got ${JSON.stringify(targetBox)}`);
+  assert(overflow <= 1, `expected no horizontal overflow on #tm-lead, got ${overflow}px`);
+});
