@@ -1120,7 +1120,7 @@ fn collect_export_private_literals(snapshot: &service::Snapshot) -> Vec<String> 
         literals.push(snapshot.home.clone());
     }
     if let Some(policy) = &snapshot.file_access {
-        for path in policy.roots.values() {
+        for path in policy.roots.values().chain(policy.network_roots.values()) {
             literals.push(path.to_string_lossy().into_owned());
         }
     }
@@ -1128,10 +1128,21 @@ fn collect_export_private_literals(snapshot: &service::Snapshot) -> Vec<String> 
 }
 
 fn csv_escape_cell(value: &str) -> String {
-    if value.contains([',', '"', '\r', '\n']) {
-        format!("\"{}\"", value.replace('"', "\"\""))
+    // Defuse spreadsheet formula injection (`=`, `+`, `-`, `@`, tab, CR) on untrusted
+    // Muse-controlled fields in BOM-prefixed Excel CSV exports.
+    let safe: std::borrow::Cow<'_, str> = if value
+        .as_bytes()
+        .first()
+        .is_some_and(|b| matches!(b, b'=' | b'+' | b'-' | b'@' | b'\t' | b'\r'))
+    {
+        std::borrow::Cow::Owned(format!("'{value}"))
     } else {
-        value.to_owned()
+        std::borrow::Cow::Borrowed(value)
+    };
+    if safe.contains([',', '"', '\r', '\n']) {
+        format!("\"{}\"", safe.replace('"', "\"\""))
+    } else {
+        safe.into_owned()
     }
 }
 
@@ -1441,16 +1452,6 @@ fn open_tool_setup(tool: String, app: tauri::AppHandle) -> Result<(), String> {
                     "Everything은 Windows 전용입니다",
                 ));
             }
-        }
-        "macos_files" if cfg!(target_os = "macos") => {
-            #[cfg(target_os = "macos")]
-            if objc2::available!(macos = 10.15) {
-                "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders"
-            } else {
-                "x-apple.systempreferences:com.apple.preference.security?Privacy"
-            }
-            #[cfg(not(target_os = "macos"))]
-            unreachable!()
         }
         "macos_full_disk_access" if cfg!(target_os = "macos") => {
             #[cfg(target_os = "macos")]
@@ -2043,6 +2044,16 @@ mod updater_tests {
         assert_eq!(columns[6], "info");
         assert!(columns[12].contains("install=portable"));
         assert!(!csv_lines[2].contains("secret.example.com"));
+
+        // Formula injection prefixes in CSV cells must be neutralized.
+        assert_eq!(
+            csv_escape_cell("=HYPERLINK(\"https://evil\")"),
+            "\"'=HYPERLINK(\"\"https://evil\"\")\""
+        );
+        assert_eq!(csv_escape_cell("+1+1"), "'+1+1");
+        assert_eq!(csv_escape_cell("-cmd"), "'-cmd");
+        assert_eq!(csv_escape_cell("@SUM(A1)"), "'@SUM(A1)");
+        assert_eq!(csv_escape_cell("—"), "—");
 
         drop(controller);
         let _ = std::fs::remove_dir_all(&home);

@@ -172,6 +172,12 @@ struct PendingPairing {
     expires_at_ms: u64,
 }
 
+impl PendingPairing {
+    fn is_expired(&self, now: Instant, now_ms: u64) -> bool {
+        self.expires_at <= now || (self.expires_at_ms > 0 && now_ms >= self.expires_at_ms)
+    }
+}
+
 struct AuthLimitState {
     unauth_window: (Instant, u32),
     pairing_failures: u32,
@@ -434,9 +440,10 @@ impl RemoteApprovalRuntime {
 
     pub(crate) fn snapshot(&self) -> RemoteApprovalSnapshot {
         let now = Instant::now();
+        let now_ms = epoch_ms_after(Duration::ZERO);
         let pending_pairing = {
             let mut guard = self.pending_pairing.lock().unwrap();
-            if guard.as_ref().is_some_and(|p| p.expires_at <= now) {
+            if guard.as_ref().is_some_and(|p| p.is_expired(now, now_ms)) {
                 *guard = None;
             }
             guard.as_ref().map(|p| PendingPairingView {
@@ -710,7 +717,8 @@ impl RemoteApprovalRuntime {
                 limits.pairing_locked_until = None;
                 limits.pairing_failures = 0;
             }
-            if guard.as_ref().is_some_and(|p| p.expires_at <= now) {
+            let now_ms = epoch_ms_after(Duration::ZERO);
+            if guard.as_ref().is_some_and(|p| p.is_expired(now, now_ms)) {
                 *guard = None;
             }
             let matched = guard
@@ -1483,6 +1491,25 @@ mod tests {
         drop(guard);
         rt.set_config(true, RemoteApprovalMode::RemotePreferred);
         assert!(rt.should_popup_local_desktop());
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn pending_pairing_expires_when_wall_clock_passes_deadline_during_sleep() {
+        let home = temp_home();
+        let (rt, _) = RemoteApprovalRuntime::open(&home, true, RemoteApprovalMode::Both);
+        let issued = rt.create_pairing_code("Phone").unwrap();
+        // Simulate host sleep: monotonic `expires_at` is still in the future, while
+        // wall-clock `expires_at_ms` is already in the past.
+        {
+            let mut guard = rt.pending_pairing.lock().unwrap();
+            guard.as_mut().unwrap().expires_at_ms = 1;
+        }
+        assert!(rt.snapshot().pending_pairing.is_none());
+        assert!(matches!(
+            rt.redeem_pairing_code(&issued.code, Some("Phone"), None, |_| {}),
+            Err(PairError::InvalidCode)
+        ));
         let _ = std::fs::remove_dir_all(home);
     }
 }

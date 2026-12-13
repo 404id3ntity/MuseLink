@@ -597,6 +597,56 @@ impl AccessRuntime {
             .collect()
     }
 
+    /// Stable fingerprint of a token's effective executable scope (`token_hash` + local
+    /// executable `(alias, path)` roots). Returns `None` when the token cannot currently
+    /// execute commands. Used by `ExecRuntime::reconcile_access` so expanding or altering
+    /// authorized roots revokes existing timed grants instead of silently widening them.
+    pub(crate) fn exec_scope_fingerprint(&self, token_id: &str) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        if !super::sandbox::platform_exec_supported() {
+            return None;
+        }
+        let active = self.active.read().unwrap();
+        let policy = active.policy.as_ref()?;
+        let record = active
+            .tokens
+            .iter()
+            .find(|item| item.record.id == token_id)
+            .map(|item| &item.record)?;
+        if !record.enabled {
+            return None;
+        }
+        let principal = AgentPrincipal::from_record(record);
+        if !principal.allows_exec() {
+            return None;
+        }
+        let read_roots = self
+            .roots_for_policy_and_principal(policy, &principal, Operation::Read)
+            .unwrap_or_default();
+        let write_roots = self
+            .roots_for_policy_and_principal(policy, &principal, Operation::Write)
+            .unwrap_or_default();
+        let mut hasher = Sha256::new();
+        let mut push_field = |bytes: &[u8]| {
+            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        };
+        push_field(record.id.as_bytes());
+        push_field(record.token_hash.as_bytes());
+        let mut local_count = 0usize;
+        for (alias, path) in &write_roots {
+            if !super::access::is_network_path(path) && read_roots.get(alias) == Some(path) {
+                push_field(alias.as_bytes());
+                push_field(path.as_os_str().as_encoded_bytes());
+                local_count += 1;
+            }
+        }
+        if local_count == 0 {
+            return None;
+        }
+        Some(format!("{:x}", hasher.finalize()))
+    }
+
     fn build_token_view(
         &self,
         policy: Option<&AccessPolicy>,
@@ -2098,6 +2148,7 @@ impl AccessRuntime {
     }
 
     pub(crate) fn changed_files(&self) {
+        self.mixed_pages.clear();
         self.index.mark_dirty();
         for (_, index) in self.scoped_indexes.lock().unwrap().iter() {
             index.mark_dirty();

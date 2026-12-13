@@ -168,21 +168,26 @@ impl Pages {
                 ..request.clone()
             };
             let local = fetch(0, &first_req)?;
+            let (local_gen_0, _) = current_generations();
             check_cancel(cancel)?;
             let network = fetch(1, &first_req)?;
             check_cancel(cancel)?;
             // Refresh generations after Page 1 fetches complete so a cold-start scan or
             // explicit `refresh: true` initiated by Page 1 does not immediately invalidate
-            // its own cursor on Page 2. Any concurrent invalidation sets `cancel` above.
+            // its own cursor on Page 2. However, if `local` generation changed *during*
+            // `fetch(1)` (e.g. a concurrent `/agent/v1/write` called `changed_files()`),
+            // `local` is already stale relative to `local_gen_1`, so bind `local_gen_0`
+            // and mark `drifted` so Page 1 won't claim completeness and Page 2 fails closed.
             let mut binding = binding;
-            let (local_gen, net_gen) = current_generations();
-            binding.update_generations(local_gen, net_gen);
+            let (local_gen_1, net_gen_1) = current_generations();
+            let local_changed_mid_page = local_gen_1 != local_gen_0;
+            binding.update_generations(local_gen_0, net_gen_1);
             PageState {
                 token: String::new(),
                 binding,
                 streams: [Stream::from_response(local), Stream::from_response(network)],
                 emitted: BTreeSet::new(),
-                drifted: false,
+                drifted: local_changed_mid_page,
                 expires: now + CURSOR_TTL,
             }
         };
@@ -200,7 +205,7 @@ impl Pages {
         let mut refills_used = 0usize;
         let mut truncated_without_cursor = false;
 
-        loop {
+        'merge: loop {
             check_cancel(cancel)?;
             if output.hits.len() >= limit {
                 break;
@@ -216,7 +221,7 @@ impl Pages {
                     if refills_used >= MAX_REFILLS_PER_PAGE {
                         state.drifted = true;
                         truncated_without_cursor = true;
-                        break;
+                        break 'merge;
                     }
                     refills_used += 1;
                     let sub_cursor = state.streams[idx].next_cursor.take();
@@ -937,5 +942,132 @@ mod tests {
         assert_eq!(p2.hits[0].path, "b.txt");
         assert!(p2.next_cursor.is_none());
         assert!(p2.complete);
+    }
+
+    #[test]
+    fn concurrent_local_generation_bump_during_page1_invalidates_page2() {
+        let pages = Pages::default();
+        let cancel = AtomicBool::new(false);
+        let roots = sample_roots();
+        let local_gen = Cell::new(10u64);
+        let net_gen = Cell::new(20u64);
+
+        let req1 = SearchRequest {
+            limit: Some(1),
+            ..Default::default()
+        };
+        let binding1 =
+            Binding::new(Some("tok-1"), &req1, &roots, local_gen.get(), net_gen.get()).unwrap();
+        let p1 = pages
+            .page(
+                &req1,
+                binding1,
+                &cancel,
+                |stream, _| {
+                    if stream == 0 {
+                        Ok(resp(
+                            vec![hit("local", "a.txt", 500)],
+                            true,
+                            false,
+                            None,
+                            "built_in",
+                            "local",
+                        ))
+                    } else {
+                        // Simulate a concurrent `/agent/v1/write` calling `changed_files()`
+                        // while stream 1 (SMB) is still running.
+                        local_gen.set(local_gen.get() + 1);
+                        Ok(resp(
+                            vec![hit("share", "b.txt", 400)],
+                            true,
+                            false,
+                            None,
+                            "built_in",
+                            "share",
+                        ))
+                    }
+                },
+                || (local_gen.get(), net_gen.get()),
+                |_| true,
+            )
+            .unwrap();
+        assert!(
+            !p1.complete,
+            "page 1 must not claim complete after mid-page local write"
+        );
+        if let Some(cursor) = p1.next_cursor {
+            let req2 = SearchRequest {
+                cursor: Some(cursor),
+                limit: Some(1),
+                ..Default::default()
+            };
+            let binding2 =
+                Binding::new(Some("tok-1"), &req2, &roots, local_gen.get(), net_gen.get()).unwrap();
+            let err = pages
+                .page(
+                    &req2,
+                    binding2,
+                    &cancel,
+                    |_, _| unreachable!(),
+                    || (local_gen.get(), net_gen.get()),
+                    |_| true,
+                )
+                .unwrap_err();
+            assert!(matches!(err, SearchError::CursorExpired));
+        }
+    }
+
+    #[test]
+    fn refill_cap_exhaustion_stops_without_emitting_out_of_order_other_stream() {
+        let pages = Pages::default();
+        let cancel = AtomicBool::new(false);
+        let roots = sample_roots();
+        let req = SearchRequest {
+            limit: Some(5),
+            ..Default::default()
+        };
+        let binding = Binding::new(Some("tok-1"), &req, &roots, 1, 1).unwrap();
+        let refills = Cell::new(0usize);
+        let out = pages
+            .page(
+                &req,
+                binding,
+                &cancel,
+                |stream, sub_req| {
+                    if stream == 0 {
+                        let step = refills.get();
+                        refills.set(step + 1);
+                        // Always return empty + next_cursor so stream 0 exhausts MAX_REFILLS_PER_PAGE.
+                        Ok(resp(
+                            vec![],
+                            true,
+                            false,
+                            Some(&format!("c-{step}")),
+                            "built_in",
+                            "local",
+                        ))
+                    } else if sub_req.cursor.is_none() {
+                        Ok(resp(
+                            vec![hit("share", "low-rank.txt", 100)],
+                            true,
+                            false,
+                            None,
+                            "built_in",
+                            "share",
+                        ))
+                    } else {
+                        unreachable!()
+                    }
+                },
+                || (1, 1),
+                |_| true,
+            )
+            .unwrap();
+        assert!(
+            out.hits.is_empty(),
+            "must not emit lower-ranked stream 1 hits once stream 0 refill cap is exhausted"
+        );
+        assert!(out.next_cursor.is_none());
+        assert!(!out.complete);
     }
 }

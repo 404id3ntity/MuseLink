@@ -183,5 +183,17 @@ fn write_user_export_file_overwrites_regular_files_and_rejects_directories() {
     assert!(write_user_export_file(&sub, |f| f.write_all(b"nope")).is_err());
     assert!(sub.is_dir());
 
+    // Overwriting a leaf symlink must fail closed without touching the target file.
+    #[cfg(unix)]
+    {
+        let target = dir.join("real-target.txt");
+        let link = dir.join("link.jsonl");
+        std::fs::write(&target, "untouched").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(write_user_export_file(&link, |f| f.write_all(b"pwn")).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }

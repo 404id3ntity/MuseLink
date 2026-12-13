@@ -398,6 +398,7 @@ struct TimedGrantEntry {
     grant_id: String,
     token_id: String,
     token_label: String,
+    scope_fingerprint: String,
     tier: TimedGrantTier,
     duration_sec: u64,
     created_at: String,
@@ -685,15 +686,26 @@ struct ExpectedGrant {
     grant_id: Option<String>,
 }
 
+struct CapabilityState {
+    preferred_enabled: bool,
+    probe: sandbox::SandboxProbe,
+    /// Monotonic ticket for in-flight or applied probes.
+    probe_ticket: u64,
+    /// Ticket corresponding to the currently applied `probe`.
+    applied_ticket: u64,
+    /// True while an automatic failure-triggered recheck is in flight.
+    recheck_in_flight: bool,
+}
+
 pub(crate) struct ExecRuntime {
     pub(crate) run_id: String,
     access: Arc<AccessRuntime>,
     home: PathBuf,
     temp_root: PathBuf,
-    /// `(preferred_enabled, cached_probe, probe_revision)` kept under a single lock so
-    /// workers read `(enabled, probe, revision)` atomically and `apply_probe` drops
-    /// the lock before running `abort_all` or notifier callbacks.
-    capability: RwLock<(bool, sandbox::SandboxProbe, u64)>,
+    /// Keeps preference, cached probe, and probe tickets under a single lock so
+    /// workers read `(enabled, probe, applied_ticket)` atomically and `apply_probe`
+    /// drops the lock before running `abort_all` or notifier callbacks.
+    capability: RwLock<CapabilityState>,
     approval_ttl_secs: AtomicU64,
     exec_concurrency_limit: AtomicUsize,
     exec_memory_limit_mb: RwLock<Option<u64>>,
@@ -797,7 +809,13 @@ impl ExecRuntime {
             access,
             home: home.to_path_buf(),
             temp_root: home.join("exec-tmp"),
-            capability: RwLock::new((initial_enabled, probe, 0)),
+            capability: RwLock::new(CapabilityState {
+                preferred_enabled: initial_enabled,
+                probe,
+                probe_ticket: 0,
+                applied_ticket: 0,
+                recheck_in_flight: false,
+            }),
             approval_ttl_secs: AtomicU64::new(APPROVAL_TTL_LOCAL_SECS),
             exec_concurrency_limit: AtomicUsize::new(DEFAULT_EXEC_CONCURRENCY_LIMIT),
             exec_memory_limit_mb: RwLock::new(None),
@@ -920,8 +938,8 @@ impl ExecRuntime {
 
     pub(crate) fn capability(&self) -> (SandboxBackend, bool, bool) {
         let state = self.capability.read().unwrap();
-        let backend = state.1.backend;
-        let enabled = Self::effective_enabled(state.0, backend);
+        let backend = state.probe.backend;
+        let enabled = Self::effective_enabled(state.preferred_enabled, backend);
         (backend, enabled, enabled && self.has_workspace())
     }
 
@@ -1018,23 +1036,25 @@ impl ExecRuntime {
 
     pub(crate) fn is_enabled(&self) -> bool {
         let state = self.capability.read().unwrap();
-        Self::effective_enabled(state.0, state.1.backend)
+        Self::effective_enabled(state.preferred_enabled, state.probe.backend)
     }
 
     pub(crate) fn cached_probe(&self) -> Option<sandbox::SandboxProbe> {
         let state = self.capability.read().unwrap();
-        (state.1.backend != SandboxBackend::Unsupported).then(|| state.1.clone())
+        (state.probe.backend != SandboxBackend::Unsupported).then(|| state.probe.clone())
     }
 
     fn worker_capability(&self) -> Option<(sandbox::SandboxProbe, u64)> {
         let state = self.capability.read().unwrap();
-        (Self::effective_enabled(state.0, state.1.backend)).then(|| (state.1.clone(), state.2))
+        (Self::effective_enabled(state.preferred_enabled, state.probe.backend))
+            .then(|| (state.probe.clone(), state.applied_ticket))
     }
 
     pub(crate) fn begin_probe(&self) -> u64 {
         let mut state = self.capability.write().unwrap();
-        state.2 = state.2.wrapping_add(1);
-        state.2
+        state.probe_ticket = state.probe_ticket.wrapping_add(1);
+        state.recheck_in_flight = false;
+        state.probe_ticket
     }
 
     /// 用新的沙箱探测结果刷新缓存；探测失败时立即停用并中止运行中任务，
@@ -1043,11 +1063,13 @@ impl ExecRuntime {
         let backend = probe.backend;
         let previous = {
             let mut state = self.capability.write().unwrap();
-            if state.2 != revision {
+            if state.probe_ticket != revision {
                 return None;
             }
-            let prev = state.1.backend;
-            state.1 = probe;
+            let prev = state.probe.backend;
+            state.probe = probe;
+            state.applied_ticket = revision;
+            state.recheck_in_flight = false;
             prev
         };
         if backend != previous {
@@ -1060,17 +1082,21 @@ impl ExecRuntime {
         Some(backend != SandboxBackend::Unsupported)
     }
 
-    /// Coalesce sandbox launch failures for a given probe revision and schedule
-    /// a bounded-timeout background probe without blocking the job worker or
-    /// replaying the failed command.
+    /// Coalesce sandbox launch failures for a given applied probe revision and schedule
+    /// a single bounded-timeout background probe without livelocking when retries arrive
+    /// while that probe is still running.
     fn trigger_backend_recheck(self: &Arc<Self>, observed_revision: u64) {
         let ticket = {
             let mut state = self.capability.write().unwrap();
-            if state.2 != observed_revision {
+            if state.applied_ticket != observed_revision
+                || state.recheck_in_flight
+                || state.probe_ticket != state.applied_ticket
+            {
                 return;
             }
-            state.2 = state.2.wrapping_add(1);
-            state.2
+            state.probe_ticket = state.probe_ticket.wrapping_add(1);
+            state.recheck_in_flight = true;
+            state.probe_ticket
         };
         let weak = Arc::downgrade(self);
         #[cfg(test)]
@@ -1097,7 +1123,7 @@ impl ExecRuntime {
     }
 
     pub(crate) fn set_enabled(&self, enabled: bool) {
-        self.capability.write().unwrap().0 = enabled;
+        self.capability.write().unwrap().preferred_enabled = enabled;
         if enabled {
             self.bump_external_event();
         } else {
@@ -1435,7 +1461,11 @@ impl ExecRuntime {
                         .principal_for_grant(token_id, &target.grant_version)
                 })
                 .ok_or_else(|| ERR_GRANT_CHANGED.to_owned())?;
-            principals.push(principal);
+            let scope_fingerprint = self
+                .access
+                .exec_scope_fingerprint(token_id)
+                .ok_or_else(|| ERR_GRANT_CHANGED.to_owned())?;
+            principals.push((principal, scope_fingerprint));
         }
 
         let delta = Duration::from_secs(duration_sec);
@@ -1446,7 +1476,7 @@ impl ExecRuntime {
             let now = Instant::now();
             let outcome = state.prune_locked(now);
             if !self.is_enabled()
-                || principals.iter().any(|p| {
+                || principals.iter().any(|(p, _)| {
                     intent.targets.get(&p.token_id).is_none_or(|target| {
                         target.grant_id.as_ref()
                             != state.timed_grants.get(&p.token_id).map(|g| &g.grant_id)
@@ -1463,7 +1493,7 @@ impl ExecRuntime {
             let expires_at_ms = epoch_ms_after(delta);
             let mut views = Vec::with_capacity(principals.len());
             let mut replacements = Vec::with_capacity(principals.len());
-            for principal in &principals {
+            for (principal, scope_fingerprint) in &principals {
                 let grant_id = format!("tmg_{}", &token::generate()[..16]);
                 let token_label = principal.display_label();
                 let running_jobs = state
@@ -1508,6 +1538,7 @@ impl ExecRuntime {
                             grant_id: grant_id.clone(),
                             token_id: principal.token_id.clone(),
                             token_label: token_label.clone(),
+                            scope_fingerprint: scope_fingerprint.clone(),
                             tier,
                             duration_sec,
                             created_at: created_at.clone(),
@@ -1846,14 +1877,12 @@ impl ExecRuntime {
         let sessions_changed = count != state.sessions.len();
         let invalid_grant_ids: Vec<String> = state
             .timed_grants
-            .keys()
-            .filter(|token_id| {
-                !self
-                    .access
-                    .principal_by_id(token_id)
-                    .is_some_and(|p| self.access.principal_can_exec(&p))
+            .iter()
+            .filter(|(token_id, entry)| {
+                self.access.exec_scope_fingerprint(token_id).as_deref()
+                    != Some(entry.scope_fingerprint.as_str())
             })
-            .cloned()
+            .map(|(token_id, _)| token_id.clone())
             .collect();
         let mut revoked_grants = Vec::new();
         for tid in invalid_grant_ids {
@@ -2417,6 +2446,25 @@ impl ExecRuntime {
             let mut state = self.state.lock().unwrap();
             let now = Instant::now();
             let outcome = state.prune_locked(now);
+            if !state.approvals.contains_key(approval_id) {
+                drop(state);
+                self.finish_prune(outcome);
+                return Ok(false);
+            }
+            if matches!(
+                decision,
+                ApprovalDecision::AllowOnce | ApprovalDecision::AllowSession
+            ) && state.running_count() >= self.exec_concurrency_limit()
+            {
+                drop(state);
+                self.finish_prune(outcome);
+                return Err(crate::profile::msg(
+                    "当前运行中的命令数量已达上限，请稍后重试",
+                    "The number of running commands is at the limit; try again later",
+                    "実行中のコマンド数が上限に達しています。後でもう一度試してください",
+                    "실행 중인 명령 수가 제한에 도달했습니다. 나중에 다시 시도하세요",
+                ));
+            }
             let Some(pending) = state.approvals.remove(approval_id) else {
                 drop(state);
                 self.finish_prune(outcome);
@@ -2456,24 +2504,6 @@ impl ExecRuntime {
                     )
                 }
                 ApprovalDecision::AllowOnce | ApprovalDecision::AllowSession => {
-                    if state.running_count() >= self.exec_concurrency_limit() {
-                        if let Some(job) = state.jobs.get_mut(&pending.view.job_id) {
-                            job.status = ExecJobStatus::Failed;
-                            job.error = Some("too many running commands".into());
-                            job.updated_at = now;
-                            signal_done(&job.done_signal);
-                            bump_state(&job.state_tx);
-                        }
-                        drop(state);
-                        self.record_expired_audits(outcome.expired_approvals);
-                        self.record_expired_timed_grant_audits(outcome.expired_timed_grants);
-                        return Err(crate::profile::msg(
-                            "当前运行中的命令数量已达上限，请稍后重试",
-                            "The number of running commands is at the limit; try again later",
-                            "実行中のコマンド数が上限に達しています。後でもう一度試してください",
-                            "실행 중인 명령 수가 제한에 도달했습니다. 나중에 다시 시도하세요",
-                        ));
-                    }
                     if decision == ApprovalDecision::AllowSession && pending.view.allow_session {
                         state.recent_expired_sessions.retain(|(_, s)| {
                             !(s.token_id == pending.token_id
@@ -3452,6 +3482,240 @@ mod tests {
         let third = exec.begin_probe();
         assert_eq!(exec.apply_probe(third, ok_probe), Some(true));
         assert!(exec.is_enabled());
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn trigger_backend_recheck_coalesces_without_invalidating_inflight_probe() {
+        let home = std::env::temp_dir().join(format!("muse-recheck-coal-{}", token::generate()));
+        std::fs::create_dir_all(&home).unwrap();
+        let (access, _) = AccessRuntime::open(&RuntimeProfile {
+            kind: ProfileKind::Development,
+            home: home.clone(),
+            onboarding_qa: false,
+        });
+        let exec = ExecRuntime::new(&home, true, access);
+        let (_, observed) = exec.worker_capability().expect("sandbox enabled initially");
+
+        // Simulate an automatic recheck starting for `observed`.
+        let ticket1 = {
+            let mut state = exec.capability.write().unwrap();
+            assert_eq!(state.applied_ticket, observed);
+            assert!(!state.recheck_in_flight);
+            state.probe_ticket = state.probe_ticket.wrapping_add(1);
+            state.recheck_in_flight = true;
+            state.probe_ticket
+        };
+        // A second worker arriving while the first recheck is in flight still observes
+        // the old `applied_ticket` and must NOT bump `probe_ticket` or invalidate `ticket1`.
+        let (_, observed_during_flight) = exec.worker_capability().unwrap();
+        assert_eq!(observed_during_flight, observed);
+        exec.trigger_backend_recheck(observed_during_flight);
+        assert_eq!(exec.capability.read().unwrap().probe_ticket, ticket1);
+
+        // When the first recheck completes with `Unsupported`, it MUST apply cleanly.
+        let mut unsupported = sandbox::probe_sandbox();
+        unsupported.backend = SandboxBackend::Unsupported;
+        assert_eq!(exec.apply_probe(ticket1, unsupported), Some(false));
+        assert!(!exec.is_enabled());
+        assert!(!exec.capability.read().unwrap().recheck_in_flight);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn reconcile_access_revokes_active_timed_grant_when_roots_expand() {
+        let home = std::env::temp_dir().join(format!("muse-grant-widen-{}", token::generate()));
+        let dir_a = home.join("a");
+        let dir_b = home.join("b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let profile = RuntimeProfile {
+            kind: ProfileKind::Development,
+            home: home.clone(),
+            onboarding_qa: false,
+        };
+        let (access, err) = AccessRuntime::open(&profile);
+        assert!(err.is_none());
+        let mut policy = crate::core::access::AccessPolicy {
+            mode: crate::core::access::ScopeMode::Folders,
+            search: crate::core::access::GrantScope::Folders,
+            read: crate::core::access::GrantScope::Folders,
+            write: crate::core::access::GrantScope::Folders,
+            ..Default::default()
+        };
+        policy.roots.insert("a".into(), dir_a.clone());
+        access
+            .save_and_reconcile(policy.clone(), true, || {})
+            .unwrap();
+        let created = access
+            .create_agent_token(
+                crate::core::agent_tokens::AgentTokenDraft {
+                    note: "Alpha".into(),
+                    scopes: crate::core::agent_tokens::AgentTokenScopes {
+                        read: true,
+                        write: true,
+                        search: true,
+                        exec: true,
+                    },
+                    roots: None,
+                },
+                true,
+                |_| {},
+            )
+            .unwrap();
+        let exec = ExecRuntime::new(&home, true, access.clone());
+        let token_view = access
+            .agent_token_views(true)
+            .into_iter()
+            .find(|t| t.id == created.token.id)
+            .unwrap();
+        let expectation = GrantExpectation {
+            run_id: exec.run_id.clone(),
+            targets: [(
+                created.token.id.clone(),
+                ExpectedGrant {
+                    grant_version: token_view.grant_version,
+                    grant_id: None,
+                },
+            )]
+            .into_iter()
+            .collect(),
+        };
+        exec.grant_timed_auto_approve_batch(
+            &[created.token.id.clone()],
+            TimedGrantTier::Sandbox,
+            900,
+            ApprovalActor::LocalDesktop,
+            &expectation,
+        )
+        .unwrap();
+        assert_eq!(exec.active_timed_grants().len(), 1);
+
+        // Expanding authorized folders must revoke the existing timed grant instead of
+        // silently granting auto-exec in the newly added directory.
+        policy.roots.insert("b".into(), dir_b);
+        access
+            .save_and_reconcile(policy, true, || exec.reconcile_access())
+            .unwrap();
+        assert!(
+            exec.active_timed_grants().is_empty(),
+            "widening authorized roots must revoke active timed grants"
+        );
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn resolve_approval_at_concurrency_limit_preserves_pending_approval_for_retry() {
+        let home = std::env::temp_dir().join(format!("muse-exec-busy-{}", token::generate()));
+        let work = home.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let profile = RuntimeProfile {
+            kind: ProfileKind::Development,
+            home: home.clone(),
+            onboarding_qa: false,
+        };
+        let (access, err) = AccessRuntime::open(&profile);
+        assert!(err.is_none());
+        let mut policy = crate::core::access::AccessPolicy {
+            mode: crate::core::access::ScopeMode::Folders,
+            search: crate::core::access::GrantScope::Folders,
+            read: crate::core::access::GrantScope::Folders,
+            write: crate::core::access::GrantScope::Folders,
+            ..Default::default()
+        };
+        policy.roots.insert("work".into(), work);
+        access.save_and_reconcile(policy, true, || {}).unwrap();
+        let created = access
+            .create_agent_token(
+                crate::core::agent_tokens::AgentTokenDraft {
+                    note: "Busy".into(),
+                    scopes: crate::core::agent_tokens::AgentTokenScopes {
+                        read: true,
+                        write: true,
+                        search: true,
+                        exec: true,
+                    },
+                    roots: None,
+                },
+                true,
+                |_| {},
+            )
+            .unwrap();
+        let exec = ExecRuntime::new(&home, true, access.clone());
+        exec.set_exec_concurrency_limit(1);
+
+        let principal = access.principal_by_id(&created.token.id).unwrap();
+        let submit_one = |cmd: &str| {
+            let guard = access.legacy_requests.read().unwrap();
+            exec.submit(
+                &principal,
+                ExecRequest {
+                    root: "work".into(),
+                    cwd: None,
+                    mode: if cfg!(windows) {
+                        ExecMode::Cmd
+                    } else {
+                        ExecMode::Sh
+                    },
+                    command: Some(cmd.into()),
+                    program: None,
+                    args: Vec::new(),
+                    timeout_sec: None,
+                    wait_ms: Some(0),
+                    unsandboxed: false,
+                    reason: None,
+                },
+                guard,
+                "127.0.0.1",
+            )
+            .unwrap()
+        };
+        let (code, view) = submit_one("echo retry-ok");
+        assert_eq!(code, 202);
+        let approval_id = view.approval.clone().unwrap().id;
+        let (_, blocker) = submit_one("echo running-slot");
+
+        // Mark the second job as Running so the concurrency limit (1) is full.
+        {
+            let mut state = exec.state.lock().unwrap();
+            state
+                .approvals
+                .remove(&blocker.approval.clone().unwrap().id);
+            state.jobs.get_mut(&blocker.job_id).unwrap().status = ExecJobStatus::Running;
+        }
+
+        // Approving while at concurrency limit must return an error WITHOUT destroying
+        // the pending approval so the user can retry once the slot frees up.
+        assert!(
+            exec.resolve_approval_by(
+                &approval_id,
+                ApprovalDecision::AllowOnce,
+                ApprovalActor::LocalDesktop,
+            )
+            .is_err()
+        );
+        assert_eq!(exec.pending_approvals().len(), 1);
+        assert_eq!(
+            exec.get_job_for(&principal.token_id, &view.job_id)
+                .unwrap()
+                .status,
+            ExecJobStatus::AwaitingApproval
+        );
+
+        // Free the slot and verify the preserved approval can now be denied cleanly.
+        exec.state.lock().unwrap().jobs.remove(&blocker.job_id);
+        assert_eq!(
+            exec.resolve_approval_by(
+                &approval_id,
+                ApprovalDecision::Deny,
+                ApprovalActor::LocalDesktop,
+            )
+            .unwrap(),
+            true
+        );
+        assert!(exec.pending_approvals().is_empty());
         let _ = std::fs::remove_dir_all(home);
     }
 

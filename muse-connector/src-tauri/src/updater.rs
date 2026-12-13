@@ -536,6 +536,7 @@ async fn check_static_manifest_from_endpoint(
     // inside one check (or race a language change mid-flight).
     let lang = crate::profile::current_language();
     let _ = rustls::crypto::ring::default_provider().install_default();
+    #[cfg_attr(not(any(debug_assertions, test)), allow(unused_mut))]
     let mut client_builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= 5 {

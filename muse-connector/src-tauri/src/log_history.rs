@@ -535,4 +535,62 @@ mod tests {
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn history_handles_session_expiry_archive_errors_csv_injection_and_unc_redaction() {
+        let dir = std::env::temp_dir().join(format!(
+            "muse-history-edge-{}",
+            crate::core::token::generate()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("audit.log");
+        let bad_archive = dir.join("audit.log.1");
+        // Replace rotated archive `.1` with a directory to force an archive read error.
+        std::fs::create_dir(&bad_archive).unwrap();
+        std::fs::write(
+            &path,
+            concat!(
+                "{\"ts\":\"2026-12-12T00:00:00Z\",\"token_id\":\"A\",\"endpoint\":\"/agent/v1/read\",\"path\":\"=HYPERLINK(\\\"https://evil\\\")\",\"code\":200}\n",
+                "{\"ts\":\"2026-12-12T00:00:01Z\",\"token_id\":\"A\",\"endpoint\":\"/agent/v1/read\",\"path\":\"\\\\\\\\nas-corp\\\\secret\\\\q4.xlsx\",\"code\":200}\n"
+            ),
+        )
+        .unwrap();
+
+        let (audit, _) = Audit::new(path, 1024 * 1024, 3);
+        let runtime = Audit::runtime(dir.join("runtime.log"));
+        let history = History::default();
+        let cancel = history.begin("sess-1".into());
+        let summary = history.load(cancel, [&audit, &runtime]).unwrap();
+        assert!(
+            summary.errors.contains_key("audit"),
+            "unreadable rotated archive must surface an audit error in summary"
+        );
+
+        let mut filter = Filter::all_for_test();
+        filter.id = "sess-1".into();
+        let rows = history.get("sess-1").unwrap();
+        let literals = vec![r"\\nas-corp\secret".to_owned()];
+        let mut csv = Vec::new();
+        rows.write(&filter, "csv", &mut csv, |chunk| {
+            crate::core::audit::redact_export_private(chunk, &literals)
+        })
+        .unwrap();
+        let csv_text = String::from_utf8(csv).unwrap();
+        assert!(
+            csv_text.contains("\"'=HYPERLINK("),
+            "CSV formula prefix must be neutralized: {csv_text}"
+        );
+        assert!(
+            !csv_text.contains("nas-corp"),
+            "UNC network_roots literal must be redacted: {csv_text}"
+        );
+
+        // Expire the session TTL and verify `get()` fails closed.
+        {
+            let mut cur = history.current.lock().unwrap();
+            cur.as_mut().unwrap().expires_at = Instant::now() - Duration::from_secs(1);
+        }
+        assert!(history.get("sess-1").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
