@@ -883,7 +883,7 @@ impl SearchIndex {
                 for (root, (alias, base)) in scope.roots.iter().enumerate() {
                     if let Some(entry) = external_entry(&path, root, alias, base, &scope, allows)
                         && query.matches(&entry)
-                        && unique.insert((root, entry.path.clone()))
+                        && unique.insert((root, entry_dedup_key(&entry.path)))
                     {
                         entries.push(entry);
                     }
@@ -979,32 +979,28 @@ impl SearchIndex {
             if !cursor.starts_with("ex-") {
                 return Ok(Ok(None));
             }
-            let pages = self.external_pages.lock().unwrap();
-            let page = pages
+            let mut pages = self.external_pages.lock().unwrap();
+            pages.retain(|page| page.expires > now);
+            let pos = pages
                 .iter()
-                .find(|page| {
-                    page.token == *cursor
-                        && page.signature == signature
-                        && page.scope == scope
-                        && page.expires > now
-                })
+                .position(|page| page.token == *cursor)
                 .ok_or(SearchError::CursorExpired)?;
-            (
-                page.entries.clone(),
-                page.position,
-                page.covered,
-                page.backend,
-            )
+            // 单次有效游标：立即消费，避免并发/重放绕过；作用域或条件不一致时同样失效。
+            let page = pages.remove(pos).unwrap();
+            if page.signature != signature || page.scope != scope {
+                return Err(SearchError::CursorExpired);
+            }
+            (page.entries, page.position, page.covered, page.backend)
         } else {
             if request.refresh {
                 self.generation.fetch_add(1, AtomicOrdering::AcqRel);
             }
-            let root_paths: Vec<_> = roots.values().cloned().collect();
+            let root_paths: Vec<_> = scope.roots.iter().map(|(_, path)| path.clone()).collect();
             let candidates = match super::external_search::query(
                 config,
                 &root_paths,
-                &request.name,
-                &request.extensions,
+                &query.name,
+                &query.extensions,
                 query.limit.saturating_mul(4).max(256),
                 super::external_search::DEFAULT_QUERY_TIMEOUT,
                 cancel,
@@ -1025,7 +1021,7 @@ impl SearchIndex {
                 for (root, (alias, base)) in scope.roots.iter().enumerate() {
                     if let Some(entry) = external_entry(&path, root, alias, base, &scope, allows)
                         && query.matches(&entry)
-                        && unique.insert((root, entry.path.clone()))
+                        && unique.insert((root, entry_dedup_key(&entry.path)))
                     {
                         entries.push(entry);
                     }
@@ -1106,7 +1102,7 @@ impl SearchIndex {
         for path in paths {
             for (root, (alias, base)) in scope.roots.iter().enumerate() {
                 if let Some(entry) = external_entry(path, root, alias, base, &scope, allows)
-                    && unique.insert((root, entry.path.clone()))
+                    && unique.insert((root, entry_dedup_key(&entry.path)))
                 {
                     let display = if entry.path.is_empty() {
                         alias.clone()
@@ -1465,6 +1461,17 @@ fn live_hit(
     })
 }
 
+fn entry_dedup_key(relative: &str) -> String {
+    #[cfg(windows)]
+    {
+        relative.to_uppercase()
+    }
+    #[cfg(not(windows))]
+    {
+        relative.to_string()
+    }
+}
+
 fn external_entry(
     path: &Path,
     root: usize,
@@ -1473,15 +1480,22 @@ fn external_entry(
     scope: &Scope,
     allows: &impl Fn(&str, &str) -> bool,
 ) -> Option<Entry> {
-    if !path.is_absolute() || !protected_path(path, &[base.to_path_buf()]) || !scope.allowed(path) {
+    let candidate = super::path_guard::canonical_non_strict(path).ok()?;
+    if !candidate.is_absolute()
+        || !protected_path(&candidate, &[base.to_path_buf()])
+        || !scope.allowed(&candidate)
+    {
         return None;
     }
-    let relative: PathBuf = path.components().skip(base.components().count()).collect();
+    let relative: PathBuf = candidate
+        .components()
+        .skip(base.components().count())
+        .collect();
     let path_relative = relative_name(&relative)?;
-    if !allows(alias, &path_relative) || fs::read_dir(path.parent()?).is_err() {
+    if !allows(alias, &path_relative) || fs::read_dir(candidate.parent()?).is_err() {
         return None;
     }
-    let metadata = fs::symlink_metadata(path).ok()?;
+    let metadata = fs::symlink_metadata(&candidate).ok()?;
     if is_reparse(&metadata) {
         return None;
     }

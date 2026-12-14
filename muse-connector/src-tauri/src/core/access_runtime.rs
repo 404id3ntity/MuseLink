@@ -1854,6 +1854,7 @@ impl AccessRuntime {
                 ));
             }
         }
+        let normalized_write_protected = self.write_protected_paths();
         if policy.write == GrantScope::Folders {
             for (alias, path) in &policy.roots {
                 if !policy.permits_folder(alias, Operation::Write) {
@@ -1861,8 +1862,8 @@ impl AccessRuntime {
                 }
                 let canonical =
                     super::path_guard::canonical_non_strict(path).unwrap_or_else(|_| path.clone());
-                if protected_path(path, &self.write_protected)
-                    || protected_path(&canonical, &self.write_protected)
+                if protected_path(path, &normalized_write_protected)
+                    || protected_path(&canonical, &normalized_write_protected)
                 {
                     return Err(super::access::ERR_PROTECTED.into());
                 }
@@ -1872,8 +1873,8 @@ impl AccessRuntime {
             for path in policy.network_roots.values() {
                 let canonical =
                     super::path_guard::canonical_non_strict(path).unwrap_or_else(|_| path.clone());
-                if protected_path(path, &self.write_protected)
-                    || protected_path(&canonical, &self.write_protected)
+                if protected_path(path, &normalized_write_protected)
+                    || protected_path(&canonical, &normalized_write_protected)
                 {
                     return Err(super::access::ERR_PROTECTED.into());
                 }
@@ -2238,7 +2239,10 @@ impl AccessRuntime {
             })
             .unwrap_or_default();
 
-        let root_paths: Vec<PathBuf> = local_roots.values().cloned().collect();
+        let root_paths: Vec<PathBuf> = local_roots
+            .values()
+            .map(|path| super::access::canonicalize_direct(path).unwrap_or_else(|| path.clone()))
+            .collect();
         let cancel = AtomicBool::new(false);
         match super::external_search::query(
             external,
@@ -4894,6 +4898,56 @@ mod tests {
         assert!(paths.contains(&"sub_a/target-a.txt"));
         assert!(paths.contains(&"sub_b/target-b.txt"));
         assert!(!paths.iter().any(|p| p.contains("secret")));
+
+        // Cursor pagination & refresh bypass on external backend, plus slash/trailing-space query trimming.
+        let paged_one = runtime
+            .clone()
+            .search_agent(
+                &full_auth,
+                SearchRequest {
+                    name: "  TARGET ".into(),
+                    limit: Some(1),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(paged_one.hits.len(), 1);
+        let cursor = paged_one
+            .next_cursor
+            .expect("expected external pagination cursor");
+        let paged_two = runtime
+            .clone()
+            .search_agent(
+                &full_auth,
+                SearchRequest {
+                    name: "target".into(),
+                    limit: Some(1),
+                    cursor: Some(cursor.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(paged_two.hits.len(), 1);
+        assert_ne!(paged_two.hits[0].path, paged_one.hits[0].path);
+        // Replaying single-use cursor must fail closed with CursorExpired.
+        let replay = runtime
+            .clone()
+            .search_agent(
+                &full_auth,
+                SearchRequest {
+                    name: "target".into(),
+                    limit: Some(1),
+                    cursor: Some(cursor),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(matches!(
+            replay,
+            Err(AgentSearchError::Search(SearchError::CursorExpired))
+        ));
 
         // Subfolder-scoped token still isolates sibling folders on external backend.
         let scoped_res = runtime

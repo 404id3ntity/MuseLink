@@ -165,6 +165,14 @@ pub(crate) fn normalize_and_validate_config(
             "보안상 네트워크 공유 경로는 외부 검색 프로그램으로 사용할 수 없습니다.",
         ));
     }
+    super::access::reject_reparse_ancestors(&path).map_err(|_| {
+        msg(
+            "出于安全考虑，外部搜索可执行文件及上级目录不能包含符号链接或重解析点，请指定真实文件绝对路径。",
+            "For security, the external search executable and its ancestor folders cannot contain symlinks or reparse points; specify the real path.",
+            "セキュリティ上の理由から、外部検索実行ファイルおよびその親フォルダーにシンボリックリンクやリパースポイントを含めることはできません。実パスを指定してください。",
+            "보안상 외부 검색 실행 파일 및 상위 폴더에는 심볼릭 링크나 리파스 포인트가 포함될 수 없습니다. 실제 경로를 지정하세요.",
+        )
+    })?;
     let meta = std::fs::symlink_metadata(&path).map_err(|_| {
         msg(
             "找不到指定的外部搜索可执行文件，请检查路径是否正确。",
@@ -262,6 +270,16 @@ pub(crate) fn protected_write_paths(config: &ExternalSearchConfig) -> Vec<PathBu
         {
             push_protected_variants(&mut out, &candidate);
         }
+        // 兼容 `--script=/path/to/helper.py` 等 flag=path 写法
+        if let Some((_, rhs)) = trimmed.split_once('=') {
+            let rhs_path = PathBuf::from(rhs.trim());
+            if rhs_path.is_absolute()
+                && !is_network_path(&rhs_path)
+                && std::fs::symlink_metadata(&rhs_path).is_ok_and(|m| m.is_file())
+            {
+                push_protected_variants(&mut out, &rhs_path);
+            }
+        }
     }
     out
 }
@@ -336,6 +354,7 @@ pub(crate) fn query(
             "검색이 취소되었습니다",
         ));
     }
+    // 规范化查询：trimmed 字面量，空串交由后续匹配/校验处理。
     let validated = normalize_and_validate_config(config)?;
     let root_strings: Vec<String> = roots
         .iter()
@@ -361,6 +380,11 @@ pub(crate) fn query(
 
     let started = Instant::now();
     let mut cmd = Command::new(&validated.executable);
+    if let Some(parent) = Path::new(&validated.executable).parent()
+        && parent.is_dir()
+    {
+        cmd.current_dir(parent);
+    }
     cmd.args(&validated.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -451,6 +475,7 @@ pub(crate) fn query(
         )
     });
 
+    // 必须关闭 stdin 以通知子进程输入结束（例如 `cat` 或读取 EOF 的适配脚本）。
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(&payload);
         let _ = stdin.write_all(b"\n");

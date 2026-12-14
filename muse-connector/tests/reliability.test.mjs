@@ -966,3 +966,34 @@ test("remote narrow 320px Japanese 7-day multi-select keeps Muse name visible wi
   assert(targetBox && targetBox.width > 40, `expected #tm-target to stay visible, got ${JSON.stringify(targetBox)}`);
   assert(overflow <= 1, `expected no horizontal overflow on #tm-lead, got ${overflow}px`);
 });
+
+test("settings search backend switches between built-in and external command with test flow", async t => {
+  const { page, calls } = await setup(t, false, { view: "settings", platform: "windows", everything_bundled: true });
+
+  // Switch Auto -> Built-in index only (saves immediately)
+  await page.locator("#search-backend-select").click();
+  await page.getByRole("option", { name: "仅内置索引" }).click();
+  let recorded = await calls();
+  assert.equal(recorded[0].command, "save_search_backend");
+  assert.equal(recorded[0].args.settings.mode, "built_in");
+
+  // Switch to External search command (shows form without saving yet)
+  await page.locator("#search-backend-select").click();
+  await page.getByRole("option", { name: "外部搜索命令" }).click();
+  assert.equal((await calls()).length, 1);
+
+  // Pick executable, enter multi-line args, test search, and save
+  await page.getByRole("button", { name: "选择文件" }).click();
+  assert.equal(await page.locator("#external-search-executable").inputValue(), "C:\\Tools\\arke-wrapper.exe");
+  await page.locator("#external-search-args").fill("--api\nsearch");
+  await page.getByRole("button", { name: "测试搜索" }).click();
+  await page.getByText("测试通过（耗时 42 ms）：外部返回 5 条，通过授权范围校验 2 条。").waitFor();
+  await page.getByRole("button", { name: "保存外部搜索" }).click();
+
+  recorded = await calls();
+  const saveExternal = recorded.find(c => c.command === "save_search_backend" && c.args.settings.mode === "external_command");
+  assert(saveExternal, "expected save_search_backend for external_command");
+  assert.equal(saveExternal.args.settings.external.executable, "C:\\Tools\\arke-wrapper.exe");
+  assert.deepEqual(saveExternal.args.settings.external.args, ["--api", "search"]);
+  assert.equal(saveExternal.args.settings.external.fallback_to_built_in, true);
+});
