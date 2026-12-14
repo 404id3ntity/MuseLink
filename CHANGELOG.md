@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 修复
+- **启动失败退出码规范化与 Linux 图形环境前置预检**（[#55](https://github.com/Aenvo/MuseLink/issues/55)，感谢 [@julian-lin-labs](https://github.com/julian-lin-labs) 反馈）：启动配置发现失败、桌面应用初始化失败或 Linux 缺少可用图形会话 / GTK 初始化失败时，进程现会向标准错误输出与运行日志写入清晰报错并以非零状态码干净退出，避免静默返回 `0` 或反复触发 `SIGABRT` core-dump，使 systemd `Restart=on-failure` 等服务拉起机制正常工作。
+  - 在 `lib.rs` 中将 `RuntimeProfile::discover()` 与 `tauri::Builder::build()` 失败改为写入运行日志与 `stderr` 后返回退出码 `1`，在 `RunEvent::ExitRequested` 中透传原始退出码而不再硬编码 `0`；在 Linux 侧进入 Tauri 之前新增 `DISPLAY` / `WAYLAND_DISPLAY` 检查及基于 `RTLD_DEFAULT` / `libgtk-3.so.0` 的 `gtk_init_check` 预检（符号不可用时静默跳过，不阻塞正常桌面启动）。
+
 ## [v0.6.5] - 2026-12-14
 
 ### 优化

@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 修正
+- **起動失敗時の非ゼロ終了コード化と Linux グラフィカル環境プリフライト検査**（[#55](https://github.com/Aenvo/MuseLink/issues/55) · [@julian-lin-labs](https://github.com/julian-lin-labs)）：起動時のプロファイル検出失敗・デスクトップアプリ初期化失敗・Linux で利用可能な X11／Wayland／GTK セッションがない場合、標準エラー出力と実行ログに明確なエラーを記録して非ゼロ終了コードで正常終了するよう修正しました。`0` 終了や `SIGABRT` コアダンプの連発を防ぎ、systemd の `Restart=on-failure` が期待どおりに機能します。
+  - `lib.rs` で `RuntimeProfile::discover()` および `tauri::Builder::build()` 失敗時に実行ログと `stderr` へ出力したうえで終了コード `1` で終了するようにし、`RunEvent::ExitRequested` では元の終了コードを透過しました。Linux では Tauri 初期化前に `DISPLAY`／`WAYLAND_DISPLAY` 確認と `RTLD_DEFAULT`／`libgtk-3.so.0` 経由の `gtk_init_check` プローブを実行します（シンボル解決に失敗した場合は静かにスキップし、通常のデスクトップ起動を妨げません）。
+
 ## [v0.6.5] - 2026-12-14
 
 ### 改善

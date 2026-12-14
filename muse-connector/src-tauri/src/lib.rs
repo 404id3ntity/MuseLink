@@ -2058,15 +2058,157 @@ mod updater_tests {
         drop(controller);
         let _ = std::fs::remove_dir_all(&home);
     }
+
+    #[test]
+    fn exit_code_for_request_preserves_non_zero_codes_and_defaults_none_to_zero() {
+        assert_eq!(exit_code_for_request(None), 0);
+        assert_eq!(exit_code_for_request(Some(0)), 0);
+        assert_eq!(exit_code_for_request(Some(1)), 1);
+        assert_eq!(exit_code_for_request(Some(42)), 42);
+    }
+
+    #[test]
+    fn linux_display_preflight_rejects_missing_display_env_without_probing_gtk() {
+        let mut probed = false;
+        let outcome = evaluate_linux_display_preflight(None, Some("   "), None, || {
+            probed = true;
+            Some(true)
+        });
+        assert_eq!(outcome, DisplayPreflight::MissingDisplayEnv);
+        assert!(!probed);
+    }
+
+    #[test]
+    fn linux_display_preflight_fails_when_gtk_init_check_returns_false() {
+        let outcome = evaluate_linux_display_preflight(Some(":0"), None, None, || Some(false));
+        assert_eq!(outcome, DisplayPreflight::GtkInitFailed);
+    }
+
+    #[test]
+    fn linux_display_preflight_skips_silently_when_gtk_symbol_unavailable() {
+        let outcome = evaluate_linux_display_preflight(Some(":0"), None, None, || None);
+        assert_eq!(outcome, DisplayPreflight::Ready);
+    }
+
+    #[test]
+    fn linux_display_preflight_accepts_ready_wayland_or_explicit_gdk_backend() {
+        assert_eq!(
+            evaluate_linux_display_preflight(None, Some("wayland-0"), None, || Some(true)),
+            DisplayPreflight::Ready
+        );
+        assert_eq!(
+            evaluate_linux_display_preflight(None, None, Some("broadway"), || Some(true)),
+            DisplayPreflight::Ready
+        );
+    }
 }
+
+const STARTUP_FAILURE_EXIT_CODE: i32 = 1;
+
+fn exit_code_for_request(code: Option<i32>) -> i32 {
+    code.unwrap_or(0)
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DisplayPreflight {
+    Ready,
+    MissingDisplayEnv,
+    GtkInitFailed,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn evaluate_linux_display_preflight(
+    display: Option<&str>,
+    wayland_display: Option<&str>,
+    gdk_backend: Option<&str>,
+    probe_gtk: impl FnOnce() -> Option<bool>,
+) -> DisplayPreflight {
+    let has_display = display.is_some_and(|v| !v.trim().is_empty());
+    let has_wayland = wayland_display.is_some_and(|v| !v.trim().is_empty());
+    let has_gdk_backend = gdk_backend.is_some_and(|v| !v.trim().is_empty());
+    if !has_display && !has_wayland && !has_gdk_backend {
+        return DisplayPreflight::MissingDisplayEnv;
+    }
+    match probe_gtk() {
+        // Only abort startup when gtk_init_check was resolved and explicitly
+        // returned false; if dlopen/dlsym fails, skip the preflight silently
+        // so normal desktop launches are never blocked by the probe itself.
+        Some(false) => DisplayPreflight::GtkInitFailed,
+        Some(true) | None => DisplayPreflight::Ready,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_gtk_init_check() -> Option<bool> {
+    type GtkInitCheckFn =
+        unsafe extern "C" fn(*mut libc::c_int, *mut *mut *mut libc::c_char) -> libc::c_int;
+
+    // Prefer RTLD_DEFAULT so both system (.deb) and AppImage-bundled
+    // libgtk-3.so.0 resolve via the active dynamic loader without guessing paths.
+    let mut symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"gtk_init_check".as_ptr()) };
+    let mut dlopen_handle: *mut libc::c_void = std::ptr::null_mut();
+    if symbol.is_null() {
+        dlopen_handle = unsafe {
+            libc::dlopen(
+                c"libgtk-3.so.0".as_ptr(),
+                libc::RTLD_LAZY | libc::RTLD_LOCAL,
+            )
+        };
+        if dlopen_handle.is_null() {
+            return None;
+        }
+        symbol = unsafe { libc::dlsym(dlopen_handle, c"gtk_init_check".as_ptr()) };
+        if symbol.is_null() {
+            unsafe {
+                libc::dlclose(dlopen_handle);
+            }
+            return None;
+        }
+    }
+    // Intentionally keep dlopen_handle open once gtk_init_check is invoked;
+    // unloading libgtk-3 before tao initializes GTK would invalidate GTK globals.
+    let _ = dlopen_handle;
+    let gtk_init_check: GtkInitCheckFn = unsafe { std::mem::transmute(symbol) };
+    let ok = unsafe { gtk_init_check(std::ptr::null_mut(), std::ptr::null_mut()) };
+    Some(ok != 0)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_display_preflight_error() -> Option<String> {
+    let display = std::env::var("DISPLAY").ok();
+    let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
+    let gdk_backend = std::env::var("GDK_BACKEND").ok();
+    match evaluate_linux_display_preflight(
+        display.as_deref(),
+        wayland_display.as_deref(),
+        gdk_backend.as_deref(),
+        probe_gtk_init_check,
+    ) {
+        DisplayPreflight::Ready => None,
+        DisplayPreflight::MissingDisplayEnv => Some(profile::msg(
+            "未检测到可用的图形显示环境（DISPLAY 与 WAYLAND_DISPLAY 均未设置），无法启动桌面界面；请在图形会话就绪后再启动 MuseLink。",
+            "No graphical display session detected (neither DISPLAY nor WAYLAND_DISPLAY is set); cannot initialize the desktop UI. Start MuseLink after a graphical session is ready.",
+            "利用可能なグラフィカル表示環境が検出されませんでした（DISPLAY と WAYLAND_DISPLAY が未設定です）。デスクトップ UI を初期化できないため、グラフィカルセッションの準備完了後に MuseLink を起動してください。",
+            "사용 가능한 그래픽 디스플레이 환경을 감지하지 못했습니다(DISPLAY와 WAYLAND_DISPLAY가 모두 설정되지 않음). 데스크톱 UI를 초기화할 수 없으므로 그래픽 세션이 준비된 후 MuseLink를 시작하세요.",
+        )),
+        DisplayPreflight::GtkInitFailed => Some(profile::msg(
+            "GTK 图形环境初始化失败（无法连接到当前 X11/Wayland 显示服务，请检查 DISPLAY、WAYLAND_DISPLAY 与 XAUTHORITY 配置并在图形会话就绪后启动）。",
+            "Failed to initialize GTK (could not connect to the X11/Wayland display server; check DISPLAY, WAYLAND_DISPLAY, and XAUTHORITY, and start after the graphical session is ready).",
+            "GTK の初期化に失敗しました（現在の X11／Wayland ディスプレイサーバーに接続できません。DISPLAY・WAYLAND_DISPLAY・XAUTHORITY を確認し、グラフィカルセッションの準備完了後に起動してください）。",
+            "GTK 초기화에 실패했습니다(현재 X11/Wayland 디스플레이 서버에 연결할 수 없습니다. DISPLAY, WAYLAND_DISPLAY, XAUTHORITY 설정을 확인하고 그래픽 세션이 준비된 후 시작하세요).",
+        )),
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     profile::set_current_language(Language::detect_system());
     let profile = match RuntimeProfile::discover() {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("{e}");
-            return;
+            eprintln!("MuseLink: {e}");
+            std::process::exit(STARTUP_FAILURE_EXIT_CODE);
         }
     };
     let mut context = tauri::generate_context!();
@@ -2085,6 +2227,15 @@ pub fn run() {
         }
     }
     let controller = ServiceController::open(profile);
+    #[cfg(target_os = "linux")]
+    if let Some(error) = linux_display_preflight_error() {
+        controller
+            .logs
+            .runtime_event(core::audit::RuntimeLogCategory::Service, "error", &error);
+        eprintln!("MuseLink: {error}");
+        drop(controller);
+        std::process::exit(STARTUP_FAILURE_EXIT_CODE);
+    }
     let desktop = controller.desktop_state();
     let fresh_setup = controller.snapshot().fresh_setup;
     let launched_by_autostart = std::env::args().any(|arg| arg == "--autostart");
@@ -2476,12 +2627,22 @@ pub fn run() {
             updater::fetch_remote_changelog
         ])
         .build(context)
-        .expect(&profile::msg(
-            "桌面应用初始化失败",
-            "Desktop app initialization failed",
-            "デスクトップアプリの初期化に失敗しました",
-            "데스크톱 앱 초기화에 실패했습니다",
-        ));
+        .unwrap_or_else(|err| {
+            let message = profile::msgf(
+                "桌面应用初始化失败：{}",
+                "Desktop app initialization failed: {}",
+                "デスクトップアプリの初期化に失敗しました：{}",
+                "데스크톱 앱 초기화에 실패했습니다: {}",
+                &[&err],
+            );
+            controller.logs.runtime_event(
+                core::audit::RuntimeLogCategory::Service,
+                "error",
+                &message,
+            );
+            eprintln!("MuseLink: {message}");
+            std::process::exit(STARTUP_FAILURE_EXIT_CODE);
+        });
     application.run(move |app, event| {
         #[cfg(target_os = "macos")]
         if let tauri::RunEvent::Reopen {
@@ -2494,14 +2655,15 @@ pub fn run() {
         {
             focus_main_from_notification(app);
         }
-        if let tauri::RunEvent::ExitRequested { api, .. } = event {
+        if let tauri::RunEvent::ExitRequested { code, api, .. } = event {
             if !controller.exiting.swap(true, Ordering::SeqCst) {
                 api.prevent_exit();
+                let exit_code = exit_code_for_request(code);
                 let service = controller.clone();
                 let handle = app.clone();
                 tauri::async_runtime::spawn(async move {
                     let _ = tokio::time::timeout(Duration::from_secs(20), service.shutdown()).await;
-                    handle.exit(0);
+                    handle.exit(exit_code);
                 });
             }
         }

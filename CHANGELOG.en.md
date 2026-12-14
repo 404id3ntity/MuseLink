@@ -6,6 +6,10 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 
 ## [Unreleased]
 
+### Fixes
+- **Non-zero startup failure exit codes & Linux display/GTK preflight** ([#55](https://github.com/Aenvo/MuseLink/issues/55), thanks to [@julian-lin-labs](https://github.com/julian-lin-labs)): Startup profile discovery failures, desktop app initialization errors, and missing/unreachable Linux X11/Wayland/GTK sessions now log a clear error to stderr and runtime logs and exit cleanly with a non-zero status code instead of returning `0` or aborting with `SIGABRT` core dumps, allowing service managers such as systemd `Restart=on-failure` to recover properly.
+  - Updated `lib.rs` so `RuntimeProfile::discover()` and `tauri::Builder::build()` failures write to runtime logs and `stderr` before exiting with code `1`, preserved incoming exit codes in `RunEvent::ExitRequested` instead of hardcoding `0`, and added a Linux preflight check before Tauri initialization covering `DISPLAY` / `WAYLAND_DISPLAY` and a dynamic `gtk_init_check` probe via `RTLD_DEFAULT` / `libgtk-3.so.0` (silently skipped if symbols cannot be resolved so normal desktop launches are never blocked).
+
 ## [v0.6.5] - 2026-12-14
 
 ### Improvements
