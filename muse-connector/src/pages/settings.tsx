@@ -213,8 +213,8 @@ export default function Settings({
             </div>
           </div>
 
-          {/* 2.5 搜索后端 */}
-          <SearchBackendSection bridge={bridge} />
+          {/* 2.5 搜索引擎 */}
+          <SearchBackendSection bridge={bridge} confirm={confirm} />
 
           {/* 3. 日志数据 */}
           <div id="settings-logs-row" tabIndex={-1} className="flex flex-col gap-3 rounded-lg focus-visible:outline focus-visible:outline-ring sm:flex-row sm:items-center sm:justify-between">

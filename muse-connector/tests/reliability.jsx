@@ -1,9 +1,11 @@
 // Browser-only fixture. Nothing reaches native IPC, a real service, or a user profile.
 import { createRoot } from "react-dom/client";
+import { useState } from "react";
 import { flushSync } from "react-dom";
 import Roots from "@/pages/roots";
 import Logs from "@/pages/logs";
 import Settings from "@/pages/settings";
+import { ConfirmAction } from "@/components/feedback";
 import { GrantAnnouncements, GrantTime } from "@/components/grant-time";
 import ClearLogsDialog from "@/components/clear-logs-dialog";
 import LogExportDialog, { parseLog, filterLogRows } from "@/components/log-export-dialog";
@@ -151,7 +153,7 @@ window.renderQA = (patch) => {
             />
           </>
         ) : state.view === "settings" ? (
-          <Settings bridge={bridge} confirm={() => {}} onManageTokens={() => {}} />
+          <SettingsTest bridge={bridge} />
         ) :
           state.view === "export" ? <LogExportDialog open={state.open} bridge={bridge}
             onOpenChange={open => window.renderQA({ open })} initialTokenFilter={state.filter} /> :
@@ -160,6 +162,22 @@ window.renderQA = (patch) => {
     </LanguageProvider>,
   ));
 };
+
+function SettingsTest({ bridge }) {
+  const [confirmation, setConfirmation] = useState(null);
+  return (
+    <>
+      <Settings bridge={bridge} confirm={setConfirmation} onManageTokens={() => {}} />
+      <ConfirmAction
+        value={confirmation}
+        close={() => setConfirmation(null)}
+        busy={!!bridge.busy}
+        error={bridge.error}
+        restoreFocus={() => {}}
+      />
+    </>
+  );
+}
 
 function BridgeTest() {
   const { snapshot, refresh } = useBridge();

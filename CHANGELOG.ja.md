@@ -7,7 +7,7 @@
 ## [Unreleased]
 
 ### 新機能
-- **検索バックエンド選択と制御付き外部検索コマンド（JSON v1 プロトコル）**（[#56](https://github.com/Aenvo/MuseLink/issues/56) · [@Dusk541](https://github.com/Dusk541)）：「設定 → データ」に検索バックエンド選択を追加し、「自動」「内蔵インデックスのみ」（切り替え時に管理下の Everything プロセスを即時停止してメモリを解放）「外部検索コマンド」に対応しました。Arke や Listary などの既存インデックスツールをローカルから連携でき、「検索をテスト」ボタンと失敗時の内蔵インデックス自動フォールバック設定も備えています。
+- **検索エンジン選択と制御付き外部検索コマンド（JSON v1 プロトコル）**（[#56](https://github.com/Aenvo/MuseLink/issues/56) · [@Dusk541](https://github.com/Dusk541)）：「設定 → データ」に検索エンジン選択を追加し、「自動」「内蔵インデックスのみ」（切り替え時に管理下の Everything プロセスを即時停止してメモリを解放）「外部検索コマンド」に対応しました。Arke や Listary などの既存インデックスツールをローカルから連携でき、「検索をテスト」ボタンと失敗時の内蔵インデックス自動フォールバック設定も備えています。
   - クロスプラットフォーム対応の JSON v1 stdin/stdout プロトコル（`stdin`: `{"version":1,"query","regex":false,"case_sensitive":false,"extensions":[...],"limit","roots"}`、`stdout`: `{"paths":[...],"complete":true}`・`{"entries":[{"path":...}]}`・パス配列・構造化エラー `{"error":{"code","message"}}`）を `core/external_search.rs` に実装。シェルを介さない `argv` 配列実行、`env_scrub` による機密／`MUSE_*` 環境変数の除去、2.5 秒タイムアウト・8 MiB 出力上限、Windows `ChildJob`／Unix `setsid`+`killpg` によるプロセスツリー回収を強制します。
   - 設定変更はローカルのデスクトップ IPC のみに限定（`/agent/v1`・`/approval` からの変更不可）。`AccessRuntime` が外部実行ファイルと引数内のローカルスクリプトを動的に `write_protected` へ追加して改ざんによる権限昇格を防ぎ、返却パスはすべて `search.rs::external_entry` で認可ルート・機密除外・サブフォルダー限定トークン・シンボリックリンク／リパース検証を適用します。
 

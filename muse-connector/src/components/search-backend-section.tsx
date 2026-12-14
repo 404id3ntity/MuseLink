@@ -1,10 +1,23 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
+import { Check, CircleHelp, Copy, FileCode2 } from "lucide-react";
+import { toast } from "sonner";
 import { useLanguage } from "@/lib/i18n";
+import type { Confirmation } from "@/components/feedback";
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { Switch } from "@/components/ui/switch";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import type {
   BridgeModel,
   ExternalSearchConfig,
@@ -19,6 +32,25 @@ const DEFAULT_EXTERNAL: ExternalSearchConfig = {
   fallback_to_built_in: true,
 };
 
+const PYTHON_ADAPTER_EXAMPLE = `import json, os, sys
+
+req = json.load(sys.stdin)
+query = (req.get("query") or "").lower()
+limit = int(req.get("limit") or 200)
+roots = req.get("roots") or []
+
+paths = []
+for root in roots:
+    for base, _, files in os.walk(root):
+        for name in files:
+            if query in name.lower():
+                paths.append(os.path.join(base, name))
+                if len(paths) >= limit:
+                    print(json.dumps({"paths": paths, "complete": False}))
+                    sys.exit(0)
+
+print(json.dumps({"paths": paths, "complete": True}))`;
+
 function serializeArgs(args: string[]): string {
   return args.join("\n");
 }
@@ -30,7 +62,13 @@ function parseArgs(raw: string): string[] {
     .filter(line => line.length > 0);
 }
 
-export default function SearchBackendSection({ bridge }: { bridge: BridgeModel }) {
+export default function SearchBackendSection({
+  bridge,
+  confirm,
+}: {
+  bridge: BridgeModel;
+  confirm: (value: Confirmation) => void;
+}) {
   const { t } = useLanguage();
   const { snapshot: s, busy, run } = bridge;
 
@@ -49,6 +87,15 @@ export default function SearchBackendSection({ bridge }: { bridge: BridgeModel }
   const [picking, setPicking] = useState(false);
   const [testResult, setTestResult] = useState<ExternalSearchTestResult | null>(null);
   const [testError, setTestError] = useState<string | null>(null);
+  const [guideOpen, setGuideOpen] = useState(false);
+  const [exampleCopied, setExampleCopied] = useState(false);
+  const copyTimer = useRef<number | null>(null);
+  const closeGuideButton = useRef<HTMLButtonElement>(null);
+  const executableInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => () => {
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+  }, []);
 
   useEffect(() => {
     setSelectedMode(saved.mode);
@@ -73,6 +120,18 @@ export default function SearchBackendSection({ bridge }: { bridge: BridgeModel }
     || JSON.stringify(draftExternal.args) !== JSON.stringify(saved.external.args)
     || draftExternal.fallback_to_built_in !== saved.external.fallback_to_built_in;
 
+  const hasDraftExternal = Boolean(
+    draftExternal.executable
+    || draftExternal.args.length > 0
+    || !draftExternal.fallback_to_built_in,
+  );
+  const hasSavedExternal = Boolean(
+    saved.mode === "external_command"
+    || saved.external.executable.trim()
+    || saved.external.args.length > 0
+    || !saved.external.fallback_to_built_in,
+  );
+
   const autoDescription = s.platform === "windows" && s.everything_bundled
     ? t("自动选择（优先使用内置 Everything 快速索引）")
     : s.platform === "macos"
@@ -83,7 +142,7 @@ export default function SearchBackendSection({ bridge }: { bridge: BridgeModel }
     ? autoDescription
     : selectedMode === "built_in"
       ? t("仅使用内置目录索引，不启动托管 Everything 后台进程。")
-      : t("调用本机自定义搜索程序（JSON v1 协议），所有结果仍受授权范围与写保护约束。");
+      : t("对接支持 MuseLink 搜索协议的外部程序或自定义脚本。");
 
   async function handleModeChange(next: SearchBackendMode) {
     setSelectedMode(next);
@@ -94,7 +153,7 @@ export default function SearchBackendSection({ bridge }: { bridge: BridgeModel }
         mode: next,
         external: saved.external,
       };
-      const ok = (await run(t("正在更新搜索后端"), "save_search_backend", { settings: payload }, t("搜索后端设置已保存"))).ok;
+      const ok = (await run(t("正在更新搜索引擎"), "save_search_backend", { settings: payload }, t("搜索引擎设置已保存"))).ok;
       if (!ok) {
         setSelectedMode(saved.mode);
       }
@@ -137,18 +196,70 @@ export default function SearchBackendSection({ bridge }: { bridge: BridgeModel }
   }
 
   async function handleSaveExternal() {
+    if (!draftExternal.executable) {
+      setTestResult(null);
+      setTestError(t("请先填写程序路径，或点击「清除配置」重置。"));
+      executableInputRef.current?.focus();
+      return;
+    }
+    setTestError(null);
     const payload: SearchBackendSettings = {
       mode: "external_command",
       external: draftExternal,
     };
-    await run(t("正在保存外部搜索配置"), "save_search_backend", { settings: payload }, t("搜索后端设置已保存"));
+    await run(t("正在保存外部搜索配置"), "save_search_backend", { settings: payload }, t("搜索引擎设置已保存"));
+  }
+
+  function handleClearExternal() {
+    confirm({
+      title: t("清除外部搜索配置？"),
+      description: hasSavedExternal
+        ? t("将清空已保存的外部搜索程序路径与参数，并切换回「自动」模式。")
+        : t("将清空当前填写的外部搜索路径与参数。"),
+      action: t("清除配置"),
+      execute: async () => {
+        if (hasSavedExternal) {
+          if (!isTauri() || !!busy || testing) return false;
+          const nextMode: SearchBackendMode = saved.mode === "built_in" ? "built_in" : "auto";
+          return (
+            await run(
+              t("正在清除外部搜索配置"),
+              "save_search_backend",
+              { settings: { mode: nextMode, external: DEFAULT_EXTERNAL } },
+              t("外部搜索配置已清除"),
+            )
+          ).ok;
+        }
+        setExecutable("");
+        setArgsText("");
+        setFallbackToBuiltIn(true);
+        setTestResult(null);
+        setTestError(null);
+        return true;
+      },
+    });
+  }
+
+  async function handleCopyExample() {
+    try {
+      await navigator.clipboard.writeText(PYTHON_ADAPTER_EXAMPLE);
+      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+      setExampleCopied(true);
+      toast.success(t("示例代码已复制"));
+      copyTimer.current = window.setTimeout(() => {
+        copyTimer.current = null;
+        setExampleCopied(false);
+      }, 2000);
+    } catch {
+      toast.error(t("复制失败，请手动选中代码复制。"));
+    }
   }
 
   return (
     <div className="flex flex-col gap-3">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex min-w-0 flex-col gap-1">
-          <p className="text-sm font-medium text-foreground">{t("搜索后端")}</p>
+          <p className="text-sm font-medium text-foreground">{t("搜索引擎")}</p>
           <p className="text-caption text-muted-foreground">{modeDescription}</p>
         </div>
         <div className="flex shrink-0 items-center gap-2">
@@ -172,11 +283,27 @@ export default function SearchBackendSection({ bridge }: { bridge: BridgeModel }
       {selectedMode === "external_command" ? (
         <div className="flex flex-col gap-3 rounded-lg border border-border bg-muted/30 p-3.5">
           <div className="flex flex-col gap-1.5">
-            <label htmlFor="external-search-executable" className="text-xs font-medium text-foreground">
-              {t("可执行文件绝对路径")}
-            </label>
+            <div className="flex items-center justify-between gap-2">
+              <label htmlFor="external-search-executable" className="text-xs font-medium text-foreground">
+                {t("程序或解释器路径")}
+              </label>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    aria-label={t("接入说明")}
+                    onClick={() => setGuideOpen(true)}
+                    className="inline-flex size-6 cursor-pointer items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline focus-visible:outline-ring"
+                  >
+                    <CircleHelp className="size-4" />
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent>{t("接入说明")}</TooltipContent>
+              </Tooltip>
+            </div>
             <div className="flex flex-col gap-2 sm:flex-row">
               <Input
+                ref={executableInputRef}
                 id="external-search-executable"
                 value={executable}
                 disabled={!!busy || testing}
@@ -199,18 +326,21 @@ export default function SearchBackendSection({ bridge }: { bridge: BridgeModel }
                 {t("选择文件")}
               </Button>
             </div>
+            <p className="text-caption text-muted-foreground">
+              {t("请选择实现 MuseLink 搜索协议的可执行文件，或 python.exe 等解释器（脚本路径填在下方第一行）；不能直接选用常规桌面软件主程序。")}
+            </p>
           </div>
 
           <div className="flex flex-col gap-1.5">
             <label htmlFor="external-search-args" className="text-xs font-medium text-foreground">
-              {t("启动参数（可选，每行一项）")}
+              {t("附加参数（可选，每行一项）")}
             </label>
             <textarea
               id="external-search-args"
               rows={2}
               value={argsText}
               disabled={!!busy || testing}
-              placeholder={t("按参数数组直接传递，不经过 Shell")}
+              placeholder={t("每行填写一项参数；运行脚本时第一行填写脚本绝对路径")}
               className="w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-2 font-mono text-xs text-foreground outline-none transition-[border-color] placeholder:text-muted-foreground hover:border-ring/70 focus:border-ring disabled:cursor-not-allowed disabled:opacity-50"
               onChange={e => {
                 setArgsText(e.target.value);
@@ -221,25 +351,18 @@ export default function SearchBackendSection({ bridge }: { bridge: BridgeModel }
           </div>
 
           <div className="flex items-center justify-between gap-3">
-            <div className="flex min-w-0 flex-col gap-0.5">
-              <label htmlFor="external-search-fallback" className="text-xs font-medium text-foreground">
-                {t("失败或超时时自动回退内置索引")}
-              </label>
-              <p className="text-caption text-muted-foreground">
-                {t("关闭后，外部搜索不可用时将直接返回错误而不回退。")}
-              </p>
-            </div>
+            <label htmlFor="external-search-fallback" className="text-xs font-medium text-foreground">
+              {t("失败或超时时自动回退内置索引")}
+            </label>
             <Switch
               id="external-search-fallback"
               checked={fallbackToBuiltIn}
               disabled={!!busy || testing}
-              onCheckedChange={setFallbackToBuiltIn}
+              onCheckedChange={checked => {
+                setFallbackToBuiltIn(checked);
+                setTestError(null);
+              }}
             />
-          </div>
-
-          <div className="rounded-md border border-border/70 bg-background/60 px-3 py-2 text-caption text-muted-foreground">
-            <p>{t("协议（JSON v1）：stdin 传入 {\"version\":1,\"query\",\"regex\":false,\"case_sensitive\":false,\"extensions\":[],\"limit\",\"roots\"}，stdout 返回 {\"paths\":[...]}、{\"entries\":[{\"path\":...}]}、路径数组或 {\"error\":{\"code\",\"message\"}}。")}</p>
-            <p className="mt-1">{t("安全边界：仅可在本机桌面修改，所选程序与本地脚本会自动加入写保护，结果按授权目录严格过滤。")}</p>
           </div>
 
           <div className="flex flex-col gap-2 pt-0.5 sm:flex-row sm:items-center sm:justify-between">
@@ -261,14 +384,27 @@ export default function SearchBackendSection({ bridge }: { bridge: BridgeModel }
                 {testing ? t("正在测试…") : t("测试搜索")}
               </Button>
             </div>
-            <Button
-              type="button"
-              size="sm"
-              disabled={!!busy || testing || !draftExternal.executable || (!dirty && saved.mode === "external_command") || !isTauri()}
-              onClick={() => void handleSaveExternal()}
-            >
-              {t("保存外部搜索")}
-            </Button>
+            <div className="flex shrink-0 items-center gap-2">
+              {hasDraftExternal || hasSavedExternal ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  disabled={!!busy || testing || (hasSavedExternal && !isTauri())}
+                  onClick={handleClearExternal}
+                >
+                  {t("清除配置")}
+                </Button>
+              ) : null}
+              <Button
+                type="button"
+                size="sm"
+                disabled={!!busy || testing || (!dirty && saved.mode === "external_command") || !isTauri()}
+                onClick={() => void handleSaveExternal()}
+              >
+                {t("保存外部搜索")}
+              </Button>
+            </div>
           </div>
 
           {testError ? (
@@ -301,6 +437,84 @@ export default function SearchBackendSection({ bridge }: { bridge: BridgeModel }
           ) : null}
         </div>
       ) : null}
+
+      <Dialog open={guideOpen} onOpenChange={setGuideOpen}>
+        <DialogContent
+          className="gap-4 sm:max-w-[680px]"
+          onOpenAutoFocus={event => {
+            event.preventDefault();
+            closeGuideButton.current?.focus();
+          }}
+        >
+          <DialogHeader className="gap-1.5">
+            <DialogTitle>{t("外部搜索接入说明")}</DialogTitle>
+            <DialogDescription className="text-caption">
+              {t("用于对接实现 MuseLink 搜索协议的外部程序或脚本。")}
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="flex flex-col gap-4 text-sm">
+            <div className="flex flex-col gap-1.5">
+              <p className="text-xs font-medium text-foreground">{t("填写方式")}</p>
+              <ul className="flex list-disc flex-col gap-1 pl-4 text-caption text-muted-foreground">
+                <li>{t("专用适配程序：路径选择实现协议的可执行文件，按需填写附加参数。")}</li>
+                <li>{t("脚本包装：路径选择脚本解释器（如 python.exe），再将脚本绝对路径填在附加参数第一行。")}</li>
+              </ul>
+            </div>
+
+            <div className="flex flex-col gap-1.5">
+              <div className="flex flex-col gap-1.5 rounded-md border bg-muted/40 p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-caption text-muted-foreground">
+                    <FileCode2 className="size-3.5" />
+                    {t("Python 最小示例（search_adapter.py）")}
+                  </span>
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <button
+                        type="button"
+                        aria-label={exampleCopied ? t("已复制") : t("复制代码")}
+                        onClick={() => void handleCopyExample()}
+                        className="inline-flex size-6 cursor-pointer items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline focus-visible:outline-ring"
+                      >
+                        {exampleCopied ? <Check className="size-4 text-status-success" /> : <Copy className="size-4" />}
+                      </button>
+                    </TooltipTrigger>
+                    <TooltipContent>{exampleCopied ? t("已复制") : t("复制代码")}</TooltipContent>
+                  </Tooltip>
+                </div>
+                <pre className="select-all overflow-x-auto font-mono text-xs leading-relaxed text-foreground">
+                  {PYTHON_ADAPTER_EXAMPLE}
+                </pre>
+              </div>
+              <p className="text-caption text-muted-foreground">
+                {t("保存后路径选择 python.exe、首行参数填该脚本路径，即可点「测试搜索」验证；内部遍历可按需替换为其他命令行搜索工具。")}
+              </p>
+            </div>
+
+            <div className="flex flex-col gap-1.5 rounded-md border border-border/70 bg-muted/20 px-3 py-2.5 text-caption text-muted-foreground">
+              <p className="text-xs font-medium text-foreground">{t("JSON v1 协议约定")}</p>
+              <p className="break-all font-mono text-[11px]">
+                <span className="text-foreground">{t("stdin 输入：")}</span>
+                {"{\"version\":1,\"query\":\"test\",\"regex\":false,\"case_sensitive\":false,\"extensions\":[],\"limit\":200,\"roots\":[\"...\"]}"}
+              </p>
+              <p className="break-all font-mono text-[11px]">
+                <span className="text-foreground">{t("stdout 输出：")}</span>
+                {"{\"paths\":[...],\"complete\":true} | {\"entries\":[{\"path\":\"...\"}]} | [...] | {\"error\":{\"code\":\"...\",\"message\":\"...\"}}"}
+              </p>
+              <p>
+                {t("直接以参数数组执行（无 Shell）并剥离敏感环境变量；普通搜索超时 2.5 秒（测试 5 秒），输出上限 8 MiB，结果按已授权目录严格过滤，所选程序与脚本自动纳入写保护。")}
+              </p>
+            </div>
+          </div>
+
+          <DialogFooter>
+            <DialogClose asChild>
+              <Button ref={closeGuideButton} variant="outline">{t("关闭")}</Button>
+            </DialogClose>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

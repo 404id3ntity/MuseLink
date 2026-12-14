@@ -982,7 +982,26 @@ test("settings search backend switches between built-in and external command wit
   await page.getByRole("option", { name: "外部搜索命令" }).click();
   assert.equal((await calls()).length, 1);
 
-  // Pick executable, enter multi-line args, test search, and save
+  // Clicking Save without executable gives an inline validation error without calling backend
+  await page.getByRole("button", { name: "保存外部搜索" }).click();
+  await page.getByText("请先填写程序路径，或点击「清除配置」重置。").waitFor();
+  assert.equal((await calls()).length, 1);
+
+  // Open and close the setup guide dialog (focus lands on Close button so Copy tooltip stays hidden)
+  await page.getByRole("button", { name: "接入说明" }).click();
+  await page.getByRole("heading", { name: "外部搜索接入说明" }).waitFor();
+  assert.equal(await page.getByRole("tooltip").count(), 0);
+  await page.getByRole("button", { name: "关闭" }).last().click();
+
+  // Pick executable, clear unsaved draft with confirmation modal (only save_search_backend(built_in) + pick_executable recorded), then pick again, test, and save
+  await page.getByRole("button", { name: "选择文件" }).click();
+  assert.equal(await page.locator("#external-search-executable").inputValue(), "C:\\Tools\\arke-wrapper.exe");
+  await page.getByRole("button", { name: "清除配置" }).click();
+  await page.getByRole("alertdialog").getByRole("heading", { name: "清除外部搜索配置？" }).waitFor();
+  await page.getByRole("alertdialog").getByRole("button", { name: "清除配置" }).click();
+  assert.equal(await page.locator("#external-search-executable").inputValue(), "");
+  assert.equal((await calls()).length, 2);
+
   await page.getByRole("button", { name: "选择文件" }).click();
   assert.equal(await page.locator("#external-search-executable").inputValue(), "C:\\Tools\\arke-wrapper.exe");
   await page.locator("#external-search-args").fill("--api\nsearch");
@@ -996,4 +1015,31 @@ test("settings search backend switches between built-in and external command wit
   assert.equal(saveExternal.args.settings.external.executable, "C:\\Tools\\arke-wrapper.exe");
   assert.deepEqual(saveExternal.args.settings.external.args, ["--api", "search"]);
   assert.equal(saveExternal.args.settings.external.fallback_to_built_in, true);
+
+  // Editing args or executable re-enables Save immediately after a saved external configuration
+  const saveButton = page.getByRole("button", { name: "保存外部搜索" });
+  assert.equal(await saveButton.isDisabled(), true);
+  await page.locator("#external-search-args").fill("--api\nsearch\n--json");
+  assert.equal(await saveButton.isDisabled(), false);
+  await page.locator("#external-search-args").fill("--api\nsearch");
+  assert.equal(await saveButton.isDisabled(), true);
+  await page.locator("#external-search-executable").fill("C:\\Tools\\custom-adapter.exe");
+  assert.equal(await saveButton.isDisabled(), false);
+
+  // Canceling clear keeps saved external config intact; confirming clears it to auto
+  await page.getByRole("button", { name: "清除配置" }).click();
+  await page.getByRole("alertdialog").getByRole("heading", { name: "清除外部搜索配置？" }).waitFor();
+  await page.getByRole("alertdialog").getByRole("button", { name: "取消" }).click();
+  assert.equal(await page.locator("#external-search-executable").inputValue(), "C:\\Tools\\custom-adapter.exe");
+
+  await page.getByRole("button", { name: "清除配置" }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "清除配置" }).click();
+  await page.waitForFunction(() => !document.querySelector("#external-search-executable"));
+  recorded = await calls();
+  const clearCall = recorded[recorded.length - 1];
+  assert.equal(clearCall.command, "save_search_backend");
+  assert.equal(clearCall.args.settings.mode, "auto");
+  assert.equal(clearCall.args.settings.external.executable, "");
+  assert.deepEqual(clearCall.args.settings.external.args, []);
+  assert.equal(await page.locator("#external-search-executable").count(), 0);
 });

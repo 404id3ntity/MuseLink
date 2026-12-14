@@ -2428,10 +2428,10 @@ impl ServiceController {
         .await
         .map_err(|_| {
             msg(
-                "更新搜索后端任务未完成",
-                "Updating the search backend did not complete",
-                "検索バックエンドの更新が完了しませんでした",
-                "검색 백엔드 업데이트가 완료되지 않았습니다",
+                "更新搜索引擎任务未完成",
+                "Updating the search engine did not complete",
+                "検索エンジンの更新が完了しませんでした",
+                "검색 엔진 업데이트가 완료되지 않았습니다",
             )
         })??;
         if let Err(err) = self.update_desktop(|state| {
