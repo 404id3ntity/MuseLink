@@ -1,5 +1,11 @@
 //! 外部搜索命令后端（JSON v1 stdin/stdout 协议）。
 //!
+//! 查询语义：
+//! - `query` 为已去首尾空白并转小写的文件/目录名关键词（空字符串匹配全部名称）；
+//! - 目前固定传 `regex: false`、`case_sensitive: false`：表示按大小写不敏感的字面子串匹配名称，
+//!   并与内置 `search.rs::SearchQuery::matches` 二次核验对齐；
+//! - `extensions` 为小写无前导点扩展名过滤列表（为空表示不限扩展名）。
+//!
 //! 安全边界：
 //! - 仅接受本机桌面配置（绝不经 `/agent/v1` 或 `/approval` 修改）；
 //! - 严禁通过 shell 执行，一律以 `argv` 数组直接启动可执行文件；

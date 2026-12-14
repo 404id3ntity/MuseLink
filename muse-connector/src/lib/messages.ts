@@ -1523,6 +1523,7 @@ export const english = {
   "JSON v1 协议约定": "JSON v1 protocol",
   "stdin 输入：": "stdin: ",
   "stdout 输出：": "stdout: ",
+  "query 为文件/目录名关键词（空串匹配全部）；regex=false 时按字面子串匹配，case_sensitive=false 时不区分大小写。": "query is a file/folder name keyword (empty matches all); regex=false means literal substring matching, and case_sensitive=false means case-insensitive.",
   "直接以参数数组执行（无 Shell）并剥离敏感环境变量；普通搜索超时 2.5 秒（测试 5 秒），输出上限 8 MiB，结果按已授权目录严格过滤，所选程序与脚本自动纳入写保护。": "Executed via argv without a shell with scrubbed environment variables; 2.5 s timeout (5 s for test), 8 MiB stdout cap, results filtered to authorized scopes, and selected binaries/scripts write-protected.",
 } as const;
 
@@ -3051,6 +3052,7 @@ export const japanese: Record<keyof typeof english, string> = {
   "JSON v1 协议约定": "JSON v1 プロトコル仕様",
   "stdin 输入：": "stdin: ",
   "stdout 输出：": "stdout: ",
+  "query 为文件/目录名关键词（空串匹配全部）；regex=false 时按字面子串匹配，case_sensitive=false 时不区分大小写。": "query はファイル／フォルダー名のキーワード（空文字は全一致）で、regex=false は部分文字列のリテラル一致、case_sensitive=false は大文字・小文字を区別しません。",
   "直接以参数数组执行（无 Shell）并剥离敏感环境变量；普通搜索超时 2.5 秒（测试 5 秒），输出上限 8 MiB，结果按已授权目录严格过滤，所选程序与脚本自动纳入写保护。": "シェルを経由せず引数配列で実行し機密環境変数を除去します。通常タイムアウト 2.5 秒（テスト 5 秒）、出力上限 8 MiB。結果は認可フォルダーで厳格にフィルタリングされ、実行ファイルとスクリプトは自動で書き込み保護されます。",
 };
 
@@ -4579,5 +4581,6 @@ export const korean: Record<keyof typeof english, string> = {
   "JSON v1 协议约定": "JSON v1 프로토콜 규칙",
   "stdin 输入：": "stdin: ",
   "stdout 输出：": "stdout: ",
+  "query 为文件/目录名关键词（空串匹配全部）；regex=false 时按字面子串匹配，case_sensitive=false 时不区分大小写。": "query는 파일/폴더 이름 키워드(빈 문자열은 전체 일치)이며, regex=false는 리터럴 부분 문자열 일치, case_sensitive=false는 대소문자를 구분하지 않습니다.",
   "直接以参数数组执行（无 Shell）并剥离敏感环境变量；普通搜索超时 2.5 秒（测试 5 秒），输出上限 8 MiB，结果按已授权目录严格过滤，所选程序与脚本自动纳入写保护。": "셸 없이 argv 배열로 실행하고 민감 환경 변수를 제거합니다. 일반 검색 제한 시간 2.5초(테스트 5초), 출력 상한 8 MiB이며 결과는 승인 폴더 기준으로 필터링되고 프로그램과 스크립트는 자동 쓰기 보호됩니다.",
 };

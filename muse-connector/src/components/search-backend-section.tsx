@@ -503,6 +503,9 @@ export default function SearchBackendSection({
                 {"{\"paths\":[...],\"complete\":true} | {\"entries\":[{\"path\":\"...\"}]} | [...] | {\"error\":{\"code\":\"...\",\"message\":\"...\"}}"}
               </p>
               <p>
+                {t("query 为文件/目录名关键词（空串匹配全部）；regex=false 时按字面子串匹配，case_sensitive=false 时不区分大小写。")}
+              </p>
+              <p>
                 {t("直接以参数数组执行（无 Shell）并剥离敏感环境变量；普通搜索超时 2.5 秒（测试 5 秒），输出上限 8 MiB，结果按已授权目录严格过滤，所选程序与脚本自动纳入写保护。")}
               </p>
             </div>
