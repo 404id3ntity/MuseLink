@@ -413,6 +413,41 @@ fn default_language() -> Language {
     Language::detect_system()
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchBackendMode {
+    #[default]
+    Auto,
+    BuiltIn,
+    ExternalCommand,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ExternalSearchConfig {
+    pub executable: String,
+    pub args: Vec<String>,
+    #[serde(default = "default_true")]
+    pub fallback_to_built_in: bool,
+}
+
+impl Default for ExternalSearchConfig {
+    fn default() -> Self {
+        Self {
+            executable: String::new(),
+            args: Vec::new(),
+            fallback_to_built_in: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct SearchBackendSettings {
+    pub mode: SearchBackendMode,
+    pub external: ExternalSearchConfig,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DesktopState {
@@ -437,6 +472,8 @@ pub struct DesktopState {
     pub permission_mode: String,
     pub capabilities: Vec<String>,
     pub agent_token_ref: Option<String>,
+    #[serde(default)]
+    pub search_backend: SearchBackendSettings,
 }
 impl Default for DesktopState {
     fn default() -> Self {
@@ -458,6 +495,7 @@ impl Default for DesktopState {
             permission_mode: "request_approval".into(),
             capabilities: vec![],
             agent_token_ref: None,
+            search_backend: SearchBackendSettings::default(),
         }
     }
 }

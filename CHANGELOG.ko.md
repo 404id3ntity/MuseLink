@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 신규 기능
+- **검색 백엔드 선택 및 제어형 외부 검색 명령(JSON v1 프로토콜)** ([#56](https://github.com/Aenvo/MuseLink/issues/56), [@Dusk541](https://github.com/Dusk541) 제안): 「설정 → 데이터」에 검색 백엔드 선택기를 추가해 **자동**, **내장 인덱스만 사용**(전환 즉시 관리형 Everything 프로세스를 종료해 상주 메모리 회수), **외부 검색 명령**을 지원합니다. Arke, Listary 등 기존 전체 검색 도구를 사용하는 환경에서 로컬 명령을 연결할 수 있으며 **검색 테스트** 버튼과 실패 시 내장 인덱스 자동 대체 옵션을 제공합니다.
+  - 크로스 플랫폼 JSON v1 stdin/stdout 프로토콜(`stdin`: `{"version":1,"query","regex":false,"case_sensitive":false,"extensions":[...],"limit","roots"}`, `stdout`: `{"paths":[...],"complete":true}`·`{"entries":[{"path":...}]}`·경로 배열·구조화 오류 `{"error":{"code","message"}}`)을 `core/external_search.rs`에 구현했습니다. 셸을 거치지 않는 `argv` 배열 실행, `env_scrub` 기반 민감/`MUSE_*` 환경 변수 제거, 2.5초 시간 초과 및 8 MiB 출력 제한, Windows `ChildJob` / Unix `setsid`+`killpg` 프로세스 트리 정리를 강제합니다.
+  - 설정 변경은 로컬 데스크톱 IPC로만 제한되며(`/agent/v1`·`/approval` 쓰기 경로 없음), `AccessRuntime`이 지정된 실행 파일과 인수 내 로컬 스크립트를 동적으로 `write_protected`에 추가해 쓰기 권한을 가진 Muse의 변조를 차단하고, 반환된 모든 후보 경로는 `search.rs::external_entry`를 통해 승인 루트·민감 경로 제외·하위 폴더 토큰·심볼릭 링크/리파스 검증을 거칩니다.
+
 ### 수정
 - **시작 실패 시 비정상 종료 코드 반환 및 Linux 그래픽 환경 사전 검사** ([#55](https://github.com/Aenvo/MuseLink/issues/55), [@julian-lin-labs](https://github.com/julian-lin-labs) 제보): 시작 프로필 탐색 실패, 데스크톱 앱 초기화 실패 또는 Linux에서 사용 가능한 X11/Wayland/GTK 세션이 없을 때 표준 오류(stderr)와 실행 로그에 명확한 오류를 기록하고 0이 아닌 종료 코드로 깔끔하게 종료하도록 수정했습니다. 상태 `0` 종료나 반복적인 `SIGABRT` 코어 덤프를 방지하여 systemd `Restart=on-failure`가 정상 작동합니다.
   - `lib.rs`에서 `RuntimeProfile::discover()`와 `tauri::Builder::build()` 실패 시 실행 로그 및 `stderr` 기록 후 종료 코드 `1`로 종료하도록 변경하고, `RunEvent::ExitRequested`에서 기존 종료 코드를 그대로 전달하도록 수정했습니다. Linux에서는 Tauri 초기화 전 `DISPLAY`/`WAYLAND_DISPLAY` 확인 및 `RTLD_DEFAULT`/`libgtk-3.so.0` 기반 `gtk_init_check` 사전 프로브를 수행합니다(심볼을 찾지 못하면 조용히 건너뛰어 일반 데스크톱 실행을 막지 않습니다).

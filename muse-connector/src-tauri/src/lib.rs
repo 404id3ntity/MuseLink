@@ -606,6 +606,60 @@ async fn save_preferences(
         .await
 }
 #[tauri::command]
+async fn save_search_backend(
+    settings: profile::SearchBackendSettings,
+    state: tauri::State<'_, Services>,
+) -> Result<profile::SearchBackendSettings, String> {
+    state.save_search_backend(settings).await
+}
+#[tauri::command]
+async fn test_external_search(
+    external: profile::ExternalSearchConfig,
+    query: Option<String>,
+    state: tauri::State<'_, Services>,
+) -> Result<core::external_search::ExternalSearchTestResult, String> {
+    state.test_external_search(external, query).await
+}
+#[tauri::command]
+async fn pick_executable(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Services>,
+) -> Result<Option<String>, String> {
+    let language = state.desktop_state().language;
+    tauri::async_runtime::spawn_blocking(move || {
+        let dialog = app.dialog().file().set_title(language.text(
+            "选择外部搜索可执行文件",
+            "Choose external search executable",
+            "外部検索の実行ファイルを選択",
+            "외부 검색 실행 파일 선택",
+        ));
+        dialog
+            .blocking_pick_file()
+            .map(|p| {
+                p.into_path()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .map_err(|_| {
+                        profile::msg(
+                            "无法转换选择的文件路径",
+                            "Could not convert the selected file path",
+                            "選択したファイルパスを変換できませんでした",
+                            "선택한 파일 경로를 변환할 수 없습니다",
+                        )
+                    })
+            })
+            .transpose()
+    })
+    .await
+    .map_err(|_| {
+        profile::msg(
+            "文件选择窗口未完成",
+            "The file picker did not complete",
+            "ファイル選択ダイアログが完了しませんでした",
+            "파일 선택 창이 완료되지 않았습니다",
+        )
+    })?
+}
+#[tauri::command]
 async fn save_device_name(
     name: String,
     update_muse: bool,
@@ -2600,6 +2654,9 @@ pub fn run() {
             save_provider,
             rotate_file_token,
             save_preferences,
+            save_search_backend,
+            test_external_search,
+            pick_executable,
             save_device_name,
             confirm_device_name,
             set_language,
