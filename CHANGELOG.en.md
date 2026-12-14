@@ -6,6 +6,8 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 
 ## [Unreleased]
 
+## [v0.6.5] - 2026-12-14
+
 ### Improvements
 - **Native streaming archived-log exports & coverage metadata**: Turning on “Include older archived logs” now filters and streams retained archives directly from Rust to the target file instead of buffering large snapshots over IPC, records coverage metadata in the environment snapshot, and exports the latest matching logs even while the live table stays paused.
   - Added `log_history.rs` with `open_log_history` / `preview_log_history` / `close_log_history` (single-pass row metadata indexing, 15-minute session TTL, automatic cleanup on window close), path/domain redaction before CSV escaping, and atomic `handle::write_user_export_file` writes that support user reparse folders such as Windows OneDrive Desktop/Documents while refusing symlink overwrites.

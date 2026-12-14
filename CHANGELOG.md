@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [v0.6.5] - 2026-12-14
+
 ### 优化
 - **原生流式历史日志导出与状态摘要**：开启「包含更早的历史日志」后由 Rust 后端直接流式筛选并写入目标文件，避免大归档跨越 IPC 膨胀内存，并在环境快照中附带导出范围摘要；暂停同步时列表保持冻结，导出则自动读取符合当前条件的最新记录。
   - 新增 `log_history.rs` 与 `open_log_history` / `preview_log_history` / `close_log_history` 命令，单遍解析索引元信息、支持 15 分钟会话超时与窗口关闭自动释放，在 CSV 转义前完成路径/域名脱敏并通过 `handle::write_user_export_file` 安全原子落盘（兼容 Windows OneDrive 桌面/文档等用户重解析目录且拒绝覆盖符号链接）。
