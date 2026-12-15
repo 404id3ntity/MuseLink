@@ -287,6 +287,10 @@ impl TaskSpec {
     }
 }
 
+fn default_identity_source() -> String {
+    "self_reported".to_owned()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkerIdentity {
     pub worker_kind: String,
@@ -297,6 +301,10 @@ pub struct WorkerIdentity {
     pub worker_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_ref: Option<Value>,
+    #[serde(default)]
+    pub identity_verified: bool,
+    #[serde(default = "default_identity_source")]
+    pub identity_source: String,
 }
 
 impl WorkerIdentity {
@@ -323,6 +331,8 @@ impl WorkerIdentity {
                 return Err("external_ref exceeds 2 KiB limit".to_owned());
             }
         }
+        self.identity_verified = false;
+        self.identity_source = default_identity_source();
         Ok(())
     }
 }
@@ -715,6 +725,11 @@ pub struct AgentTasksSnapshot {
     pub spaces: Vec<TaskSpaceSummary>,
     pub pending_approvals: Vec<TaskApprovalView>,
     pub active_count: usize,
+    pub queued_count: usize,
+    pub needs_attention_count: usize,
+    pub archived_spaces_count: usize,
+    pub archived_tasks_count: usize,
+    pub archived_bytes: u64,
 }
 
 pub(crate) fn sanitize_single_line(raw: &str, max_chars: usize) -> String {

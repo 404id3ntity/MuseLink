@@ -4,23 +4,35 @@ import {
   FileText,
   GitBranch,
   Inbox,
+  List,
   LocateFixed,
-  Minus,
-  Plus,
+  Redo2,
+  RefreshCw,
+  Undo2,
 } from "lucide-react";
 import { useLanguage } from "@/lib/i18n";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { Separator } from "@/components/ui/separator";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { AgentBrandLogo, MuseLogo } from "@/components/tasks/brand-logos";
 import { statusMeta } from "@/components/tasks/task-meta";
-import type { TaskDetailView } from "@/lib/use-bridge";
+import type { TaskDetailView, TaskSpaceSummary } from "@/lib/use-bridge";
 import { cn } from "@/lib/utils";
 
 const NODE_W = 248;
-const NODE_H = 136;
+const NODE_H = 132;
 const COL_GAP = 72;
 const ROW_GAP = 32;
-const PAD = 32;
+const PAD = 36;
 
 interface PositionedNode {
   task: TaskDetailView;
@@ -51,7 +63,11 @@ function computeDagLayout(tasks: TaskDetailView[]): {
 
   for (const task of tasks) {
     const ups: string[] = [];
-    if (task.spec.parent_task_id && byId.has(task.spec.parent_task_id) && task.spec.parent_task_id !== task.task_id) {
+    if (
+      task.spec.parent_task_id &&
+      byId.has(task.spec.parent_task_id) &&
+      task.spec.parent_task_id !== task.task_id
+    ) {
       ups.push(task.spec.parent_task_id);
       edges.push({ fromId: task.spec.parent_task_id, toId: task.task_id, kind: "parent" });
     }
@@ -64,7 +80,6 @@ function computeDagLayout(tasks: TaskDetailView[]): {
     upstreamOf.set(task.task_id, ups);
   }
 
-  // Compute topological column depth with cycle guard.
   const depthMemo = new Map<string, number>();
   const visiting = new Set<string>();
   const depthOf = (id: string): number => {
@@ -110,21 +125,31 @@ function computeDagLayout(tasks: TaskDetailView[]): {
     nodes,
     edges,
     width: Math.max(640, maxX),
-    height: Math.max(420, maxY),
+    height: Math.max(440, maxY),
   };
 }
 
 export function TaskCanvas({
-  spaceKey,
+  spaces,
+  selectedSpaceId,
+  onSelectSpace,
   tasks,
   selectedTaskId,
   onSelectTask,
+  onSwitchToList,
+  onRefresh,
+  refreshing = false,
   inspector,
 }: {
-  spaceKey: string;
+  spaces: TaskSpaceSummary[];
+  selectedSpaceId: string;
+  onSelectSpace: (spaceId: string) => void;
   tasks: TaskDetailView[];
   selectedTaskId: string | null;
   onSelectTask: (taskId: string | null) => void;
+  onSwitchToList: () => void;
+  onRefresh: () => void;
+  refreshing?: boolean;
   inspector: React.ReactNode;
 }) {
   const { t } = useLanguage();
@@ -141,7 +166,7 @@ export function TaskCanvas({
   useEffect(() => {
     setZoom(1);
     setPan({ x: 0, y: 0 });
-  }, [spaceKey]);
+  }, [selectedSpaceId]);
 
   const layout = useMemo(() => computeDagLayout(tasks), [tasks]);
   const nodeMap = useMemo(
@@ -163,7 +188,12 @@ export function TaskCanvas({
   }, [layout.edges, selectedTaskId]);
 
   const handlePointerDown = (e: PointerEvent<HTMLDivElement>) => {
-    if ((e.target as HTMLElement).closest("[data-canvas-node='true']")) return;
+    if (
+      (e.target as HTMLElement).closest("[data-canvas-node='true']") ||
+      (e.target as HTMLElement).closest("[data-canvas-toolbar='true']")
+    ) {
+      return;
+    }
     dragRef.current = {
       startX: e.clientX,
       startY: e.clientY,
@@ -207,187 +237,268 @@ export function TaskCanvas({
   };
 
   return (
-    <div
-      className={cn(
-        "grid items-stretch gap-4",
-        selectedTaskId ? "lg:grid-cols-[minmax(0,1fr)_380px]" : "grid-cols-1",
-      )}
-    >
-      <Card className="relative flex min-h-[500px] flex-col gap-0 overflow-hidden py-0">
-        {/* 顶部轻量画布工具条 */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-card/80 px-3 py-2 text-xs">
-          <span className="text-muted-foreground">
-            {t("拖拽空白处移动画布 · 点击节点查看详情与交接文件（共 {0} 个节点）", tasks.length)}
-          </span>
-          <div className="flex items-center gap-1">
-            <Button
-              size="sm"
-              variant="ghost"
-              className="size-7 p-0"
-              aria-label={t("缩小画布")}
-              onClick={() => setZoom((z) => Math.max(0.6, Number((z - 0.1).toFixed(2))))}
+    <Card className="flex min-h-[560px] flex-col gap-0 overflow-hidden py-0">
+      {/* 画布一体化顶栏：左空间下拉、右列表视图与刷新 */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-card px-4 py-2.5">
+        <Select value={selectedSpaceId} onValueChange={onSelectSpace}>
+          <SelectTrigger className="h-8 w-48 text-xs">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {spaces.map((space) => (
+              <SelectItem key={space.space_id} value={space.space_id} className="text-xs">
+                {space.space_id === "default" ? t("默认空间") : space.name}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+
+        <div className="flex items-center gap-2">
+          <Button size="sm" variant="outline" className="h-8 text-xs" onClick={onSwitchToList}>
+            <List data-icon="inline-start" />
+            {t("列表视图")}
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-8 text-xs"
+            disabled={refreshing}
+            onClick={onRefresh}
+          >
+            <RefreshCw data-icon="inline-start" className={cn(refreshing && "animate-spin")} />
+            {t("刷新")}
+          </Button>
+        </div>
+      </div>
+
+      {/* 主体：画布表面 + 仅选中节点时出现的右侧检视栏 */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
+          {tasks.length === 0 ? (
+            <div className="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center text-caption text-muted-foreground">
+              <Inbox className="size-6 opacity-45" />
+              <span>{t("当前空间暂无任务节点；Muse 派发任务后将在此按依赖关系自动排布。")}</span>
+            </div>
+          ) : (
+            <div
+              onPointerDown={handlePointerDown}
+              onPointerMove={handlePointerMove}
+              onPointerUp={handlePointerUp}
+              onPointerCancel={handlePointerUp}
+              onWheel={handleWheel}
+              className="relative flex-1 cursor-grab overflow-hidden bg-background/40 active:cursor-grabbing"
+              style={{
+                backgroundImage:
+                  "radial-gradient(circle, color-mix(in oklab, var(--border) 75%, transparent) 1px, transparent 1px)",
+                backgroundSize: `${Math.round(20 * zoom)}px ${Math.round(20 * zoom)}px`,
+                backgroundPosition: `${pan.x}px ${pan.y}px`,
+              }}
             >
-              <Minus className="size-3.5" />
-            </Button>
-            <span className="w-11 text-center font-mono text-[11px] tabular-nums text-muted-foreground">
-              {Math.round(zoom * 100)}%
-            </span>
-            <Button
-              size="sm"
-              variant="ghost"
-              className="size-7 p-0"
-              aria-label={t("放大画布")}
-              onClick={() => setZoom((z) => Math.min(1.5, Number((z + 0.1).toFixed(2))))}
-            >
-              <Plus className="size-3.5" />
-            </Button>
-            <Button
-              size="sm"
-              variant="ghost"
-              className="h-7 px-2 text-xs text-muted-foreground"
+              <div
+                className="relative origin-top-left"
+                style={{
+                  width: layout.width,
+                  height: layout.height,
+                  transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+                }}
+              >
+                {/* 有向连线层 */}
+                <svg
+                  width={layout.width}
+                  height={layout.height}
+                  className="pointer-events-none absolute inset-0"
+                  aria-hidden="true"
+                >
+                  {layout.edges.map((edge) => {
+                    const from = nodeMap.get(edge.fromId);
+                    const to = nodeMap.get(edge.toId);
+                    if (!from || !to) return null;
+                    const x1 = from.x + NODE_W;
+                    const y1 = from.y + NODE_H / 2;
+                    const x2 = to.x;
+                    const y2 = to.y + NODE_H / 2;
+                    const dx = Math.max(36, Math.abs(x2 - x1) * 0.5);
+                    const d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+                    const active =
+                      selectedTaskId !== null &&
+                      (edge.fromId === selectedTaskId || edge.toId === selectedTaskId);
+                    const isOutgoingFromSelected =
+                      selectedTaskId !== null && edge.fromId === selectedTaskId;
+                    return (
+                      <path
+                        key={`${edge.fromId}->${edge.toId}`}
+                        d={d}
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth={active ? 2 : 1.5}
+                        strokeDasharray={
+                          edge.kind === "depends" || isOutgoingFromSelected ? "5 4" : undefined
+                        }
+                        className={active ? "text-link-accent" : "text-border"}
+                      />
+                    );
+                  })}
+                </svg>
+
+                {/* 任务节点层 */}
+                {layout.nodes.map(({ task, x, y }) => {
+                  const meta = statusMeta(t, task.status);
+                  const selected = task.task_id === selectedTaskId;
+                  const related = selectedTaskId ? highlightedIds.has(task.task_id) : true;
+                  const hasDrift = (task.latest_result?.git_evidence.drift_warnings.length ?? 0) > 0;
+                  const workerLabel = task.worker?.worker_name ?? task.worker?.worker_kind ?? null;
+
+                  return (
+                    <button
+                      key={task.task_id}
+                      type="button"
+                      data-canvas-node="true"
+                      onClick={() => onSelectTask(selected ? null : task.task_id)}
+                      style={{ left: x, top: y, width: NODE_W, minHeight: NODE_H }}
+                      className={cn(
+                        "absolute flex cursor-pointer flex-col justify-between gap-2 rounded-xl border bg-card p-3.5 text-left shadow-xs transition-all",
+                        selected
+                          ? "border-link-accent ring-1 ring-link-accent/50"
+                          : "border-border hover:border-foreground/35",
+                        !related && "opacity-55",
+                      )}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <span className="line-clamp-2 text-xs font-medium leading-snug text-foreground">
+                          {task.spec.title}
+                        </span>
+                        <Badge variant={meta.variant} className="shrink-0 px-1.5 py-0 text-[10px]">
+                          {meta.label}
+                        </Badge>
+                      </div>
+
+                      <div
+                        className="flex items-center gap-1.5 text-[11px] text-muted-foreground"
+                        title={
+                          workerLabel
+                            ? `${task.token_label} → ${workerLabel}`
+                            : `${task.token_label} → ${t("等待接取")}`
+                        }
+                      >
+                        <MuseLogo className="size-3.5" />
+                        {task.worker ? (
+                          <AgentBrandLogo
+                            workerKind={task.worker.worker_kind}
+                            workerName={task.worker.worker_name}
+                            className="size-3.5 text-foreground/85"
+                          />
+                        ) : (
+                          <span className="truncate text-[11px] text-muted-foreground/75">
+                            {t("等待接取")}
+                          </span>
+                        )}
+                        <span className="opacity-60">·</span>
+                        <span className="tabular-nums">
+                          R{task.revision}/{task.spec.max_revisions}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1">
+                        {task.worktree_branch && !task.worktree_cleaned ? (
+                          <Badge variant="outline" className="gap-1 px-1.5 py-0 text-[10px]">
+                            <GitBranch className="size-2.5" />
+                            {t("独立副本")}
+                          </Badge>
+                        ) : null}
+                        {task.handoff_files.length > 0 ? (
+                          <Badge variant="secondary" className="gap-1 px-1.5 py-0 text-[10px]">
+                            <FileText className="size-2.5" />
+                            {t("{0} 个交接件", task.handoff_files.length)}
+                          </Badge>
+                        ) : null}
+                        {hasDrift ? (
+                          <Badge variant="danger" className="gap-1 px-1.5 py-0 text-[10px]">
+                            <AlertTriangle className="size-2.5" />
+                            {t("超出约定范围")}
+                          </Badge>
+                        ) : null}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* 左下角悬浮操作条（撤回 / 重做预留给后续工作流编辑，定位 + 缩放比） */}
+          <div
+            data-canvas-toolbar="true"
+            className="absolute bottom-4 left-4 z-10 flex items-center gap-0.5 rounded-xl border bg-card/90 px-1.5 py-1 shadow-md backdrop-blur-sm"
+          >
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span className="inline-flex">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled
+                    aria-label={t("撤回")}
+                    className="size-7 p-0 text-muted-foreground"
+                  >
+                    <Undo2 className="size-3.5" />
+                  </Button>
+                </span>
+              </TooltipTrigger>
+              <TooltipContent side="top">{t("撤回（工作流编辑预留）")}</TooltipContent>
+            </Tooltip>
+
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span className="inline-flex">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled
+                    aria-label={t("重做")}
+                    className="size-7 p-0 text-muted-foreground"
+                  >
+                    <Redo2 className="size-3.5" />
+                  </Button>
+                </span>
+              </TooltipTrigger>
+              <TooltipContent side="top">{t("重做（工作流编辑预留）")}</TooltipContent>
+            </Tooltip>
+
+            <Separator orientation="vertical" className="mx-1 h-4" />
+
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  aria-label={t("定位居中")}
+                  onClick={resetView}
+                  className="size-7 p-0 text-muted-foreground hover:text-foreground"
+                >
+                  <LocateFixed className="size-3.5" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="top">{t("定位居中")}</TooltipContent>
+            </Tooltip>
+
+            <button
+              type="button"
               onClick={resetView}
+              title={t("按住 Ctrl + 滚轮缩放，点击恢复 100%")}
+              className="h-7 cursor-pointer rounded-md px-2 font-mono text-[11px] tabular-nums text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
             >
-              <LocateFixed data-icon="inline-start" />
-              {t("居中")}
-            </Button>
+              {Math.round(zoom * 100)}%
+            </button>
           </div>
         </div>
 
-        {/* 交互画布表面 */}
-        {tasks.length === 0 ? (
-          <div className="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center text-caption text-muted-foreground">
-            <Inbox className="size-6 opacity-45" />
-            <span>{t("当前空间暂无任务节点；Muse 派发任务后将在此按依赖关系自动排布。")}</span>
-          </div>
-        ) : (
-          <div
-            onPointerDown={handlePointerDown}
-            onPointerMove={handlePointerMove}
-            onPointerUp={handlePointerUp}
-            onPointerCancel={handlePointerUp}
-            onWheel={handleWheel}
-            className="relative flex-1 cursor-grab overflow-hidden bg-background/40 active:cursor-grabbing"
-            style={{
-              backgroundImage:
-                "radial-gradient(circle, color-mix(in oklab, var(--border) 75%, transparent) 1px, transparent 1px)",
-              backgroundSize: `${Math.round(20 * zoom)}px ${Math.round(20 * zoom)}px`,
-              backgroundPosition: `${pan.x}px ${pan.y}px`,
-            }}
-          >
-            <div
-              className="relative origin-top-left"
-              style={{
-                width: layout.width,
-                height: layout.height,
-                transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
-              }}
-            >
-              {/* 有向连线层 */}
-              <svg
-                width={layout.width}
-                height={layout.height}
-                className="pointer-events-none absolute inset-0"
-                aria-hidden="true"
-              >
-                {layout.edges.map((edge) => {
-                  const from = nodeMap.get(edge.fromId);
-                  const to = nodeMap.get(edge.toId);
-                  if (!from || !to) return null;
-                  const x1 = from.x + NODE_W;
-                  const y1 = from.y + NODE_H / 2;
-                  const x2 = to.x;
-                  const y2 = to.y + NODE_H / 2;
-                  const dx = Math.max(36, Math.abs(x2 - x1) * 0.5);
-                  const d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
-                  const active =
-                    selectedTaskId !== null &&
-                    (edge.fromId === selectedTaskId || edge.toId === selectedTaskId);
-                  return (
-                    <path
-                      key={`${edge.fromId}->${edge.toId}`}
-                      d={d}
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth={active ? 2 : 1.5}
-                      strokeDasharray={edge.kind === "depends" ? "5 4" : undefined}
-                      className={active ? "text-link-accent" : "text-border"}
-                    />
-                  );
-                })}
-              </svg>
-
-              {/* 任务节点层 */}
-              {layout.nodes.map(({ task, x, y }) => {
-                const meta = statusMeta(t, task.status);
-                const selected = task.task_id === selectedTaskId;
-                const related = selectedTaskId ? highlightedIds.has(task.task_id) : true;
-                const hasDrift = (task.latest_result?.git_evidence.drift_warnings.length ?? 0) > 0;
-                return (
-                  <button
-                    key={task.task_id}
-                    type="button"
-                    data-canvas-node="true"
-                    onClick={() => onSelectTask(task.task_id)}
-                    style={{ left: x, top: y, width: NODE_W, minHeight: NODE_H }}
-                    className={cn(
-                      "absolute flex flex-col justify-between gap-2 rounded-xl border bg-card p-3 text-left shadow-xs transition-all",
-                      selected
-                        ? "border-link-accent ring-1 ring-link-accent/50"
-                        : "border-border hover:border-foreground/35",
-                      !related && "opacity-55",
-                    )}
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <span className="line-clamp-2 text-xs font-medium text-foreground">
-                        {task.spec.title}
-                      </span>
-                      <Badge variant={meta.variant} className="shrink-0 px-1.5 py-0 text-[10px]">
-                        {meta.label}
-                      </Badge>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-                      <span className="max-w-20 truncate">{task.token_label}</span>
-                      <span>→</span>
-                      <span className="max-w-20 truncate">
-                        {task.worker?.worker_name ?? task.worker?.worker_kind ?? t("等待接取")}
-                      </span>
-                      <span>·</span>
-                      <span className="tabular-nums">
-                        R{task.revision}/{task.spec.max_revisions}
-                      </span>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-1">
-                      {task.worktree_branch && !task.worktree_cleaned ? (
-                        <Badge variant="outline" className="gap-1 px-1.5 py-0 text-[10px]">
-                          <GitBranch className="size-2.5" />
-                          {t("独立副本")}
-                        </Badge>
-                      ) : null}
-                      {task.handoff_files.length > 0 ? (
-                        <Badge variant="secondary" className="gap-1 px-1.5 py-0 text-[10px]">
-                          <FileText className="size-2.5" />
-                          {t("{0} 个交接件", task.handoff_files.length)}
-                        </Badge>
-                      ) : null}
-                      {hasDrift ? (
-                        <Badge variant="danger" className="gap-1 px-1.5 py-0 text-[10px]">
-                          <AlertTriangle className="size-2.5" />
-                          {t("超出约定范围")}
-                        </Badge>
-                      ) : null}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        )}
-      </Card>
-
-      {/* 右侧画布节点检视抽屉（复用 TaskDetail，关闭按钮内置于 TaskDetail 头部不重叠） */}
-      {selectedTaskId ? <div className="flex flex-col">{inspector}</div> : null}
-    </div>
+        {/* 仅当选中了具体任务节点时，才展开画布右侧 Sidebar */}
+        {selectedTaskId ? (
+          <aside className="flex w-[340px] shrink-0 flex-col border-l bg-card xl:w-[370px]">
+            {inspector}
+          </aside>
+        ) : null}
+      </div>
+    </Card>
   );
 }

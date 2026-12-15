@@ -1,299 +1,362 @@
+import { useMemo, useState } from "react";
 import {
   AlertTriangle,
+  Archive,
   BookOpen,
   FolderKanban,
-  GitBranch,
-  Inbox,
+  MoreHorizontal,
   Plus,
-  Settings2,
   Trash2,
 } from "lucide-react";
 import { useLanguage } from "@/lib/i18n";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Separator } from "@/components/ui/separator";
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { partitionActiveTasks, statusMeta } from "@/components/tasks/task-meta";
-import { formatBytes, type TaskDetailView, type TaskSpaceSummary } from "@/lib/use-bridge";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { AgentBrandLogo, ConnectAgentButton, MuseLogo } from "@/components/tasks/brand-logos";
+import { isArchivable, sortActiveTasks, statusMeta } from "@/components/tasks/task-meta";
+import type { TaskDetailView, TaskSpaceSummary } from "@/lib/use-bridge";
 import { cn } from "@/lib/utils";
 
-function TaskListItem({
+function TaskTreeItem({
   task,
   selected,
+  busy,
   onSelect,
+  onArchive,
 }: {
   task: TaskDetailView;
   selected: boolean;
+  busy: boolean;
   onSelect: () => void;
+  onArchive: (task: TaskDetailView) => void;
 }) {
   const { t } = useLanguage();
   const meta = statusMeta(t, task.status);
+  const canArchive = isArchivable(task.status);
   const hasDrift = (task.latest_result?.git_evidence.drift_warnings.length ?? 0) > 0;
+  const workerLabel = task.worker?.worker_name ?? task.worker?.worker_kind ?? null;
 
   return (
-    <button
-      type="button"
+    <div
+      role="button"
+      tabIndex={0}
       onClick={onSelect}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onSelect();
+        }
+      }}
       className={cn(
-        "flex w-full flex-col gap-1.5 rounded-lg border px-2.5 py-2 text-left transition-colors",
+        "group/task relative flex w-full cursor-pointer flex-col gap-1.5 rounded-lg border px-2.5 py-2 text-left transition-colors focus-visible:outline focus-visible:outline-ring",
         selected
-          ? "border-foreground/30 bg-muted/65"
-          : "border-transparent bg-muted/20 hover:bg-muted/45",
+          ? "border-foreground/25 bg-muted/65"
+          : "border-transparent bg-transparent hover:bg-muted/45",
       )}
     >
-      <div className="flex items-start justify-between gap-2">
-        <span className="line-clamp-2 text-xs font-medium text-foreground">{task.spec.title}</span>
-        <Badge variant={meta.variant} className="shrink-0 px-1.5 py-0 text-[10px]">
-          {meta.label}
-        </Badge>
-      </div>
-      <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-        <span className="max-w-24 truncate">{task.token_label}</span>
-        <span>→</span>
-        <span className="max-w-24 truncate">
-          {task.worker?.worker_name ?? task.worker?.worker_kind ?? t("等待接取")}
+      <div className="flex items-center justify-between gap-2">
+        <span className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
+          {task.spec.title}
         </span>
-        <span>·</span>
+        <div className="flex h-5 shrink-0 items-center">
+          <span
+            className={cn(
+              "text-[11px] font-medium whitespace-nowrap",
+              meta.textClass,
+              canArchive && "group-hover/task:hidden group-focus-within/task:hidden",
+            )}
+          >
+            {meta.label}
+          </span>
+          {canArchive ? (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button
+                  type="button"
+                  disabled={busy}
+                  aria-label={t("归档")}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onArchive(task);
+                  }}
+                  className="hidden size-5 cursor-pointer items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:inline-flex focus-visible:outline focus-visible:outline-ring group-hover/task:inline-flex group-focus-within/task:inline-flex disabled:pointer-events-none disabled:opacity-50"
+                >
+                  <Archive className="size-3.5" />
+                </button>
+              </TooltipTrigger>
+              <TooltipContent side="right">{t("归档")}</TooltipContent>
+            </Tooltip>
+          ) : null}
+        </div>
+      </div>
+
+      <div
+        className="flex items-center gap-1.5 text-[11px] text-muted-foreground"
+        title={
+          workerLabel
+            ? `${task.token_label} → ${workerLabel}`
+            : `${task.token_label} → ${t("等待接取")}`
+        }
+      >
+        <MuseLogo className="size-3.5" />
+        {task.worker ? (
+          <AgentBrandLogo
+            workerKind={task.worker.worker_kind}
+            workerName={task.worker.worker_name}
+            className="size-3.5 text-foreground/85"
+          />
+        ) : (
+          <span className="truncate text-[11px] text-muted-foreground/75">{t("等待接取")}</span>
+        )}
+        <span className="opacity-60">·</span>
         <span className="tabular-nums">
           R{task.revision}/{task.spec.max_revisions}
         </span>
-        {task.worktree_branch && !task.worktree_cleaned ? (
-          <Badge variant="outline" className="gap-1 px-1 py-0 text-[10px]">
-            <GitBranch className="size-2.5" />
-            {t("独立副本")}
-          </Badge>
-        ) : null}
         {hasDrift ? (
-          <Badge variant="danger" className="gap-1 px-1 py-0 text-[10px]">
-            <AlertTriangle className="size-2.5" />
-            {t("超出约定范围")}
-          </Badge>
+          <AlertTriangle
+            className="ml-auto size-3 shrink-0 text-status-error"
+            aria-label={t("超出约定范围")}
+          />
         ) : null}
       </div>
-    </button>
+    </div>
+  );
+}
+
+function SpaceActionMenu({
+  space,
+  spaceLabel,
+  hasInFlightTasks,
+  busy,
+  open,
+  onOpenChange,
+  onEditSpaceContext,
+  onArchiveSpace,
+  onDeleteSpace,
+}: {
+  space: TaskSpaceSummary;
+  spaceLabel: string;
+  hasInFlightTasks: boolean;
+  busy: boolean;
+  open: boolean;
+  onOpenChange: (next: boolean) => void;
+  onEditSpaceContext: (space: TaskSpaceSummary) => void;
+  onArchiveSpace: (space: TaskSpaceSummary, spaceLabel: string) => void;
+  onDeleteSpace: (spaceId: string, spaceLabel: string) => void;
+}) {
+  const { t } = useLanguage();
+  const isDefault = space.space_id === "default";
+  const hasActiveTasks = space.active_tasks > 0;
+
+  return (
+    <Popover open={open} onOpenChange={onOpenChange}>
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          aria-label={t("空间操作")}
+          onClick={(e) => e.stopPropagation()}
+          className={cn(
+            "inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-opacity hover:bg-accent hover:text-foreground focus-visible:opacity-100 focus-visible:outline focus-visible:outline-ring",
+            open ? "opacity-100 bg-accent text-foreground" : "opacity-0 group-hover/space:opacity-100",
+          )}
+        >
+          <MoreHorizontal className="size-3.5" />
+        </button>
+      </PopoverTrigger>
+      <PopoverContent align="end" side="right" sideOffset={6} className="w-48 p-1.5">
+        <div className="flex flex-col gap-0.5 text-xs">
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              onOpenChange(false);
+              onEditSpaceContext(space);
+            }}
+            className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-foreground transition-colors hover:bg-accent disabled:pointer-events-none disabled:opacity-50"
+          >
+            <BookOpen className="size-3.5 shrink-0 text-muted-foreground" />
+            <span>{t("编辑空间上下文")}</span>
+          </button>
+
+          {!isDefault ? (
+            <>
+              <button
+                type="button"
+                disabled={busy || hasInFlightTasks}
+                title={hasInFlightTasks ? t("此空间仍有进行中的任务，请等待完成后再归档。") : undefined}
+                onClick={() => {
+                  onOpenChange(false);
+                  onArchiveSpace(space, spaceLabel);
+                }}
+                className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-foreground transition-colors hover:bg-accent disabled:pointer-events-none disabled:opacity-45"
+              >
+                <Archive className="size-3.5 shrink-0 text-muted-foreground" />
+                <span>{t("归档此空间")}</span>
+              </button>
+
+              <Separator className="my-1" />
+
+              <button
+                type="button"
+                disabled={busy || hasActiveTasks}
+                title={hasActiveTasks ? t("此空间仍有进行中的任务，请等待完成后再删除。") : undefined}
+                onClick={() => {
+                  onOpenChange(false);
+                  onDeleteSpace(space.space_id, spaceLabel);
+                }}
+                className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-status-error transition-colors hover:bg-status-error/10 disabled:pointer-events-none disabled:opacity-45"
+              >
+                <Trash2 className="size-3.5 shrink-0" />
+                <span>{t("删除空间")}</span>
+              </button>
+            </>
+          ) : null}
+        </div>
+      </PopoverContent>
+    </Popover>
   );
 }
 
 export function TaskSidebar({
   spaces,
+  allTasks,
   selectedSpaceId,
+  selectedTaskId,
+  busy = false,
   onSelectSpace,
+  onSelectTask,
   onCreateSpace,
   onEditSpaceContext,
+  onArchiveSpace,
   onDeleteSpace,
-  listFilter,
-  onChangeFilter,
-  filteredTasks,
-  archivedCount,
-  archivedBytes,
-  selectedTaskId,
-  onSelectTask,
-  onPurgeArchived,
-  setupExpanded,
-  onExpandSetup,
+  onArchiveTask,
+  onOpenMcpModal,
 }: {
   spaces: TaskSpaceSummary[];
+  allTasks: TaskDetailView[];
   selectedSpaceId: string;
+  selectedTaskId: string | null;
+  busy?: boolean;
   onSelectSpace: (spaceId: string) => void;
+  onSelectTask: (taskId: string, spaceId: string) => void;
   onCreateSpace: () => void;
   onEditSpaceContext: (space: TaskSpaceSummary) => void;
+  onArchiveSpace: (space: TaskSpaceSummary, spaceLabel: string) => void;
   onDeleteSpace: (spaceId: string, spaceLabel: string) => void;
-  listFilter: "active" | "archived";
-  onChangeFilter: (next: "active" | "archived") => void;
-  filteredTasks: TaskDetailView[];
-  archivedCount: number;
-  archivedBytes: number;
-  selectedTaskId: string | null;
-  onSelectTask: (taskId: string) => void;
-  onPurgeArchived: () => void;
-  setupExpanded: boolean;
-  onExpandSetup: () => void;
+  onArchiveTask: (task: TaskDetailView) => void;
+  onOpenMcpModal: () => void;
 }) {
   const { t } = useLanguage();
-  const activeSpace = spaces.find((s) => s.space_id === selectedSpaceId) ?? spaces[0] ?? null;
-  const { attention, others } = listFilter === "active"
-    ? partitionActiveTasks(filteredTasks)
-    : { attention: [], others: filteredTasks };
+  const [openMenuSpaceId, setOpenMenuSpaceId] = useState<string | null>(null);
+
+  const tasksBySpace = useMemo(() => {
+    const map = new Map<string, TaskDetailView[]>();
+    for (const task of allTasks) {
+      if (task.archived) continue;
+      const bucket = map.get(task.space_id) ?? [];
+      bucket.push(task);
+      map.set(task.space_id, bucket);
+    }
+    for (const [id, list] of map.entries()) {
+      map.set(id, sortActiveTasks(list));
+    }
+    return map;
+  }, [allTasks]);
 
   return (
-    <Card className="flex min-h-[480px] flex-col gap-0 overflow-hidden py-0">
-      {/* 空间切换与空间上下文说明 */}
-      <div className="flex flex-col gap-2 p-3 pb-2.5">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5">
-            <span className="text-xs font-medium text-muted-foreground">{t("任务空间")}</span>
-            <span className="text-caption tabular-nums text-muted-foreground/75">
-              {spaces.length}
-            </span>
-          </div>
-          <Button
-            size="sm"
-            variant="ghost"
-            className="h-6 px-1.5 text-xs text-muted-foreground hover:text-foreground"
-            onClick={onCreateSpace}
-          >
-            <Plus data-icon="inline-start" />
-            {t("新建")}
-          </Button>
+    <Card className="flex min-h-[520px] flex-col gap-0 overflow-hidden py-0">
+      {/* 顶部：任务空间 标题 + 新建按钮 */}
+      <div className="flex items-center justify-between gap-2 px-3.5 pt-3.5 pb-2">
+        <div className="flex items-center gap-1.5">
+          <span className="text-xs font-medium text-muted-foreground">{t("任务空间")}</span>
+          <span className="text-caption tabular-nums text-muted-foreground/75">
+            {spaces.length}
+          </span>
         </div>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              size="sm"
+              variant="ghost"
+              aria-label={t("新建任务空间")}
+              className="size-6 p-0 text-muted-foreground hover:text-foreground"
+              onClick={onCreateSpace}
+            >
+              <Plus className="size-3.5" />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent side="right">{t("新建任务空间")}</TooltipContent>
+        </Tooltip>
+      </div>
 
-        <div className="flex max-h-36 flex-col gap-0.5 overflow-y-auto">
-          {spaces.map((space) => {
-            const active = space.space_id === selectedSpaceId;
-            const spaceLabel = space.space_id === "default" ? t("默认空间") : space.name;
-            return (
+      {/* 中部：空间与嵌套任务树 */}
+      <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-2.5 pb-3">
+        {spaces.map((space) => {
+          const isSelectedSpace = space.space_id === selectedSpaceId;
+          const spaceLabel = space.space_id === "default" ? t("默认空间") : space.name;
+          const spaceTasks = tasksBySpace.get(space.space_id) ?? [];
+          const hasInFlightTasks = spaceTasks.some((item) => !isArchivable(item.status));
+
+          return (
+            <div key={space.space_id} className="flex flex-col gap-1">
               <div
-                key={space.space_id}
                 className={cn(
-                  "group flex h-8 items-center justify-between gap-1 rounded-md px-2 text-xs transition-colors",
-                  active
-                    ? "bg-muted font-medium text-foreground"
-                    : "text-muted-foreground hover:bg-muted/50 hover:text-foreground",
+                  "group/space flex h-8 items-center justify-between gap-1 rounded-md px-2 text-xs transition-colors",
+                  isSelectedSpace
+                    ? "bg-muted/75 font-medium text-foreground"
+                    : "text-muted-foreground hover:bg-muted/45 hover:text-foreground",
                 )}
               >
                 <button
                   type="button"
                   onClick={() => onSelectSpace(space.space_id)}
-                  className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left"
+                  className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
                 >
-                  <span className="inline-flex min-w-0 items-center gap-1.5">
-                    <FolderKanban className="size-3.5 shrink-0 opacity-75" />
-                    <span className="truncate">{spaceLabel}</span>
-                  </span>
-                  {space.needs_attention > 0 ? (
-                    <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
-                      {space.needs_attention}
-                    </Badge>
-                  ) : space.total_tasks > 0 ? (
-                    <span className="text-caption tabular-nums text-muted-foreground">
-                      {space.total_tasks}
-                    </span>
-                  ) : null}
+                  <FolderKanban className="size-3.5 shrink-0 opacity-75" />
+                  <span className="truncate">{spaceLabel}</span>
                 </button>
-                {space.space_id !== "default" && space.active_tasks === 0 ? (
-                  <button
-                    type="button"
-                    title={t("删除空间")}
-                    aria-label={t("删除空间")}
-                    onClick={() => onDeleteSpace(space.space_id, spaceLabel)}
-                    className="rounded p-1 text-muted-foreground opacity-0 transition-opacity hover:text-status-error group-hover:opacity-100 focus-visible:opacity-100"
-                  >
-                    <Trash2 className="size-3" />
-                  </button>
-                ) : null}
+                <SpaceActionMenu
+                  space={space}
+                  spaceLabel={spaceLabel}
+                  hasInFlightTasks={hasInFlightTasks}
+                  busy={busy}
+                  open={openMenuSpaceId === space.space_id}
+                  onOpenChange={(next) => setOpenMenuSpaceId(next ? space.space_id : null)}
+                  onEditSpaceContext={onEditSpaceContext}
+                  onArchiveSpace={onArchiveSpace}
+                  onDeleteSpace={onDeleteSpace}
+                />
               </div>
-            );
-          })}
-        </div>
 
-        {activeSpace ? (
-          <button
-            type="button"
-            onClick={() => onEditSpaceContext(activeSpace)}
-            className="flex w-full items-start gap-1.5 rounded-md border border-border/70 bg-muted/20 px-2.5 py-1.5 text-left text-[11px] text-muted-foreground transition-colors hover:bg-muted/45 hover:text-foreground"
-          >
-            <BookOpen className="mt-0.5 size-3.5 shrink-0 opacity-75" />
-            <span className="line-clamp-2 min-w-0 flex-1">
-              {activeSpace.description?.trim()
-                ? activeSpace.description
-                : t("添加空间上下文说明（领单时自动发给本机 Agent）")}
-            </span>
-          </button>
-        ) : null}
+              {/* 嵌套任务列表 */}
+              <div className="flex flex-col gap-1 pl-2">
+                {spaceTasks.length === 0 ? (
+                  <span className="px-2.5 py-1.5 text-xs text-muted-foreground/65">
+                    {t("暂无任务")}
+                  </span>
+                ) : (
+                  spaceTasks.map((task) => (
+                    <TaskTreeItem
+                      key={task.task_id}
+                      task={task}
+                      selected={task.task_id === selectedTaskId}
+                      busy={busy}
+                      onSelect={() => onSelectTask(task.task_id, space.space_id)}
+                      onArchive={onArchiveTask}
+                    />
+                  ))
+                )}
+              </div>
+            </div>
+          );
+        })}
       </div>
 
-      <Separator />
-
-      {/* 任务列表区：待我处理置顶分组 + 进行与最近 / 已归档 */}
-      <div className="flex min-h-0 flex-1 flex-col gap-2.5 p-3 pt-2.5">
-        <Tabs value={listFilter} onValueChange={(v) => onChangeFilter(v as "active" | "archived")}>
-          <TabsList className="grid h-8 w-full grid-cols-2">
-            <TabsTrigger value="active" className="px-2 text-xs">
-              {t("进行与最近")}
-            </TabsTrigger>
-            <TabsTrigger value="archived" className="px-2 text-xs">
-              {archivedCount > 0 ? t("已归档 ({0})", archivedCount) : t("已归档")}
-            </TabsTrigger>
-          </TabsList>
-        </Tabs>
-
-        {listFilter === "archived" && archivedCount > 0 ? (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-muted/40 px-2.5 py-1.5 text-xs">
-            <span className="text-muted-foreground">
-              {t("已归档占约 {0}", formatBytes(archivedBytes))}
-            </span>
-            <Button
-              size="sm"
-              variant="ghost"
-              className="h-6 px-2 text-xs text-status-error hover:text-status-error"
-              onClick={onPurgeArchived}
-            >
-              <Trash2 data-icon="inline-start" />
-              {t("清空已归档")}
-            </Button>
-          </div>
-        ) : null}
-
-        <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto">
-          {filteredTasks.length === 0 ? (
-            <div className="flex flex-1 flex-col items-center justify-center gap-2.5 px-3 py-8 text-center text-caption text-muted-foreground">
-              <Inbox className="size-5 opacity-45" />
-              <span>
-                {listFilter === "archived"
-                  ? t("已结束的任务归档后会暂存在这里，支持随时还原或移至系统回收站释放空间。")
-                  : t("让 Muse 派发一个任务后，它会自动出现在这里；点上方「接入与设置」可复制本机 Agent 协作说明。")}
-              </span>
-              {listFilter === "active" && !setupExpanded ? (
-                <Button size="sm" variant="outline" onClick={onExpandSetup}>
-                  <Settings2 data-icon="inline-start" />
-                  {t("查看本机 Agent 接入")}
-                </Button>
-              ) : null}
-            </div>
-          ) : (
-            <>
-              {attention.length > 0 ? (
-                <div className="flex flex-col gap-1.5">
-                  <div className="flex items-center gap-1.5 px-1 text-[11px] font-medium text-status-warning">
-                    <span className="size-1.5 rounded-full bg-status-warning" aria-hidden="true" />
-                    <span>{t("待我处理 ({0})", attention.length)}</span>
-                  </div>
-                  <div className="flex flex-col gap-1.5">
-                    {attention.map((task) => (
-                      <TaskListItem
-                        key={task.task_id}
-                        task={task}
-                        selected={task.task_id === selectedTaskId}
-                        onSelect={() => onSelectTask(task.task_id)}
-                      />
-                    ))}
-                  </div>
-                </div>
-              ) : null}
-
-              {others.length > 0 ? (
-                <div className="flex flex-col gap-1.5">
-                  {attention.length > 0 ? (
-                    <div className="px-1 text-[11px] font-medium text-muted-foreground">
-                      {t("其他任务 ({0})", others.length)}
-                    </div>
-                  ) : null}
-                  <div className="flex flex-col gap-1.5">
-                    {others.map((task) => (
-                      <TaskListItem
-                        key={task.task_id}
-                        task={task}
-                        selected={task.task_id === selectedTaskId}
-                        onSelect={() => onSelectTask(task.task_id)}
-                      />
-                    ))}
-                  </div>
-                </div>
-              ) : null}
-            </>
-          )}
-        </div>
+      {/* 底部固定「连接 Agent」胶囊按钮 */}
+      <div className="p-3 pt-2">
+        <ConnectAgentButton onClick={onOpenMcpModal} />
       </div>
     </Card>
   );

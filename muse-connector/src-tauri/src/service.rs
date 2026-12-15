@@ -2932,6 +2932,32 @@ impl ServiceController {
         Ok(())
     }
 
+    pub fn set_task_space_archived(
+        &self,
+        space_id: &str,
+        archived: bool,
+    ) -> Result<TaskSpace, String> {
+        let space = self
+            .agent_tasks
+            .set_space_archived(space_id, archived)
+            .map_err(|e| e.message().to_owned())?;
+        self.status.send_modify(|_| {});
+        Ok(space)
+    }
+
+    pub fn delete_archived_space_to_trash(
+        &self,
+        space_id: &str,
+        include_unmerged_worktrees: bool,
+    ) -> Result<PurgeArchivedOutcome, String> {
+        let out = self
+            .agent_tasks
+            .delete_archived_space_to_trash(space_id, include_unmerged_worktrees)
+            .map_err(|e| e.message().to_owned())?;
+        self.status.send_modify(|_| {});
+        Ok(out)
+    }
+
     pub fn handoff_dir_for_task(&self, task_id: &str) -> Result<std::path::PathBuf, String> {
         self.agent_tasks
             .handoff_dir_for_task(task_id)

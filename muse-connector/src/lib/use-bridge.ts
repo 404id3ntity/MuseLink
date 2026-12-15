@@ -207,6 +207,11 @@ export interface AgentTasksSnapshot {
   spaces: TaskSpaceSummary[];
   pending_approvals: TaskApprovalView[];
   active_count: number;
+  queued_count?: number;
+  needs_attention_count?: number;
+  archived_spaces_count?: number;
+  archived_tasks_count?: number;
+  archived_bytes?: number;
 }
 export interface LocalMcpConfigView {
   enabled: boolean;
@@ -223,6 +228,8 @@ export interface WorkerIdentity {
   worker_name?: string | null;
   worker_session_id?: string | null;
   external_ref?: unknown;
+  identity_verified?: boolean;
+  identity_source?: string;
 }
 export interface TaskPlan {
   revision: number;

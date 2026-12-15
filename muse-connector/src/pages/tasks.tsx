@@ -1,28 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import {
-  ArrowRight,
-  BookOpen,
-  CheckCircle2,
-  ChevronDown,
-  ChevronUp,
-  Info,
-  KeyRound,
-  LayoutGrid,
-  List,
-  Plus,
-  RefreshCw,
-  Settings2,
-  Trash2,
-} from "lucide-react";
+import { ArrowRight, Info, KeyRound, Settings2, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { useLanguage } from "@/lib/i18n";
 import { isCollabBriefSynced, markCollabBriefSynced } from "@/lib/agent-setup";
 import type { Confirmation } from "@/components/feedback";
-import LocalMcpCard from "@/components/local-mcp-card";
+import { LocalMcpDialog } from "@/components/local-mcp-card";
 import { TaskCanvas } from "@/components/tasks/task-canvas";
 import { TaskDetail } from "@/components/tasks/task-detail";
+import { trashCopy } from "@/components/tasks/task-meta";
 import { TaskSidebar } from "@/components/tasks/task-sidebar";
 import { Button } from "@/components/ui/button";
 import {
@@ -39,7 +26,6 @@ import { Switch } from "@/components/ui/switch";
 import {
   formatBytes,
   type BridgeModel,
-  type PurgeArchivedOutcome,
   type TaskDeleteOutcome,
   type TaskDetailView,
   type TaskSpaceSummary,
@@ -59,6 +45,7 @@ export default function TasksPage({
   const tasksSnap = snap?.agent_tasks;
   const enabled = Boolean(tasksSnap?.enabled);
   const spaces = tasksSnap?.spaces ?? [];
+  const trash = trashCopy(t, snap?.platform);
   const eligibleMuseCount = (snap?.agent_tokens ?? []).filter(
     (tok) => tok.enabled && tok.effective_agent_tasks,
   ).length;
@@ -68,12 +55,11 @@ export default function TasksPage({
   const profileKey = snap?.profile ?? "production";
 
   const [selectedSpaceId, setSelectedSpaceId] = useState<string>("default");
-  const [listFilter, setListFilter] = useState<"active" | "archived">("active");
   const [viewMode, setViewMode] = useState<"list" | "canvas">("list");
-  const [tasks, setTasks] = useState<TaskDetailView[]>([]);
+  const [allTasks, setAllTasks] = useState<TaskDetailView[]>([]);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
-  const [setupExpanded, setSetupExpanded] = useState(false);
+  const [mcpModalOpen, setMcpModalOpen] = useState(false);
   const [briefNoticeDismissed, setBriefNoticeDismissed] = useState(() =>
     isCollabBriefSynced(profileKey),
   );
@@ -101,6 +87,10 @@ export default function TasksPage({
   }, [profileKey, snap?.revision]);
 
   const visibleSpaces = useMemo(() => spaces.filter((s) => !s.archived), [spaces]);
+  const visibleSpaceIdSet = useMemo(
+    () => new Set(visibleSpaces.map((s) => s.space_id)),
+    [visibleSpaces],
+  );
 
   useEffect(() => {
     if (visibleSpaces.length > 0 && !visibleSpaces.some((s) => s.space_id === selectedSpaceId)) {
@@ -108,39 +98,34 @@ export default function TasksPage({
     }
   }, [visibleSpaces, selectedSpaceId]);
 
-  const handleSelectSpace = useCallback((spaceId: string) => {
-    setSelectedSpaceId(spaceId);
-    setListFilter("active");
-  }, []);
-
   const loadTasks = useCallback(async () => {
     const seq = ++loadSeqRef.current;
-    if (!isTauri() || !enabled) {
-      setTasks([]);
+    if (!isTauri()) {
+      setAllTasks([]);
       setLoading(false);
       return;
     }
     setLoading(true);
     try {
       const list = await invoke<TaskDetailView[]>("list_agent_tasks", {
-        spaceId: selectedSpaceId,
+        spaceId: null,
       });
       if (seq !== loadSeqRef.current) return;
-      setTasks(list);
+      setAllTasks(list);
     } catch (err) {
       if (seq !== loadSeqRef.current) return;
       toast.error(diagnostic(err instanceof Error ? err.message : String(err)));
     } finally {
       if (seq === loadSeqRef.current) setLoading(false);
     }
-  }, [selectedSpaceId, enabled, diagnostic]);
+  }, [diagnostic]);
 
   useEffect(() => {
     void loadTasks();
   }, [loadTasks, snap?.revision]);
 
   useEffect(() => {
-    if (!isTauri() || !enabled) return;
+    if (!isTauri()) return;
     let active = true;
     const unlistenPromise = listen("agent-tasks-changed", () => {
       if (active) void loadTasks();
@@ -149,63 +134,69 @@ export default function TasksPage({
       active = false;
       void unlistenPromise.then((fn) => fn());
     };
-  }, [loadTasks, enabled]);
+  }, [loadTasks]);
 
-  const filteredTasks = useMemo(
-    () => tasks.filter((item) => (listFilter === "archived" ? item.archived : !item.archived)),
-    [tasks, listFilter],
+  const visibleActiveTasks = useMemo(
+    () =>
+      allTasks.filter(
+        (item) => !item.archived && visibleSpaceIdSet.has(item.space_id),
+      ),
+    [allTasks, visibleSpaceIdSet],
   );
 
-  const archivedCount = useMemo(() => tasks.filter((item) => item.archived).length, [tasks]);
-
-  const archivedBytes = useMemo(
-    () =>
-      tasks
-        .filter((item) => item.archived)
-        .reduce((sum, item) => sum + (item.disk_usage?.total_bytes ?? 0), 0),
-    [tasks],
+  const canvasTasks = useMemo(
+    () => visibleActiveTasks.filter((item) => item.space_id === selectedSpaceId),
+    [visibleActiveTasks, selectedSpaceId],
   );
 
   useEffect(() => {
-    if (filteredTasks.length === 0) {
-      setSelectedTaskId(null);
-    } else if (
-      viewMode === "list" &&
-      (!selectedTaskId || !filteredTasks.some((item) => item.task_id === selectedTaskId))
-    ) {
-      setSelectedTaskId(filteredTasks[0].task_id);
-    } else if (
-      viewMode === "canvas" &&
-      selectedTaskId &&
-      !filteredTasks.some((item) => item.task_id === selectedTaskId)
-    ) {
-      setSelectedTaskId(null);
+    if (viewMode === "canvas") {
+      if (selectedTaskId && !canvasTasks.some((item) => item.task_id === selectedTaskId)) {
+        setSelectedTaskId(null);
+      }
+      return;
     }
-  }, [filteredTasks, selectedTaskId, viewMode]);
+    if (visibleActiveTasks.length === 0) {
+      setSelectedTaskId(null);
+      return;
+    }
+    if (!selectedTaskId || !visibleActiveTasks.some((item) => item.task_id === selectedTaskId)) {
+      const inCurrentSpace = visibleActiveTasks.find((item) => item.space_id === selectedSpaceId);
+      setSelectedTaskId((inCurrentSpace ?? visibleActiveTasks[0]).task_id);
+    }
+  }, [visibleActiveTasks, canvasTasks, selectedTaskId, selectedSpaceId, viewMode]);
 
-  const selectedTask = useMemo(
-    () => filteredTasks.find((item) => item.task_id === selectedTaskId) ?? null,
-    [filteredTasks, selectedTaskId],
-  );
+  const selectedTask = useMemo(() => {
+    const pool = viewMode === "canvas" ? canvasTasks : visibleActiveTasks;
+    return pool.find((item) => item.task_id === selectedTaskId) ?? null;
+  }, [viewMode, canvasTasks, visibleActiveTasks, selectedTaskId]);
 
   if (!snap) return null;
 
-  // 未开启时：直接呈现克制的欢迎与开启卡片
-  if (!enabled) {
-    return (
-      <div className="page-stack">
-        <LocalMcpCard
-          bridge={bridge}
-          snapshot={snap}
-          confirm={confirm}
-          onManageTokens={onManageTokens}
-        />
-        <div className="rounded-lg border bg-muted/25 px-4 py-3 text-caption text-muted-foreground">
-          {t("开启后，你可以让 Muse 转交代码修改、Bug 排查、测试验收、文档整理与调研汇总等任务给本机 Agent 执行，结果与交接文件会自动回传给你和 Muse。")}
-        </div>
-      </div>
-    );
-  }
+  const currentSpace =
+    visibleSpaces.find((s) => s.space_id === (selectedTask?.space_id ?? selectedSpaceId)) ??
+    visibleSpaces[0] ??
+    null;
+  const currentSpaceLabel = currentSpace
+    ? currentSpace.space_id === "default"
+      ? t("默认空间")
+      : currentSpace.name
+    : t("默认空间");
+
+  const handleSelectSpace = (spaceId: string) => {
+    setSelectedSpaceId(spaceId);
+    if (viewMode === "list") {
+      const firstInSpace = visibleActiveTasks.find((item) => item.space_id === spaceId);
+      if (firstInSpace) setSelectedTaskId(firstInSpace.task_id);
+    } else {
+      setSelectedTaskId(null);
+    }
+  };
+
+  const handleSelectTaskFromTree = (taskId: string, spaceId: string) => {
+    setSelectedSpaceId(spaceId);
+    setSelectedTaskId(taskId);
+  };
 
   const openCreateSpace = () => {
     setSpaceDialog({
@@ -261,6 +252,39 @@ export default function TasksPage({
     if (res.ok) setSpaceDialog(null);
   };
 
+  const handleArchiveSpace = (space: TaskSpaceSummary, spaceName: string) => {
+    void bridge
+      .run(
+        t("正在归档空间"),
+        "set_task_space_archived",
+        { spaceId: space.space_id, archived: true },
+        undefined,
+      )
+      .then((res) => {
+        if (!res.ok) return;
+        if (selectedSpaceId === space.space_id) {
+          setSelectedSpaceId("default");
+        }
+        toast(t("已归档空间「{0}」", spaceName), {
+          description: t("可随时在「设置 → 已归档的协作」中恢复。"),
+          action: {
+            label: t("撤销"),
+            onClick: () => {
+              void bridge
+                .run(
+                  t("正在恢复空间"),
+                  "set_task_space_archived",
+                  { spaceId: space.space_id, archived: false },
+                  t("已恢复空间「{0}」", spaceName),
+                )
+                .then(() => void loadTasks());
+            },
+          },
+        });
+        void loadTasks();
+      });
+  };
+
   const handleDeleteSpace = (spaceId: string, spaceName: string) => {
     confirm({
       title: t("删除空间「{0}」？", spaceName),
@@ -284,10 +308,10 @@ export default function TasksPage({
   const handleApproval = (taskId: string, approve: boolean) => {
     void bridge
       .run(
-        approve ? t("正在放行任务") : t("正在拒绝任务"),
+        approve ? t("正在同意接收任务") : t("正在拒绝任务"),
         "decide_agent_task_approval",
         { taskId, approve, reason: null },
-        approve ? t("已放行至本地任务箱") : t("已拒绝该任务"),
+        approve ? t("已同意接收，等待本机 Agent 接取") : t("已拒绝该任务"),
       )
       .then(() => void loadTasks());
   };
@@ -341,9 +365,30 @@ export default function TasksPage({
         archived ? t("正在归档任务") : t("正在还原任务"),
         "set_agent_task_archived",
         { taskId: task.task_id, archived },
-        archived ? t("已归档，可随时在「已归档」中还原") : t("已还原到任务列表"),
+        archived ? undefined : t("已还原到任务列表"),
       )
-      .then(() => void loadTasks());
+      .then((res) => {
+        if (!res.ok) return;
+        if (archived) {
+          toast(t("已归档「{0}」", task.spec.title), {
+            description: t("可随时在「设置 → 已归档的协作」中查看或恢复。"),
+            action: {
+              label: t("撤销"),
+              onClick: () => {
+                void bridge
+                  .run(
+                    t("正在撤销归档"),
+                    "set_agent_task_archived",
+                    { taskId: task.task_id, archived: false },
+                    t("已撤销归档"),
+                  )
+                  .then(() => void loadTasks());
+              },
+            },
+          });
+        }
+        void loadTasks();
+      });
   };
 
   const openTrashDialog = (task: TaskDetailView) => {
@@ -358,7 +403,7 @@ export default function TasksPage({
     const includeWt = hasManagedWt && trashIncludeWorktree;
     const forceUnmerged = includeWt && task.worktree_has_unmerged;
     const res = await bridge.run<TaskDeleteOutcome>(
-      t("正在移至系统回收站"),
+      trash.movingStatus,
       "delete_agent_task_to_trash",
       {
         taskId: task.task_id,
@@ -370,48 +415,11 @@ export default function TasksPage({
     if (res.ok) {
       setTrashTarget(null);
       const savedNote = res.data.patch_saved
-        ? t("已移至系统回收站（含未合并代码补丁，释放 {0}）", formatBytes(res.data.freed_bytes))
-        : t("已移至系统回收站（释放 {0}）", formatBytes(res.data.freed_bytes));
+        ? trash.movedWithPatch(formatBytes(res.data.freed_bytes))
+        : trash.movedWithBytes(formatBytes(res.data.freed_bytes));
       toast.success(savedNote);
       await loadTasks();
     }
-  };
-
-  const handlePurgeArchived = () => {
-    confirm({
-      title: t("清空当前空间的已归档任务？"),
-      description: t(
-        "所有已归档任务的记录与交接文件将移入系统回收站（可从系统回收站找回）。带有未合并代码副本的任务将自动跳过保护。",
-      ),
-      action: t("移至系统回收站"),
-      execute: async () => {
-        const res = await bridge.run<PurgeArchivedOutcome>(
-          t("正在清理已归档任务"),
-          "purge_archived_agent_tasks",
-          { spaceId: selectedSpaceId, includeUnmergedWorktrees: false },
-          undefined,
-        );
-        if (res.ok) {
-          const { deleted_count, skipped_unmerged, freed_bytes } = res.data;
-          if (skipped_unmerged > 0) {
-            toast.warning(
-              t(
-                "已清理 {0} 条任务（释放 {1}），已保护跳过 {2} 条含未合并代码副本的任务。",
-                deleted_count,
-                formatBytes(freed_bytes),
-                skipped_unmerged,
-              ),
-            );
-          } else {
-            toast.success(
-              t("已将 {0} 条归档任务移至系统回收站（释放 {1}）", deleted_count, formatBytes(freed_bytes)),
-            );
-          }
-          await loadTasks();
-        }
-        return res.ok;
-      },
-    });
   };
 
   const handleOpenHandoffFolder = (taskId: string) => {
@@ -465,9 +473,11 @@ export default function TasksPage({
   const showLegacyBriefNotice = enabled && hasPreviouslyConnectedMuse && !briefNoticeDismissed;
   const busy = Boolean(bridge.busy);
 
-  const detailNode = (
+  const canvasInspectorNode = (
     <TaskDetail
       task={selectedTask}
+      mode="canvas"
+      platform={snap.platform}
       busy={busy}
       replyText={replyText}
       onReplyTextChange={setReplyText}
@@ -479,73 +489,40 @@ export default function TasksPage({
       onOpenHandoffFolder={handleOpenHandoffFolder}
       onMergeWorktree={handleMergeWorktree}
       onDiscardWorktree={handleDiscardWorktree}
-      onClose={viewMode === "canvas" ? () => setSelectedTaskId(null) : undefined}
+      onOpenMcpModal={() => setMcpModalOpen(true)}
+      onClose={() => setSelectedTaskId(null)}
     />
   );
 
   return (
-    <div className="flex flex-col gap-4">
-      {/* 顶部紧凑状态与接入快捷栏 */}
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-card px-3.5 py-2.5">
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          {eligibleMuseCount === 0 ? (
-            <>
-              <KeyRound className="size-4 text-status-warning" />
-              <span className="font-medium text-status-warning">
-                {t("暂无具备本地读写权限的 Muse 令牌")}
-              </span>
-              {onManageTokens ? (
-                <Button size="sm" variant="outline" className="h-7 px-2 text-xs" onClick={onManageTokens}>
-                  {t("前往连接页")}
-                  <ArrowRight data-icon="inline-end" />
-                </Button>
-              ) : null}
-            </>
-          ) : (
-            <>
-              <CheckCircle2 className="size-4 text-status-success" />
-              <span className="font-medium text-foreground">{t("本机 Agent 协作已就绪")}</span>
-              <span className="text-muted-foreground">
-                · {t("{0} 个 Muse 可派发", eligibleMuseCount)}
-              </span>
-            </>
-          )}
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <Button
-            size="sm"
-            variant={setupExpanded ? "secondary" : "outline"}
-            onClick={() => setSetupExpanded((v) => !v)}
-          >
+    <div className="flex flex-col gap-3.5">
+      {/* 仅在异常/未授权/手动关闭时展示轻量提醒条，正常就绪态零冗余横条 */}
+      {!enabled ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-status-warning/45 bg-banner-sandbox-bg/30 px-3.5 py-2.5 text-xs">
+          <span className="text-status-warning">
+            {t("本机 Agent 协作服务已关闭，开启后才能承接 Muse 派发的任务。")}
+          </span>
+          <Button size="sm" variant="outline" className="h-7 px-2.5 text-xs" onClick={() => setMcpModalOpen(true)}>
             <Settings2 data-icon="inline-start" />
-            {t("接入与设置")}
-            {setupExpanded ? <ChevronUp data-icon="inline-end" /> : <ChevronDown data-icon="inline-end" />}
-          </Button>
-          <Button
-            size="sm"
-            variant={viewMode === "canvas" ? "secondary" : "outline"}
-            onClick={() => setViewMode((m) => (m === "list" ? "canvas" : "list"))}
-          >
-            {viewMode === "canvas" ? (
-              <>
-                <List data-icon="inline-start" />
-                {t("列表视图")}
-              </>
-            ) : (
-              <>
-                <LayoutGrid data-icon="inline-start" />
-                {t("画布视图")}
-              </>
-            )}
-          </Button>
-          <Button size="sm" variant="outline" disabled={loading} onClick={() => void loadTasks()}>
-            <RefreshCw data-icon="inline-start" />
-            {t("刷新")}
+            {t("配置 Agent 协作")}
           </Button>
         </div>
-      </div>
+      ) : eligibleMuseCount === 0 ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-status-warning/45 bg-banner-sandbox-bg/30 px-3.5 py-2.5 text-xs">
+          <div className="flex items-center gap-2 text-status-warning">
+            <KeyRound className="size-4 shrink-0" />
+            <span>{t("暂无具备本地读写权限的 Muse 令牌，请在「权限」与「连接」页完成基础授权。")}</span>
+          </div>
+          {onManageTokens ? (
+            <Button size="sm" variant="outline" className="h-7 px-2.5 text-xs" onClick={onManageTokens}>
+              {t("前往连接页")}
+              <ArrowRight data-icon="inline-end" />
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
 
-      {/* 老版本用户提示：开启协作后提醒重新复制接入说明给已有 Muse */}
+      {/* 老版本用户提示：提醒重新复制接入说明给已有 Muse */}
       {showLegacyBriefNotice ? (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/35 px-3.5 py-2.5 text-xs">
           <div className="flex min-w-0 flex-1 items-center gap-2 text-foreground">
@@ -576,107 +553,73 @@ export default function TasksPage({
         </div>
       ) : null}
 
-      {/* 可收起的「本机 Agent 协作（本地 MCP）」接入与设置面板 */}
-      {setupExpanded ? (
-        <LocalMcpCard
-          bridge={bridge}
-          snapshot={snap}
-          confirm={confirm}
-          onManageTokens={onManageTokens}
-        />
-      ) : null}
-
-      {/* 主工作区：列表视图（左侧统一 Sidebar + 右侧详情）或画布视图（有向依赖图 + 侧滑详情） */}
+      {/* 主工作区：列表视图（左树状侧栏 + 右详情卡）或画布视图（全宽画布 + 选中时右侧检视栏） */}
       {viewMode === "canvas" ? (
-        <div className="flex flex-col gap-3">
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-card/70 px-3 py-2 text-xs">
-            <div className="flex flex-wrap items-center gap-1.5">
-              {visibleSpaces.map((space) => {
-                const active = space.space_id === selectedSpaceId;
-                const spaceLabel = space.space_id === "default" ? t("默认空间") : space.name;
-                return (
-                  <Button
-                    key={space.space_id}
-                    size="sm"
-                    variant={active ? "secondary" : "ghost"}
-                    className="h-7 px-2.5 text-xs"
-                    onClick={() => handleSelectSpace(space.space_id)}
-                  >
-                    {spaceLabel}
-                    {space.needs_attention > 0 ? ` (${space.needs_attention})` : ""}
-                  </Button>
-                );
-              })}
-              <Button
-                size="sm"
-                variant="ghost"
-                className="h-7 px-2 text-xs text-muted-foreground"
-                onClick={openCreateSpace}
-              >
-                <Plus data-icon="inline-start" />
-                {t("新建")}
-              </Button>
-            </div>
-            <div className="flex items-center gap-1.5">
-              {(() => {
-                const activeSpace = visibleSpaces.find((s) => s.space_id === selectedSpaceId);
-                return activeSpace ? (
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    className="h-7 px-2 text-xs text-muted-foreground"
-                    onClick={() => openEditSpaceContext(activeSpace)}
-                  >
-                    <BookOpen data-icon="inline-start" />
-                    {t("空间上下文")}
-                  </Button>
-                ) : null;
-              })()}
-              <Button
-                size="sm"
-                variant={listFilter === "archived" ? "secondary" : "ghost"}
-                className="h-7 px-2 text-xs"
-                onClick={() => setListFilter((f) => (f === "active" ? "archived" : "active"))}
-              >
-                {listFilter === "archived"
-                  ? t("返回进行与最近")
-                  : archivedCount > 0
-                    ? t("已归档 ({0})", archivedCount)
-                    : t("已归档")}
-              </Button>
-            </div>
-          </div>
-          <TaskCanvas
-            spaceKey={`${selectedSpaceId}:${listFilter}`}
-            tasks={filteredTasks}
-            selectedTaskId={selectedTaskId}
-            onSelectTask={setSelectedTaskId}
-            inspector={detailNode}
-          />
-        </div>
+        <TaskCanvas
+          spaces={visibleSpaces}
+          selectedSpaceId={selectedSpaceId}
+          onSelectSpace={handleSelectSpace}
+          tasks={canvasTasks}
+          selectedTaskId={selectedTaskId}
+          onSelectTask={setSelectedTaskId}
+          onSwitchToList={() => setViewMode("list")}
+          onRefresh={() => void loadTasks()}
+          refreshing={loading}
+          inspector={canvasInspectorNode}
+        />
       ) : (
-        <div className="grid items-stretch gap-4 lg:grid-cols-[290px_minmax(0,1fr)]">
+        <div className="grid items-stretch gap-4 lg:grid-cols-[276px_minmax(0,1fr)]">
           <TaskSidebar
             spaces={visibleSpaces}
+            allTasks={visibleActiveTasks}
             selectedSpaceId={selectedSpaceId}
+            selectedTaskId={selectedTask?.task_id ?? null}
+            busy={busy}
             onSelectSpace={handleSelectSpace}
+            onSelectTask={handleSelectTaskFromTree}
             onCreateSpace={openCreateSpace}
             onEditSpaceContext={openEditSpaceContext}
+            onArchiveSpace={handleArchiveSpace}
             onDeleteSpace={handleDeleteSpace}
-            listFilter={listFilter}
-            onChangeFilter={setListFilter}
-            filteredTasks={filteredTasks}
-            archivedCount={archivedCount}
-            archivedBytes={archivedBytes}
-            selectedTaskId={selectedTask?.task_id ?? null}
-            onSelectTask={setSelectedTaskId}
-            onPurgeArchived={handlePurgeArchived}
-            setupExpanded={setupExpanded}
-            onExpandSetup={() => setSetupExpanded(true)}
+            onArchiveTask={(task) => handleToggleArchive(task, true)}
+            onOpenMcpModal={() => setMcpModalOpen(true)}
           />
-          {detailNode}
+          <TaskDetail
+            task={selectedTask}
+            mode="list"
+            spaceLabel={currentSpaceLabel}
+            platform={snap.platform}
+            busy={busy}
+            refreshing={loading}
+            replyText={replyText}
+            onReplyTextChange={setReplyText}
+            onApproval={handleApproval}
+            onReply={handleReply}
+            onCancel={handleCancel}
+            onToggleArchive={handleToggleArchive}
+            onOpenTrash={openTrashDialog}
+            onOpenHandoffFolder={handleOpenHandoffFolder}
+            onMergeWorktree={handleMergeWorktree}
+            onDiscardWorktree={handleDiscardWorktree}
+            onSwitchToCanvas={() => {
+              setSelectedTaskId(null);
+              setViewMode("canvas");
+            }}
+            onRefresh={() => void loadTasks()}
+            onOpenMcpModal={() => setMcpModalOpen(true)}
+          />
         </div>
       )}
+
+      {/* 本机 Agent 协作（本地 MCP）弹窗 */}
+      <LocalMcpDialog
+        open={mcpModalOpen}
+        onOpenChange={setMcpModalOpen}
+        bridge={bridge}
+        snapshot={snap}
+        confirm={confirm}
+        onManageTokens={onManageTokens}
+      />
 
       {/* 新建 / 编辑空间与上下文说明弹窗 */}
       <Dialog open={spaceDialog !== null} onOpenChange={(open) => { if (!open) setSpaceDialog(null); }}>
@@ -748,14 +691,12 @@ export default function TasksPage({
         </DialogContent>
       </Dialog>
 
-      {/* 移至系统回收站确认弹窗 */}
+      {/* 移至系统回收站 / 废纸篓确认弹窗 */}
       <Dialog open={trashTarget !== null} onOpenChange={(open) => { if (!open) setTrashTarget(null); }}>
         <DialogContent className="max-w-md rounded-xl">
           <DialogHeader>
-            <DialogTitle>{t("将任务移至系统回收站？")}</DialogTitle>
-            <DialogDescription>
-              {t("任务记录与交接文件会以可读名称移入系统回收站，你可以随时从系统回收站找回；系统审计日志不受影响。")}
-            </DialogDescription>
+            <DialogTitle>{trash.confirmTaskTitle}</DialogTitle>
+            <DialogDescription>{trash.confirmTaskDesc}</DialogDescription>
           </DialogHeader>
           {trashTarget ? (
             <div className="flex flex-col gap-3 text-sm">
@@ -780,7 +721,7 @@ export default function TasksPage({
                   </label>
                   {trashIncludeWorktree && trashTarget.worktree_has_unmerged ? (
                     <div className="rounded-md border border-status-error/45 bg-status-error/10 p-2 text-xs text-status-error">
-                      {t("注意：该隔离副本尚有未合并改动。清理前会自动导出 unmerged-changes.patch 补丁随任务包一起移入系统回收站，以便事后找回。")}
+                      {trash.unmergedPatchNote}
                     </div>
                   ) : null}
                 </div>
@@ -797,7 +738,7 @@ export default function TasksPage({
             </Button>
             <Button variant="danger" disabled={busy} onClick={() => void confirmMoveToTrash()}>
               <Trash2 data-icon="inline-start" />
-              {t("移至系统回收站")}
+              {trash.moveSystem}
             </Button>
           </DialogFooter>
         </DialogContent>

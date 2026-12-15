@@ -246,7 +246,7 @@ impl AgentTaskRuntime {
         let mut st = self.state.lock().unwrap();
         self.expire_stale_approvals_locked(&mut st);
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let spaces = st
+        let spaces: Vec<TaskSpaceSummary> = st
             .spaces
             .iter()
             .map(|space| {
@@ -297,7 +297,51 @@ impl AgentTaskRuntime {
             .collect();
         pending_approvals.sort_by(|a, b| a.created_at.cmp(&b.created_at));
 
-        let active_count = st.tasks.values().filter(|t| t.status.is_active()).count();
+        let archived_space_ids: std::collections::HashSet<&str> = st
+            .spaces
+            .iter()
+            .filter(|s| s.archived)
+            .map(|s| s.space_id.as_str())
+            .collect();
+        let archived_spaces_count = archived_space_ids.len();
+        let mut archived_tasks_count = 0usize;
+        let mut archived_bytes = 0u64;
+        for task in st.tasks.values() {
+            if task.archived || archived_space_ids.contains(task.space_id.as_str()) {
+                archived_tasks_count += 1;
+                let wt_dir = task
+                    .managed_worktree
+                    .as_ref()
+                    .filter(|w| !w.cleaned)
+                    .map(|w| w.worktree_dir.as_path());
+                let usage = self.store.compute_task_disk_usage(&task.task_id, wt_dir);
+                archived_bytes = archived_bytes.saturating_add(usage.total_bytes);
+            }
+        }
+
+        let active_count = st
+            .tasks
+            .values()
+            .filter(|t| {
+                !t.archived
+                    && !archived_space_ids.contains(t.space_id.as_str())
+                    && t.status.is_active()
+            })
+            .count();
+        let queued_count = st
+            .tasks
+            .values()
+            .filter(|t| {
+                !t.archived
+                    && !archived_space_ids.contains(t.space_id.as_str())
+                    && t.status == AgentTaskStatus::Queued
+            })
+            .count();
+        let needs_attention_count = spaces
+            .iter()
+            .filter(|s| !s.space.archived)
+            .map(|s| s.needs_attention)
+            .sum();
         let mcp_endpoint = st
             .mcp_port
             .filter(|_| st.mcp_running)
@@ -314,7 +358,41 @@ impl AgentTaskRuntime {
             spaces,
             pending_approvals,
             active_count,
+            queued_count,
+            needs_attention_count,
+            archived_spaces_count,
+            archived_tasks_count,
+            archived_bytes,
         }
+    }
+
+    pub fn attention_counts(&self) -> (usize, usize) {
+        let mut st = self.state.lock().unwrap();
+        self.expire_stale_approvals_locked(&mut st);
+        if !st.enabled {
+            return (0, 0);
+        }
+        let mut queued = 0usize;
+        let mut needs_attention = 0usize;
+        for task in st.tasks.values() {
+            if task.archived {
+                continue;
+            }
+            if task.status == AgentTaskStatus::Queued {
+                queued += 1;
+            }
+            if matches!(
+                task.status,
+                AgentTaskStatus::AwaitingApproval
+                    | AgentTaskStatus::AwaitingPlanReview
+                    | AgentTaskStatus::NeedsInput
+                    | AgentTaskStatus::AwaitingReview
+                    | AgentTaskStatus::EscalatedToUser
+            ) {
+                needs_attention += 1;
+            }
+        }
+        (queued, needs_attention)
     }
 
     pub fn pending_approvals(&self) -> Vec<TaskApprovalView> {
@@ -1020,7 +1098,7 @@ impl AgentTaskRuntime {
 
     // ---------- Local MCP Worker Operations ----------
 
-    /// 列出对本地 MCP 可见的任务（严格排除未审批的 `AwaitingApproval` 任务）。
+    /// 列出对本地 MCP 可见的任务（严格排除未审批的 `AwaitingApproval`、已归档及已归档空间内的任务）。
     pub fn list_tasks_for_mcp(
         &self,
         space_id: Option<&str>,
@@ -1028,9 +1106,16 @@ impl AgentTaskRuntime {
     ) -> Vec<McpTaskSummary> {
         let mut st = self.state.lock().unwrap();
         self.expire_stale_approvals_locked(&mut st);
+        let archived_spaces: std::collections::HashSet<&str> = st
+            .spaces
+            .iter()
+            .filter(|s| s.archived)
+            .map(|s| s.space_id.as_str())
+            .collect();
         let mut list: Vec<McpTaskSummary> = st
             .tasks
             .values()
+            .filter(|t| !t.archived && !archived_spaces.contains(t.space_id.as_str()))
             .filter(|t| t.status.visible_to_mcp())
             .filter(|t| space_id.is_none_or(|s| t.space_id == s))
             .filter(|t| match status_filter {
@@ -1075,7 +1160,18 @@ impl AgentTaskRuntime {
         let (source_cwd, requested_mode, require_plan) = {
             let mut st = self.state.lock().unwrap();
             self.expire_stale_approvals_locked(&mut st);
+            let archived_spaces: std::collections::HashSet<String> = st
+                .spaces
+                .iter()
+                .filter(|s| s.archived)
+                .map(|s| s.space_id.clone())
+                .collect();
             let record = st.tasks.get_mut(task_id).ok_or(TaskError::NotFound)?;
+            if record.archived || archived_spaces.contains(&record.space_id) {
+                return Err(TaskError::Conflict(
+                    "archived task cannot be claimed".to_owned(),
+                ));
+            }
             if record.status != AgentTaskStatus::Queued {
                 return Err(TaskError::Conflict(format!(
                     "task cannot be claimed in status {:?}",
@@ -1656,13 +1752,55 @@ impl AgentTaskRuntime {
     ) -> Result<TaskDetailView, TaskError> {
         let mut st = self.state.lock().unwrap();
         self.expire_stale_approvals_locked(&mut st);
-        let record = st.tasks.get_mut(task_id).ok_or(TaskError::NotFound)?;
-        if archived && !record.status.is_terminal() {
-            return Err(TaskError::Conflict(
-                "only finished or cancelled tasks can be archived".to_owned(),
-            ));
-        }
         let now = now_iso();
+        let space_id = {
+            let record = st.tasks.get(task_id).ok_or(TaskError::NotFound)?;
+            if archived
+                && !record.status.is_terminal()
+                && !matches!(
+                    record.status,
+                    AgentTaskStatus::AwaitingApproval | AgentTaskStatus::Queued
+                )
+            {
+                return Err(TaskError::Conflict(
+                    "only finished, cancelled, or unclaimed tasks can be archived".to_owned(),
+                ));
+            }
+            record.space_id.clone()
+        };
+
+        // Restoring a single task from an archived space auto-restores its parent space
+        // while keeping sibling space-archived tasks archived so only the chosen task returns.
+        if !archived {
+            let space_was_archived = st
+                .spaces
+                .iter()
+                .find(|s| s.space_id == space_id)
+                .is_some_and(|s| s.archived);
+            if space_was_archived {
+                if let Some(space) = st.spaces.iter_mut().find(|s| s.space_id == space_id) {
+                    space.archived = false;
+                    space.updated_at = now.clone();
+                }
+                let sibling_ids: Vec<String> = st
+                    .tasks
+                    .values()
+                    .filter(|t| t.space_id == space_id && t.task_id != task_id && !t.archived)
+                    .map(|t| t.task_id.clone())
+                    .collect();
+                for sid in sibling_ids {
+                    if let Some(sib) = st.tasks.get_mut(&sid) {
+                        sib.archived = true;
+                        sib.archived_at = Some(now.clone());
+                        sib.updated_at = now.clone();
+                        let _ = self.store.save_task_meta(sib);
+                    }
+                }
+                let _ = self.store.save_spaces(&st.spaces);
+            }
+        }
+
+        let record = st.tasks.get_mut(task_id).ok_or(TaskError::NotFound)?;
         record.archived = archived;
         record.archived_at = archived.then(|| now.clone());
         record.updated_at = now;
@@ -1679,6 +1817,52 @@ impl AgentTaskRuntime {
         Ok(view)
     }
 
+    pub fn set_space_archived(
+        &self,
+        space_id: &str,
+        archived: bool,
+    ) -> Result<TaskSpace, TaskError> {
+        if space_id == DEFAULT_SPACE_ID {
+            return Err(TaskError::Conflict(
+                "default task space cannot be archived".to_owned(),
+            ));
+        }
+        let mut st = self.state.lock().unwrap();
+        self.expire_stale_approvals_locked(&mut st);
+        if !st.spaces.iter().any(|s| s.space_id == space_id) {
+            return Err(TaskError::NotFound);
+        }
+        if archived
+            && st.tasks.values().any(|t| {
+                t.space_id == space_id
+                    && !t.archived
+                    && !t.status.is_terminal()
+                    && !matches!(
+                        t.status,
+                        AgentTaskStatus::AwaitingApproval | AgentTaskStatus::Queued
+                    )
+            })
+        {
+            return Err(TaskError::Conflict(
+                "space still contains active tasks; finish or cancel them first".to_owned(),
+            ));
+        }
+        let now = now_iso();
+        let updated = {
+            let space = st
+                .spaces
+                .iter_mut()
+                .find(|s| s.space_id == space_id)
+                .ok_or(TaskError::NotFound)?;
+            space.archived = archived;
+            space.updated_at = now;
+            space.clone()
+        };
+        let _ = self.store.save_spaces(&st.spaces);
+        self.bump_locked(&mut st);
+        Ok(updated)
+    }
+
     /// 将已结束的任务目录（含 `handoff/` 交接文件）移入系统回收站；
     /// 若为托管隔离副本（`managed_worktree`）且允许清理，清理前自动导出未合并改动补丁 `unmerged-changes.patch` 一并送入系统回收站，
     /// 绝不触碰用户原目录（`inplace`）或外部编排器工作区（`external_worktree`）。
@@ -1692,7 +1876,17 @@ impl AgentTaskRuntime {
             let mut st = self.state.lock().unwrap();
             self.expire_stale_approvals_locked(&mut st);
             let record = st.tasks.get(task_id).ok_or(TaskError::NotFound)?;
-            if !record.status.is_terminal() {
+            let space_archived = st
+                .spaces
+                .iter()
+                .find(|s| s.space_id == record.space_id)
+                .is_some_and(|s| s.archived);
+            let can_delete_unclaimed = (record.archived || space_archived)
+                && matches!(
+                    record.status,
+                    AgentTaskStatus::AwaitingApproval | AgentTaskStatus::Queued
+                );
+            if !record.status.is_terminal() && !can_delete_unclaimed {
                 return Err(TaskError::Conflict(
                     "cancel the active task before deleting it".to_owned(),
                 ));
@@ -1759,9 +1953,22 @@ impl AgentTaskRuntime {
     ) -> PurgeArchivedOutcome {
         let targets: Vec<String> = {
             let st = self.state.lock().unwrap();
+            let archived_spaces: std::collections::HashSet<&str> = st
+                .spaces
+                .iter()
+                .filter(|s| s.archived)
+                .map(|s| s.space_id.as_str())
+                .collect();
             st.tasks
                 .values()
-                .filter(|t| t.archived && t.status.is_terminal())
+                .filter(|t| t.archived || archived_spaces.contains(t.space_id.as_str()))
+                .filter(|t| {
+                    t.status.is_terminal()
+                        || matches!(
+                            t.status,
+                            AgentTaskStatus::AwaitingApproval | AgentTaskStatus::Queued
+                        )
+                })
                 .filter(|t| space_id.is_none_or(|sid| t.space_id == sid))
                 .map(|t| t.task_id.clone())
                 .collect()
@@ -1782,12 +1989,58 @@ impl AgentTaskRuntime {
                 Err(err) => errors.push(format!("{tid}: {}", err.message())),
             }
         }
+        // Clean up any archived custom spaces that are now completely empty.
+        {
+            let mut st = self.state.lock().unwrap();
+            let before = st.spaces.len();
+            let remaining_space_ids: std::collections::HashSet<String> =
+                st.tasks.values().map(|t| t.space_id.clone()).collect();
+            st.spaces.retain(|s| {
+                if !s.archived || s.space_id == DEFAULT_SPACE_ID {
+                    return true;
+                }
+                if space_id.is_some_and(|sid| s.space_id != sid) {
+                    return true;
+                }
+                remaining_space_ids.contains(&s.space_id)
+            });
+            if st.spaces.len() != before {
+                let _ = self.store.save_spaces(&st.spaces);
+                self.bump_locked(&mut st);
+            }
+        }
         PurgeArchivedOutcome {
             deleted_count,
             skipped_unmerged,
             freed_bytes,
             errors,
         }
+    }
+
+    pub fn delete_archived_space_to_trash(
+        &self,
+        space_id: &str,
+        include_unmerged_worktrees: bool,
+    ) -> Result<PurgeArchivedOutcome, TaskError> {
+        if space_id == DEFAULT_SPACE_ID {
+            return Err(TaskError::Conflict(
+                "default task space cannot be deleted".to_owned(),
+            ));
+        }
+        {
+            let st = self.state.lock().unwrap();
+            let space = st
+                .spaces
+                .iter()
+                .find(|s| s.space_id == space_id)
+                .ok_or(TaskError::NotFound)?;
+            if !space.archived {
+                return Err(TaskError::Conflict(
+                    "archive the space before moving it to trash".to_owned(),
+                ));
+            }
+        }
+        Ok(self.purge_archived_tasks(Some(space_id), include_unmerged_worktrees))
     }
 
     pub fn delete_space(&self, space_id: &str) -> Result<(), TaskError> {
@@ -2340,9 +2593,18 @@ mod tests {
             worker_name: Some("Antigravity".to_owned()),
             worker_session_id: Some("conv-1".to_owned()),
             external_ref: None,
+            identity_verified: true,
+            identity_source: "spoofed".to_owned(),
         };
+        let snap_queued = rt.snapshot();
+        assert_eq!(snap_queued.queued_count, 1);
+        assert_eq!(rt.attention_counts(), (1, 0));
         let claimed = rt.claim_task(&view.task_id, w1, None).unwrap();
         assert_eq!(claimed.status, AgentTaskStatus::Planning);
+        let claimed_detail = rt.get_task_detail(&view.task_id).unwrap();
+        let claimed_worker = claimed_detail.worker.unwrap();
+        assert!(!claimed_worker.identity_verified);
+        assert_eq!(claimed_worker.identity_source, "self_reported");
         assert_eq!(claimed.workspace_mode, WorkspaceMode::ManagedWorktree);
         assert_ne!(PathBuf::from(&claimed.effective_cwd), project_dir);
         assert!(
@@ -2357,6 +2619,8 @@ mod tests {
             worker_name: None,
             worker_session_id: None,
             external_ref: None,
+            identity_verified: false,
+            identity_source: "self_reported".to_owned(),
         };
         assert!(matches!(
             rt.claim_task(&view.task_id, w2, None),
@@ -2568,6 +2832,8 @@ mod tests {
             worker_name: Some("Antigravity".to_owned()),
             worker_session_id: None,
             external_ref: None,
+            identity_verified: false,
+            identity_source: "self_reported".to_owned(),
         };
         let claimed = rt.claim_task(&view.task_id, worker, None).unwrap();
         // Active task cannot be archived or deleted.
@@ -2674,6 +2940,55 @@ mod tests {
         assert!(!restored.archived);
 
         rt.discard_worktree(&view.task_id).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn space_archive_pending_task_archive_and_single_task_restore_work() {
+        let (base, _, rt, principal) = setup_test_env(AgentTaskInboxMode::StrictApproval);
+
+        let custom = rt.create_space("Release", Some("v0.7 context")).unwrap();
+        let mut req1 = sample_req("idem-sp-1", Some(WorkspaceMode::Inplace));
+        req1.space = Some(custom.space_id.clone());
+        let mut req2 = sample_req("idem-sp-2", Some(WorkspaceMode::Inplace));
+        req2.space = Some(custom.space_id.clone());
+
+        let (_, t1) = rt.submit_task(&principal, req1, "127.0.0.1").unwrap();
+        let (_, t2) = rt.submit_task(&principal, req2, "127.0.0.1").unwrap();
+        assert_eq!(t1.status, AgentTaskStatus::AwaitingApproval);
+
+        // Hover-archiving an AwaitingApproval task succeeds and can be undone cleanly.
+        let t1_arch = rt.set_task_archived(&t1.task_id, true).unwrap();
+        assert!(t1_arch.archived);
+        assert_eq!(rt.snapshot().archived_tasks_count, 1);
+        let t1_restored = rt.set_task_archived(&t1.task_id, false).unwrap();
+        assert!(!t1_restored.archived);
+        assert_eq!(rt.snapshot().archived_tasks_count, 0);
+
+        // Archiving default space is rejected.
+        assert!(matches!(
+            rt.set_space_archived(DEFAULT_SPACE_ID, true),
+            Err(TaskError::Conflict(_))
+        ));
+
+        // Archiving custom space hides both tasks from active counts and reports archived stats.
+        let archived_sp = rt.set_space_archived(&custom.space_id, true).unwrap();
+        assert!(archived_sp.archived);
+        let snap = rt.snapshot();
+        assert_eq!(snap.archived_spaces_count, 1);
+        assert_eq!(snap.archived_tasks_count, 2);
+        assert_eq!(snap.active_count, 0);
+
+        // Restoring a single task from an archived space auto-unarchives the space
+        // while keeping sibling space-archived tasks individually archived.
+        let single_restored = rt.set_task_archived(&t1.task_id, false).unwrap();
+        assert!(!single_restored.archived);
+        let snap_after = rt.snapshot();
+        assert_eq!(snap_after.archived_spaces_count, 0);
+        assert_eq!(snap_after.archived_tasks_count, 1);
+        let t2_after = rt.get_task_detail(&t2.task_id).unwrap();
+        assert!(t2_after.archived);
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

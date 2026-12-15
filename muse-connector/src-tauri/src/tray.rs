@@ -117,6 +117,29 @@ fn refresh_inner(app: &AppHandle) {
                 &[&pending],
             ));
         }
+        let (queued_tasks, attention_tasks) = state.agent_tasks().attention_counts();
+        if attention_tasks > 0 {
+            tooltip.push('\n');
+            tooltip.push_str(&crate::profile::msgf_for(
+                language,
+                "协作任务待处理：{} 项",
+                "Collaboration tasks needing attention: {}",
+                "対応待ちの連携タスク：{} 件",
+                "확인 필요한 협업 작업: {}건",
+                &[&attention_tasks],
+            ));
+        }
+        if queued_tasks > 0 {
+            tooltip.push('\n');
+            tooltip.push_str(&crate::profile::msgf_for(
+                language,
+                "等待本机 Agent 接取：{} 项",
+                "Tasks awaiting local Agent claim: {}",
+                "ローカル Agent 受注待ち：{} 件",
+                "로컬 Agent 수락 대기: {}건",
+                &[&queued_tasks],
+            ));
+        }
         if state.has_pending_connection_switch() {
             tooltip.push('\n');
             tooltip.push_str(language.text(

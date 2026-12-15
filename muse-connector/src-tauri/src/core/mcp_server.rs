@@ -373,6 +373,8 @@ fn dispatch_tool(tasks: &AgentTaskRuntime, name: &str, args: Value) -> Result<Va
                     .and_then(Value::as_str)
                     .map(str::to_owned),
                 external_ref: args.get("external_ref").cloned(),
+                identity_verified: false,
+                identity_source: "self_reported".to_owned(),
             };
             let ext_wt = args.get("external_worktree_path").and_then(Value::as_str);
             let payload = tasks

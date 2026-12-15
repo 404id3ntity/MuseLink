@@ -69,6 +69,8 @@ function AppContent({ bridge }: { bridge: BridgeModel }) {
   const [visited, setVisited] = useState(() => new Set<string>());
   const [connectionDirty, setConnectionDirty] = useState(false);
   const pendingTaskApprovals = s?.agent_tasks?.pending_approvals?.length ?? 0;
+  const taskAttentionCount = s?.agent_tasks?.needs_attention_count ?? pendingTaskApprovals;
+  const taskQueuedCount = s?.agent_tasks?.queued_count ?? 0;
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
   const [focusRequest, setFocusRequest] = useState<{ page: string; target: string } | null>(null);
   const [guideOverride, setGuideMode] = useState<"hidden" | "collapsed" | "expanded" | null>(null);
@@ -439,12 +441,17 @@ function AppContent({ bridge }: { bridge: BridgeModel }) {
     <Tabs value={page} onValueChange={navigate} className="min-h-0 flex-1 gap-0 overflow-hidden">
       <nav className="app-shell app-navigation shrink-0" aria-label={t("主导航")}><TabsList className="grid h-10 w-full grid-cols-7">{pages.map(([value, label]) => {
         const showUpdateDot = value === "about" && updater.hasUpdate;
-        const showTaskDot = value === "tasks" && pendingTaskApprovals > 0;
+        const showTaskDot = value === "tasks" && (taskAttentionCount > 0 || taskQueuedCount > 0);
         const isBetaTab = value === "tasks";
         const displayLabel = t(label);
+        const taskHintParts: string[] = [];
+        if (taskAttentionCount > 0) taskHintParts.push(t("{0} 项待处理", taskAttentionCount));
+        if (taskQueuedCount > 0) taskHintParts.push(t("{0} 项等待本机 Agent 接取", taskQueuedCount));
         const tabTitle = showUpdateDot && updater.result?.version
           ? `${displayLabel} · ${t("发现新版本 v{0}", updater.result.version)}`
-          : displayLabel;
+          : value === "tasks" && taskHintParts.length > 0
+            ? `${displayLabel} · ${taskHintParts.join("，")}`
+            : displayLabel;
         return <TabsTrigger key={value} value={value} title={tabTitle} className="min-w-0 overflow-hidden px-1.5 text-center text-xs sm:text-sm">
           <span className="inline-flex min-w-0 items-center justify-center gap-1">
             <span className="truncate">{displayLabel}</span>

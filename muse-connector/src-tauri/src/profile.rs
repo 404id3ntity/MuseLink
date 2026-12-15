@@ -466,7 +466,7 @@ pub struct DesktopState {
     pub device_name: String,
     pub device_name_update: Option<DeviceNameUpdate>,
     pub exec_enabled: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub agent_tasks_enabled: bool,
     #[serde(default)]
     pub agent_task_workspace_mode: crate::core::agent_tasks::WorkspaceMode,
@@ -495,7 +495,7 @@ impl Default for DesktopState {
             device_name: String::new(),
             device_name_update: None,
             exec_enabled: false,
-            agent_tasks_enabled: false,
+            agent_tasks_enabled: true,
             agent_task_workspace_mode: crate::core::agent_tasks::WorkspaceMode::default(),
             agent_task_inbox_mode: crate::core::agent_tokens::AgentTaskInboxMode::default(),
             remote_approval_enabled: false,

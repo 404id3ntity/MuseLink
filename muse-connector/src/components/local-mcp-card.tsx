@@ -4,7 +4,6 @@ import {
   ArrowRight,
   Bot,
   Check,
-  CheckCircle2,
   Clipboard,
   Copy,
   KeyRound,
@@ -17,9 +16,22 @@ import { CopyLabel } from "@/components/copy-label";
 import type { Confirmation } from "@/components/feedback";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
-import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -50,55 +62,81 @@ function buildMcpSnippet(preset: ClientPreset, endpoint: string, token: string):
   return JSON.stringify({ mcpServers: { muselink: serverEntry } }, null, 2);
 }
 
-function presetInstallHint(t: Translate, preset: ClientPreset): string {
+function presetDisplayName(preset: Exclude<ClientPreset, "generic">): string {
   switch (preset) {
     case "claude":
-      return t("可将「协作说明」直接发给 Claude 自动配置，或手动把下方配置添加到 Claude 的 MCP 配置文件后重新加载。");
+      return "Claude";
     case "codex":
-      return t("可将「协作说明」直接发给 Codex 自动配置，或手动把下方配置追加到本机 ~/.codex/config.toml 后重启 Codex。");
+      return "Codex";
     case "antigravity":
-      return t("可将「协作说明」直接发给 Antigravity 自动配置，或在 Antigravity 的 MCP 设置中粘贴下方配置。");
+      return "Antigravity";
     case "cursor":
-      return t("可将「协作说明」直接发给 Cursor 自动配置，或在 Cursor 的 Settings → MCP 中添加下方配置并刷新连接。");
-    case "generic":
-      return t("适用于支持 Streamable HTTP MCP 的任意本地 Agent，可直接发送「协作说明」或手动导入下方配置。");
+      return "Cursor";
   }
+}
+
+function presetInstallHint(t: Translate, preset: ClientPreset): string {
+  if (preset === "generic") {
+    return t("适用于支持 Streamable HTTP MCP 的任意本地 Agent，可直接发送「协作说明」或手动导入下方配置。");
+  }
+  const name = presetDisplayName(preset);
+  return t("可将「协作说明」直接发给 {0} 自动配置，或手动把下方 MCP 配置添加到 {0} 的配置文件。", name);
 }
 
 function presetTargetConfigHint(language: Language, preset: ClientPreset): string {
   if (language === "en") {
     switch (preset) {
-      case "claude": return "your Claude MCP configuration file (or Claude Code HTTP MCP config)";
-      case "codex": return "~/.codex/config.toml";
-      case "antigravity": return "Antigravity's MCP configuration";
-      case "cursor": return "Cursor's MCP configuration (Settings → MCP / mcp.json)";
-      case "generic": return "your local Streamable HTTP MCP client configuration";
+      case "claude":
+        return "your Claude MCP configuration file (or Claude Code HTTP MCP config)";
+      case "codex":
+        return "~/.codex/config.toml";
+      case "antigravity":
+        return "Antigravity's MCP configuration";
+      case "cursor":
+        return "Cursor's MCP configuration (Settings → MCP / mcp.json)";
+      case "generic":
+        return "your local Streamable HTTP MCP client configuration";
     }
   }
   if (language === "ja") {
     switch (preset) {
-      case "claude": return "Claude の MCP 設定ファイル";
-      case "codex": return "~/.codex/config.toml";
-      case "antigravity": return "Antigravity の MCP 設定";
-      case "cursor": return "Cursor の MCP 設定（Settings → MCP / mcp.json）";
-      case "generic": return "Streamable HTTP MCP 対応クライアントの設定";
+      case "claude":
+        return "Claude の MCP 設定ファイル";
+      case "codex":
+        return "~/.codex/config.toml";
+      case "antigravity":
+        return "Antigravity の MCP 設定";
+      case "cursor":
+        return "Cursor の MCP 設定（Settings → MCP / mcp.json）";
+      case "generic":
+        return "Streamable HTTP MCP 対応クライアントの設定";
     }
   }
   if (language === "ko") {
     switch (preset) {
-      case "claude": return "Claude MCP 구성 파일";
-      case "codex": return "~/.codex/config.toml";
-      case "antigravity": return "Antigravity MCP 설정";
-      case "cursor": return "Cursor MCP 설정(Settings → MCP / mcp.json)";
-      case "generic": return "Streamable HTTP MCP 지원 클라이언트 설정";
+      case "claude":
+        return "Claude MCP 구성 파일";
+      case "codex":
+        return "~/.codex/config.toml";
+      case "antigravity":
+        return "Antigravity MCP 설정";
+      case "cursor":
+        return "Cursor MCP 설정(Settings → MCP / mcp.json)";
+      case "generic":
+        return "Streamable HTTP MCP 지원 클라이언트 설정";
     }
   }
   switch (preset) {
-    case "claude": return "Claude 的 MCP 配置文件";
-    case "codex": return "本机 ~/.codex/config.toml";
-    case "antigravity": return "Antigravity 的 MCP 配置文件";
-    case "cursor": return "Cursor 的 MCP 配置（Settings → MCP / mcp.json）";
-    case "generic": return "本地 Streamable HTTP MCP 配置文件";
+    case "claude":
+      return "Claude 的 MCP 配置文件";
+    case "codex":
+      return "本机 ~/.codex/config.toml";
+    case "antigravity":
+      return "Antigravity 的 MCP 配置文件";
+    case "cursor":
+      return "Cursor 的 MCP 配置（Settings → MCP / mcp.json）";
+    case "generic":
+      return "本地 Streamable HTTP MCP 配置文件";
   }
 }
 
@@ -211,12 +249,16 @@ function buildCollaborationBrief(
   ].join("\n");
 }
 
-export default function LocalMcpCard({
+export function LocalMcpDialog({
+  open,
+  onOpenChange,
   bridge,
   snapshot,
   confirm,
   onManageTokens,
 }: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
   bridge: BridgeModel;
   snapshot: Snapshot;
   confirm: (value: Confirmation) => void;
@@ -240,8 +282,7 @@ export default function LocalMcpCard({
   const [copiedKind, setCopiedKind] = useState<"config" | "brief" | null>(null);
 
   useEffect(() => {
-    if (!enabled || !isTauri()) {
-      setMcpConfig(null);
+    if (!open || !enabled || !isTauri()) {
       return;
     }
     let cancelled = false;
@@ -253,7 +294,7 @@ export default function LocalMcpCard({
     return () => {
       cancelled = true;
     };
-  }, [enabled, running, tasksSnap?.mcp_port, tasksSnap?.mcp_token_hint]);
+  }, [open, enabled, running, tasksSnap?.mcp_port, tasksSnap?.mcp_token_hint]);
 
   const toggleEnabled = (next: boolean) => {
     void bridge.run(
@@ -330,225 +371,244 @@ export default function LocalMcpCard({
   };
 
   const previewEndpoint = mcpConfig?.endpoint ?? endpoint;
-  const maskedSnippet = buildMcpSnippet(preset, previewEndpoint, tasksSnap?.mcp_token_hint ?? "mcp_***");
+  const maskedSnippet = buildMcpSnippet(
+    preset,
+    previewEndpoint,
+    tasksSnap?.mcp_token_hint ?? "mcp_***",
+  );
 
   return (
-    <Card id="local-agent-mcp-card">
-      <CardHeader>
-        <div className="flex flex-wrap items-center gap-2">
-          <Bot className="size-4 text-muted-foreground" />
-          <CardTitle>{t("本机 Agent 协作（本地 MCP）")}</CardTitle>
-          <Badge variant={enabled && running ? "secondary" : enabled ? "warning" : "outline"}>
-            {enabled && running ? t("已就绪") : enabled ? t("未监听") : t("未开启")}
-          </Badge>
-        </div>
-        <CardDescription>
-          {t("让 Muse 把任务交给你电脑上的 Claude、Codex、Antigravity、Cursor 等本机 Agent 完成，并把改动结果与交接文件回传给 Muse。仅本机可连，不经过公网。")}
-        </CardDescription>
-        <CardAction>
-          <Switch
-            aria-label={t("开启或关闭本机 Agent 协作（MCP）")}
-            checked={enabled}
-            disabled={busy}
-            onCheckedChange={toggleEnabled}
-          />
-        </CardAction>
-      </CardHeader>
-
-      <CardContent className="flex flex-col gap-4">
-        {/* 3 步日常用法示意图：无论是否开启，3 秒看懂要干嘛 */}
-        <div className="grid gap-2 rounded-lg border bg-muted/25 p-3 text-xs sm:grid-cols-3">
-          <div className="flex items-start gap-2">
-            <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[11px]">1</Badge>
-            <div className="flex flex-col gap-0.5">
-              <span className="font-medium text-foreground">{t("Muse 派发任务")}</span>
-              <span className="text-muted-foreground">{t("在聊天中让 Muse 整理需求并派给本机")}</span>
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="flex max-h-[88vh] max-w-[780px] flex-col gap-0 overflow-hidden rounded-2xl p-0">
+        {/* 顶部标题区：保留本地 MCP 开关以便用户按需关闭 */}
+        <div className="flex items-start justify-between gap-4 border-b px-6 py-5 pr-12">
+          <DialogHeader className="gap-1.5 text-left">
+            <div className="flex flex-wrap items-center gap-2">
+              <Bot className="size-4 text-muted-foreground" />
+              <DialogTitle className="text-base">{t("本机 Agent 协作（MCP）")}</DialogTitle>
+              <Badge variant={enabled && running ? "secondary" : enabled ? "warning" : "outline"}>
+                {enabled && running ? t("已就绪") : enabled ? t("未监听") : t("已关闭")}
+              </Badge>
             </div>
-          </div>
-          <div className="flex items-start gap-2">
-            <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[11px]">2</Badge>
-            <div className="flex flex-col gap-0.5">
-              <span className="font-medium text-foreground">{t("在 MuseLink 确认")}</span>
-              <span className="text-muted-foreground">{t("核对目标目录与验收标准后放行入箱")}</span>
-            </div>
-          </div>
-          <div className="flex items-start gap-2">
-            <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[11px]">3</Badge>
-            <div className="flex flex-col gap-0.5">
-              <span className="font-medium text-foreground">{t("本机 Agent 接单")}</span>
-              <span className="text-muted-foreground">{t("在本机 Agent 中说「接一下 Muse 的任务」")}</span>
-            </div>
+            <DialogDescription className="text-xs leading-relaxed">
+              {t("让 Muse 把任务交给你电脑上的 Claude、Codex、Antigravity、Cursor 等本机 Agent 完成，并把改动结果与交接文件回传给 Muse。仅本机可连，不经过公网。")}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex shrink-0 items-center pt-0.5">
+            <Switch
+              aria-label={t("开启或关闭本机 Agent 协作（MCP）")}
+              checked={enabled}
+              disabled={busy}
+              onCheckedChange={toggleEnabled}
+            />
           </div>
         </div>
 
-        {enabled ? (
-          <>
-            {/* 顶部就绪状态感知条 */}
-            {eligibleMuseCount === 0 ? (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-status-warning/45 bg-banner-sandbox-bg/30 px-3 py-2.5 text-xs">
-                <div className="flex items-center gap-2 text-status-warning">
-                  <KeyRound className="size-4 shrink-0" />
-                  <span>{t("暂无具备本地读写权限的 Muse 令牌，请在「权限」与「连接」页完成基础授权。")}</span>
-                </div>
-                {onManageTokens ? (
-                  <Button size="sm" variant="outline" onClick={onManageTokens}>
-                    {t("前往连接页")}
-                    <ArrowRight data-icon="inline-end" />
-                  </Button>
-                ) : null}
-              </div>
-            ) : (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/30 px-3 py-2 text-xs">
-                <span className="inline-flex items-center gap-1.5 text-foreground">
-                  <CheckCircle2 className="size-4 text-status-success" />
-                  {t("已就绪 · 当前有 {0} 个 Muse 可派发任务", eligibleMuseCount)}
-                </span>
-                {onManageTokens ? (
-                  <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={onManageTokens}>
-                    {t("管理令牌")}
-                  </Button>
-                ) : null}
-              </div>
-            )}
-
-            {/* 核心操作区：选择本机 Agent，主按钮复制完整协作说明，下方常驻带复制图标的配置代码块 */}
-            <div className="flex flex-col gap-3 rounded-lg border p-3.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-sm font-medium text-foreground">{t("接入本机 Agent")}</span>
-                <Tabs value={preset} onValueChange={(v) => setPreset(v as ClientPreset)}>
-                  <TabsList className="h-8">
-                    <TabsTrigger value="claude" className="text-xs">Claude</TabsTrigger>
-                    <TabsTrigger value="codex" className="text-xs">Codex</TabsTrigger>
-                    <TabsTrigger value="antigravity" className="text-xs">Antigravity</TabsTrigger>
-                    <TabsTrigger value="cursor" className="text-xs">Cursor</TabsTrigger>
-                    <TabsTrigger value="generic" className="text-xs">{t("其他工具")}</TabsTrigger>
-                  </TabsList>
-                </Tabs>
-              </div>
-
-              <p className="text-caption text-muted-foreground">{presetInstallHint(t, preset)}</p>
-
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  size="sm"
-                  disabled={busy}
-                  onClick={() => void copyWithFreshConfig("brief")}
-                >
-                  <CopyLabel
-                    copied={copiedKind === "brief"}
-                    icon={<Clipboard className="size-3.5 shrink-0" />}
-                    label={t("复制协作说明")}
-                    copiedLabel={t("已复制")}
-                  />
-                </Button>
-              </div>
-
-              <div className="flex flex-col gap-1.5">
-                <div className="relative">
-                  <pre className="max-h-44 overflow-auto rounded-md border bg-muted/50 p-2.5 pr-10 font-mono text-xs text-muted-foreground">
-                    {maskedSnippet}
-                  </pre>
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <button
-                        type="button"
-                        aria-label={t("复制配置")}
-                        disabled={busy}
-                        onClick={() => void copyWithFreshConfig("config")}
-                        className="absolute top-2 right-2 inline-flex size-6 cursor-pointer items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-50"
-                      >
-                        {copiedKind === "config" ? (
-                          <Check className="size-4 text-status-success" />
-                        ) : (
-                          <Copy className="size-4" />
-                        )}
-                      </button>
-                    </TooltipTrigger>
-                    <TooltipContent>{copiedKind === "config" ? t("已复制") : t("复制配置")}</TooltipContent>
-                  </Tooltip>
-                </div>
-                <p className="text-caption text-muted-foreground">
-                  {t("预览中已隐藏完整密钥，复制时会自动写入完整本地密钥。")}
-                </p>
+        {/* 主体可滚动区 */}
+        <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-6 py-5">
+          {/* 3 步协作流程条 */}
+          <div className="grid gap-3 rounded-lg border bg-muted/25 p-3.5 text-xs sm:grid-cols-3">
+            <div className="flex items-start gap-2">
+              <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[11px]">1</Badge>
+              <div className="flex flex-col gap-0.5">
+                <span className="font-medium text-foreground">{t("Muse 派发任务")}</span>
+                <span className="text-muted-foreground">{t("在聊天中让 Muse 整理需求并派给本机")}</span>
               </div>
             </div>
-
-            {/* 任务确认方式与代码改动工作区设置 */}
-            <div className="flex flex-col gap-3.5">
-              <Field className="gap-1.5">
-                <div className="flex flex-col justify-between gap-2 sm:flex-row sm:items-center">
-                  <div className="flex flex-col gap-0.5">
-                    <FieldLabel htmlFor="agent-task-inbox-mode">{t("任务确认方式")}</FieldLabel>
-                    <FieldDescription>
-                      {t("控制 Muse 派发的新任务是否先经本机确认；设为直接进入后，所有具备读写权限的 Muse 均可免入箱确认直接派单。")}
-                    </FieldDescription>
-                  </div>
-                  <Select
-                    value={inboxMode}
-                    disabled={busy}
-                    onValueChange={(v) => changeInboxMode(v as AgentTaskInboxMode)}
-                  >
-                    <SelectTrigger id="agent-task-inbox-mode" className="w-full sm:w-64">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectGroup>
-                        <SelectItem value="strict_approval">{t("先确认再进入任务箱（推荐）")}</SelectItem>
-                        <SelectItem value="notify_direct">{t("直接进入任务箱并提醒")}</SelectItem>
-                      </SelectGroup>
-                    </SelectContent>
-                  </Select>
-                </div>
-              </Field>
-
-              <Field className="gap-1.5">
-                <div className="flex flex-col justify-between gap-2 sm:flex-row sm:items-center">
-                  <div className="flex flex-col gap-0.5">
-                    <FieldLabel htmlFor="agent-task-workspace-mode">{t("代码改动工作区")}</FieldLabel>
-                    <FieldDescription>
-                      {t("在 Git 项目中建议启用独立副本，验收后再合并，避免影响你正在改的代码；非 Git 目录自动在原目录执行。")}
-                    </FieldDescription>
-                  </div>
-                  <Select
-                    value={defaultMode}
-                    disabled={busy}
-                    onValueChange={(v) => changeWorkspaceMode(v as WorkspaceMode)}
-                  >
-                    <SelectTrigger id="agent-task-workspace-mode" className="w-full sm:w-64">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectGroup>
-                        <SelectItem value="managed_worktree">{t("在独立副本中修改（推荐）")}</SelectItem>
-                        <SelectItem value="inplace">{t("直接修改原目录")}</SelectItem>
-                        <SelectItem value="external_worktree">{t("由接入的工具自行管理")}</SelectItem>
-                      </SelectGroup>
-                    </SelectContent>
-                  </Select>
-                </div>
-              </Field>
+            <div className="flex items-start gap-2">
+              <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[11px]">2</Badge>
+              <div className="flex flex-col gap-0.5">
+                <span className="font-medium text-foreground">{t("在 MuseLink 确认")}</span>
+                <span className="text-muted-foreground">{t("核对目标目录与验收标准后同意接收")}</span>
+              </div>
             </div>
+            <div className="flex items-start gap-2">
+              <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[11px]">3</Badge>
+              <div className="flex flex-col gap-0.5">
+                <span className="font-medium text-foreground">{t("本机 Agent 接单")}</span>
+                <span className="text-muted-foreground">{t("在本机 Agent 中说「接一下 Muse 的任务」")}</span>
+              </div>
+            </div>
+          </div>
 
-            <Separator />
+          {enabled ? (
+            <>
+              {eligibleMuseCount === 0 ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-status-warning/45 bg-banner-sandbox-bg/30 px-3.5 py-2.5 text-xs">
+                  <div className="flex items-center gap-2 text-status-warning">
+                    <KeyRound className="size-4 shrink-0" />
+                    <span>{t("暂无具备本地读写权限的 Muse 令牌，请在「权限」与「连接」页完成基础授权。")}</span>
+                  </div>
+                  {onManageTokens ? (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        onOpenChange(false);
+                        onManageTokens();
+                      }}
+                    >
+                      {t("前往连接页")}
+                      <ArrowRight data-icon="inline-end" />
+                    </Button>
+                  ) : null}
+                </div>
+              ) : null}
 
-            {/* 底部轻量连接与密钥信息行 */}
-            <div className="flex flex-wrap items-center justify-between gap-2 text-caption text-muted-foreground">
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                <span className="inline-flex items-center gap-1">
+              {/* 接入本机 Agent 卡片 */}
+              <div className="flex flex-col gap-3 rounded-xl border p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-sm font-medium text-foreground">{t("接入本机 Agent")}</span>
+                  <Tabs value={preset} onValueChange={(v) => setPreset(v as ClientPreset)}>
+                    <TabsList className="h-8">
+                      <TabsTrigger value="claude" className="text-xs">Claude</TabsTrigger>
+                      <TabsTrigger value="codex" className="text-xs">Codex</TabsTrigger>
+                      <TabsTrigger value="antigravity" className="text-xs">Antigravity</TabsTrigger>
+                      <TabsTrigger value="cursor" className="text-xs">Cursor</TabsTrigger>
+                      <TabsTrigger value="generic" className="text-xs">{t("其他")}</TabsTrigger>
+                    </TabsList>
+                  </Tabs>
+                </div>
+
+                <p className="text-caption text-muted-foreground">{presetInstallHint(t, preset)}</p>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    size="sm"
+                    disabled={busy}
+                    onClick={() => void copyWithFreshConfig("brief")}
+                  >
+                    <CopyLabel
+                      copied={copiedKind === "brief"}
+                      icon={<Clipboard className="size-3.5 shrink-0" />}
+                      label={t("复制协作说明")}
+                      copiedLabel={t("已复制")}
+                    />
+                  </Button>
+                </div>
+
+                <div className="flex flex-col gap-1.5">
+                  <div className="relative">
+                    <pre className="max-h-44 overflow-auto rounded-lg border bg-muted/50 p-3 pr-10 font-mono text-xs text-muted-foreground">
+                      {maskedSnippet}
+                    </pre>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <button
+                          type="button"
+                          aria-label={t("复制配置")}
+                          disabled={busy}
+                          onClick={() => void copyWithFreshConfig("config")}
+                          className="absolute top-2.5 right-2.5 inline-flex size-6 cursor-pointer items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-50"
+                        >
+                          {copiedKind === "config" ? (
+                            <Check className="size-4 text-status-success" />
+                          ) : (
+                            <Copy className="size-4" />
+                          )}
+                        </button>
+                      </TooltipTrigger>
+                      <TooltipContent>
+                        {copiedKind === "config" ? t("已复制") : t("复制配置")}
+                      </TooltipContent>
+                    </Tooltip>
+                  </div>
+                  <p className="text-caption text-muted-foreground">
+                    {t("预览中已隐藏完整密钥，复制时会自动填入完整本地密钥。")}
+                  </p>
+                </div>
+              </div>
+
+              {/* 任务确认方式与代码改动工作区设置 */}
+              <div className="flex flex-col gap-3.5">
+                <Field className="gap-1.5">
+                  <div className="flex flex-col justify-between gap-2 sm:flex-row sm:items-center">
+                    <div className="flex flex-col gap-0.5">
+                      <FieldLabel htmlFor="agent-task-inbox-mode">{t("任务确认方式")}</FieldLabel>
+                      <FieldDescription>
+                        {t("控制 Muse 派发的新任务是否先经本机确认；设为直接接收后，任务将直接进入待接取队列并提醒。")}
+                      </FieldDescription>
+                    </div>
+                    <Select
+                      value={inboxMode}
+                      disabled={busy}
+                      onValueChange={(v) => changeInboxMode(v as AgentTaskInboxMode)}
+                    >
+                      <SelectTrigger id="agent-task-inbox-mode" className="w-full sm:w-44">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectGroup>
+                          <SelectItem value="strict_approval">{t("手动确认")}</SelectItem>
+                          <SelectItem value="notify_direct">{t("直接接收")}</SelectItem>
+                        </SelectGroup>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </Field>
+
+                <Field className="gap-1.5">
+                  <div className="flex flex-col justify-between gap-2 sm:flex-row sm:items-center">
+                    <div className="flex flex-col gap-0.5">
+                      <FieldLabel htmlFor="agent-task-workspace-mode">{t("代码改动工作区")}</FieldLabel>
+                      <FieldDescription>
+                        {t("在 Git 项目中建议启用独立副本，验收后再合并，避免影响你正在改的代码；非 Git 目录自动在原目录执行。")}
+                      </FieldDescription>
+                    </div>
+                    <Select
+                      value={defaultMode}
+                      disabled={busy}
+                      onValueChange={(v) => changeWorkspaceMode(v as WorkspaceMode)}
+                    >
+                      <SelectTrigger id="agent-task-workspace-mode" className="w-full sm:w-44">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectGroup>
+                          <SelectItem value="managed_worktree">{t("独立副本")}</SelectItem>
+                          <SelectItem value="inplace">{t("原目录修改")}</SelectItem>
+                          <SelectItem value="external_worktree">{t("外部工具管理")}</SelectItem>
+                        </SelectGroup>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </Field>
+              </div>
+
+              <Separator />
+
+              {/* 底部极简安全边界行（不冗余回显本机地址与密钥） */}
+              <div className="flex flex-wrap items-center justify-between gap-2 text-caption text-muted-foreground">
+                <span className="inline-flex items-center gap-1.5">
                   <ShieldCheck className="size-3.5" />
                   {t("仅本机可访问")}
                 </span>
-                <code className="font-mono">{previewEndpoint}</code>
-                <code className="font-mono">{tasksSnap?.mcp_token_hint ?? "mcp_…"}</code>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="h-7 px-2 text-xs"
+                  disabled={busy}
+                  onClick={rotateToken}
+                >
+                  <RefreshCw data-icon="inline-start" />
+                  {t("重置密钥")}
+                </Button>
               </div>
-              <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" disabled={busy} onClick={rotateToken}>
-                <RefreshCw data-icon="inline-start" />
-                {t("重置密钥")}
+            </>
+          ) : (
+            <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed bg-muted/20 px-6 py-8 text-center">
+              <p className="max-w-md text-xs text-muted-foreground">
+                {t("本机 Agent 协作服务当前已关闭，本地 MCP 端口未监听。重新开启后即可承接 Muse 派发的任务。")}
+              </p>
+              <Button size="sm" disabled={busy} onClick={() => toggleEnabled(true)}>
+                {t("开启本机 Agent 协作")}
               </Button>
             </div>
-          </>
-        ) : null}
-      </CardContent>
-    </Card>
+          )}
+        </div>
+      </DialogContent>
+    </Dialog>
   );
 }
+
+export default LocalMcpDialog;

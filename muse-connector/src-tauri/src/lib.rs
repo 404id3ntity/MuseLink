@@ -533,6 +533,32 @@ async fn delete_task_space(
         .map_err(|_| "failed to delete task space".to_owned())?
 }
 #[tauri::command]
+async fn set_task_space_archived(
+    space_id: String,
+    archived: bool,
+    state: tauri::State<'_, Services>,
+) -> Result<core::agent_tasks::TaskSpace, String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        controller.set_task_space_archived(&space_id, archived)
+    })
+    .await
+    .map_err(|_| "failed to update task space archive state".to_owned())?
+}
+#[tauri::command]
+async fn delete_archived_space_to_trash(
+    space_id: String,
+    include_unmerged_worktrees: bool,
+    state: tauri::State<'_, Services>,
+) -> Result<core::agent_tasks::PurgeArchivedOutcome, String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        controller.delete_archived_space_to_trash(&space_id, include_unmerged_worktrees)
+    })
+    .await
+    .map_err(|_| "failed to move archived space to trash".to_owned())?
+}
+#[tauri::command]
 async fn open_task_handoff_folder(
     app: tauri::AppHandle,
     task_id: String,
@@ -2859,6 +2885,7 @@ pub fn run() {
                             let _ = window.emit("bridge-snapshot", snap);
                             let _ = window.emit("agent-tasks-changed", *rx.borrow());
                         }
+                        tray::refresh(&task_handle);
                     }
                 });
                 let notify_handle = app.handle().clone();
@@ -2934,6 +2961,8 @@ pub fn run() {
             delete_agent_task_to_trash,
             purge_archived_agent_tasks,
             delete_task_space,
+            set_task_space_archived,
+            delete_archived_space_to_trash,
             open_task_handoff_folder,
             set_legacy_api_enabled,
             resolve_exec_approval,
