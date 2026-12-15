@@ -2823,6 +2823,23 @@ impl ServiceController {
             .ok_or_else(|| "task not found".to_owned())
     }
 
+    pub fn requeue_agent_task(
+        &self,
+        task_id: &str,
+        reason: Option<&str>,
+    ) -> Result<TaskDetailView, String> {
+        self.reply_agent_task(
+            task_id,
+            AgentTaskReplyRequest {
+                action: crate::core::agent_tasks::model::AgentTaskReplyAction::Requeue,
+                message: reason.map(str::to_owned),
+                failed_criteria: Vec::new(),
+            },
+        )?;
+        self.get_agent_task(task_id)
+            .ok_or_else(|| "task not found".to_owned())
+    }
+
     pub fn unblock_agent_task(&self, task_id: &str) -> Result<TaskDetailView, String> {
         let detail = self
             .agent_tasks

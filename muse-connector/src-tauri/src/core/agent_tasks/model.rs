@@ -29,6 +29,7 @@ pub const DEFAULT_MAX_REVISIONS: u32 = 3;
 pub const MAX_ALLOWED_REVISIONS: u32 = 5;
 pub const DEFAULT_APPROVAL_TTL_SECS: u64 = 600;
 pub const DEFAULT_MAX_ACTIVE_TASKS: usize = 8;
+pub const DEFAULT_MAX_INBOX_HANDOFFS: usize = 32;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TaskSpace {
@@ -661,7 +662,53 @@ pub struct UpstreamTaskContext {
     pub diff_stat: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PreviousAttempt {
+    pub worker: Option<WorkerIdentity>,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_summary: Option<String>,
+    pub released_by: String,
+    pub released_at: String,
+    #[serde(default)]
+    pub changed_files: Vec<String>,
+    #[serde(default)]
+    pub diff_stat: String,
+    #[serde(default)]
+    pub worktree_preserved: bool,
+}
+
 impl TaskRecord {
+    pub fn visible_to_muse(&self) -> bool {
+        self.direction != TaskDirection::AgentToMuse
+            || (self.status != AgentTaskStatus::AwaitingApproval && self.approved_by.is_some())
+    }
+
+    pub(super) fn visible_for(&self, token: &str) -> bool {
+        self.token_id == token && self.visible_to_muse()
+    }
+
+    pub fn needs_attention(&self) -> bool {
+        self.status.needs_attention() || (self.host_restarted_stale && self.status.is_active())
+    }
+
+    pub(super) fn expires_at_ms(&self) -> Option<i64> {
+        match self.status {
+            AgentTaskStatus::AwaitingApproval => self.approval_expires_at_ms,
+            AgentTaskStatus::Claimed | AgentTaskStatus::Planning | AgentTaskStatus::Running => {
+                let activity = chrono::DateTime::parse_from_rfc3339(&self.updated_at)
+                    .ok()?
+                    .timestamp_millis();
+                activity.checked_add(
+                    i64::try_from(self.spec.timeout_sec)
+                        .ok()?
+                        .checked_mul(1000)?,
+                )
+            }
+            _ => None,
+        }
+    }
+
     pub fn effective_from(&self) -> TaskEndpointKind {
         self.from.clone().unwrap_or_else(|| TaskEndpoint::Muse {
             token_id: self.token_id.clone(),
@@ -677,6 +724,10 @@ impl TaskRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_attempt: Option<PreviousAttempt>,
+    #[serde(default)]
+    pub host_restarted_stale: bool,
     #[serde(skip)]
     pub(super) pending_events: Vec<TaskEvent>,
     #[serde(default)]
@@ -738,6 +789,7 @@ pub struct TaskRecord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentTaskReplyAction {
+    Requeue,
     Comment,
     Answer,
     ApprovePlan,
@@ -765,6 +817,9 @@ pub struct TaskApprovalHint {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskApprovalView {
+    pub direction: TaskDirection,
+    pub from: TaskEndpoint,
+    pub to: TaskEndpoint,
     pub task_id: String,
     pub space_id: String,
     pub title: String,
@@ -784,6 +839,10 @@ pub struct TaskApprovalView {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentTaskStatusView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_attempt: Option<PreviousAttempt>,
+    #[serde(default)]
+    pub host_restarted_stale: bool,
     pub direction: TaskDirection,
     pub from: TaskEndpoint,
     pub to: TaskEndpoint,
@@ -819,6 +878,10 @@ pub struct AgentTaskStatusView {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskDetailView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_attempt: Option<PreviousAttempt>,
+    #[serde(default)]
+    pub host_restarted_stale: bool,
     pub direction: TaskDirection,
     pub from: TaskEndpoint,
     pub to: TaskEndpoint,

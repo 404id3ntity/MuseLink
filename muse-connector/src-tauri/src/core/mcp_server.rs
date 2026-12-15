@@ -375,6 +375,27 @@ fn dispatch_tool(tasks: &AgentTaskRuntime, name: &str, args: Value) -> Result<Va
             let req = serde_json::from_value(args).map_err(|_| "invalid handoff request")?;
             tasks.handoff_to_muse(req).map_err(map_task_err)
         }
+        "muselink_release_task" => {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Release {
+                task_id: String,
+                worker_id: String,
+                reason: String,
+                progress_summary: Option<String>,
+            }
+            let input: Release =
+                serde_json::from_value(args).map_err(|_| "invalid release request")?;
+            let view = tasks
+                .release_claim(
+                    input.task_id.trim(),
+                    input.worker_id.trim(),
+                    &input.reason,
+                    input.progress_summary.as_deref(),
+                )
+                .map_err(map_task_err)?;
+            Ok(json!(view))
+        }
         "muselink_post_update" => {
             use super::agent_tasks::model::TaskMessageKind;
             let kind = match args.get("kind").map(Value::as_str) {
@@ -552,6 +573,15 @@ fn json_resp(status: StatusCode, body: Value) -> Response {
 
 fn tool_definitions() -> Value {
     json!([
+        {
+            "name":"muselink_release_task",
+            "description":"Return your claim to the queue and preserve the managed worktree for the next worker. Stop editing before releasing.",
+            "inputSchema":{"type":"object","additionalProperties":false,"required":["task_id","worker_id","reason"],"properties":{
+                "task_id":{"type":"string"},"worker_id":{"type":"string"},
+                "reason":{"type":"string","minLength":1,"maxLength":300},
+                "progress_summary":{"type":"string","maxLength":4000}
+            }}
+        },
         {
             "name":"muselink_get_task","description":"Read an approved, unarchived task including messages and reviews.",
             "inputSchema":{"type":"object","required":["task_id"],"properties":{"task_id":{"type":"string"}}}
@@ -845,6 +875,10 @@ mod tests {
         let defs = tool_definitions();
         let schemas = defs.as_array().unwrap();
         for (name, required) in [
+            (
+                "muselink_release_task",
+                json!(["task_id", "worker_id", "reason"]),
+            ),
             ("muselink_get_task", json!(["task_id"])),
             (
                 "muselink_post_update",

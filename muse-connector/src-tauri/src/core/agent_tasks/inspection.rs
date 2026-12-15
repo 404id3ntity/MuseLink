@@ -29,18 +29,24 @@ struct AgentTaskListItem<'a> {
     event_seq: u64,
     last_change_seq: u64,
     needs_attention: bool,
+    host_restarted_stale: bool,
     available_actions: Vec<&'static str>,
     pending_question: Option<&'a ClarificationQuestion>,
     latest_message: Option<&'a TaskMessage>,
     handoff_files_count: usize,
-    depends_on: &'a [String],
+    depends_on: Vec<&'a str>,
     updated_at: &'a str,
     created_at: &'a str,
 }
 
 impl TaskRecord {
-    fn list_item(&self) -> AgentTaskListItem<'_> {
+    fn list_item(&self, st: &RuntimeState) -> AgentTaskListItem<'_> {
+        let mut available_actions = self.status.available_actions();
+        if self.host_restarted_stale && self.status.is_active() {
+            available_actions.push("requeue");
+        }
         AgentTaskListItem {
+            host_restarted_stale: self.host_restarted_stale,
             task_id: &self.task_id,
             space_id: &self.space_id,
             title: &self.spec.title,
@@ -52,8 +58,8 @@ impl TaskRecord {
             max_revisions: self.spec.max_revisions,
             event_seq: self.event_seq,
             last_change_seq: self.last_change_seq,
-            needs_attention: self.status.needs_attention(),
-            available_actions: self.status.available_actions(),
+            needs_attention: self.needs_attention(),
+            available_actions,
             pending_question: self
                 .clarifications
                 .iter()
@@ -64,14 +70,28 @@ impl TaskRecord {
                 .latest_result
                 .as_ref()
                 .map_or(0, |r| r.handoff_files.len()),
-            depends_on: &self.spec.depends_on,
+            // A downstream handoff can be approved before its parent.
+            depends_on: self
+                .spec
+                .depends_on
+                .iter()
+                .filter(|id| {
+                    st.tasks
+                        .get(*id)
+                        .is_some_and(|t| t.visible_for(&self.token_id))
+                })
+                .map(String::as_str)
+                .collect(),
             updated_at: &self.updated_at,
             created_at: &self.created_at,
         }
     }
 
-    fn feed_item(&self) -> Value {
-        let mut item = json!(self.list_item());
+    fn feed_item(&self, st: &RuntimeState) -> Value {
+        let mut item = json!(self.list_item(st));
+        if let Some(previous) = &self.previous_attempt {
+            item["previous_attempt"] = json!(previous);
+        }
         let result = self.latest_result.as_ref();
         item["plan_summary"] = json!(
             self.plan
@@ -109,12 +129,12 @@ impl AgentTaskRuntime {
             let (mut total,mut active,mut attention,mut ack)=(0,0,0,0);
             for t in st.tasks.values().filter(|t|t.space_id==space.space_id){
                 any=true;
-                if t.token_id!=token{continue;}
+                if !t.visible_for(token){continue;}
                 own=true;
                 if t.archived {continue;}
                 total+=1;
                 active+=usize::from(t.status.is_active());
-                attention+=usize::from(t.status.needs_attention());
+                attention+=usize::from(t.needs_attention());
                 ack+=usize::from(t.status==AgentTaskStatus::AwaitingMuseAck);
             }
             if space.space_id!=DEFAULT_SPACE_ID && !own && (space.archived || any){return None;}
@@ -142,32 +162,39 @@ impl AgentTaskRuntime {
             if !st.enabled {
                 return Err(TaskError::Disabled);
             }
-            let mut matches: Vec<_> = st
-                .tasks
-                .values()
-                .filter(|t| {
-                    t.token_id == token
-                        && q.space_id.as_ref().is_none_or(|id| *id == t.space_id)
-                        && ((!feed && q.include_archived)
-                            || (!t.archived
-                                && !st
-                                    .spaces
-                                    .iter()
-                                    .any(|s| s.space_id == t.space_id && s.archived)))
-                        && (!q.needs_attention || t.status.needs_attention())
-                        && if feed {
-                            q.since_seq == 0 || t.last_change_seq > q.since_seq
-                        } else {
-                            q.status.is_none_or(|s| s == t.status)
-                                && q.direction.is_none_or(|d| d == t.direction)
-                        }
-                })
-                .collect();
-            let attention = matches
-                .iter()
-                .filter(|t| t.status.needs_attention())
-                .count();
             let cursor = st.change_seq;
+            let reset = feed && q.since_seq > cursor;
+            let mut attention = 0usize;
+            let mut matches = Vec::new();
+            for t in st.tasks.values() {
+                if !t.visible_for(token)
+                    || q.space_id.as_ref().is_some_and(|id| *id != t.space_id)
+                    || ((feed || !q.include_archived)
+                        && (t.archived
+                            || st
+                                .spaces
+                                .iter()
+                                .any(|s| s.space_id == t.space_id && s.archived)))
+                {
+                    continue;
+                }
+                if !feed
+                    && (q.status.is_some_and(|s| s != t.status)
+                        || q.direction.is_some_and(|d| d != t.direction))
+                {
+                    continue;
+                }
+                // Count the whole visible inbox, including unchanged outstanding work.
+                let needs_attention = t.needs_attention();
+                attention += usize::from(needs_attention);
+                if q.needs_attention && !needs_attention {
+                    continue;
+                }
+                if feed && !reset && q.since_seq != 0 && t.last_change_seq <= q.since_seq {
+                    continue;
+                }
+                matches.push(t);
+            }
             if !feed {
                 matches.sort_unstable_by_key(|t| {
                     std::cmp::Reverse((&t.updated_at, t.last_change_seq))
@@ -176,16 +203,23 @@ impl AgentTaskRuntime {
                 let items: Vec<_> = matches
                     .into_iter()
                     .take(limit)
-                    .map(TaskRecord::list_item)
+                    .map(|t| t.list_item(&st))
                     .collect();
                 return Ok(
                     json!({"cursor":cursor,"total":total,"needs_attention_count":attention,"tasks":items}),
                 );
             }
-            if !matches.is_empty() || Instant::now() >= deadline {
+            if reset || !matches.is_empty() || Instant::now() >= deadline {
                 matches.sort_unstable_by_key(|t| t.last_change_seq);
-                let items: Vec<_> = matches.iter().take(limit).map(|t| t.feed_item()).collect();
+                let items: Vec<_> = matches
+                    .iter()
+                    .take(limit)
+                    .map(|t| t.feed_item(&st))
+                    .collect();
                 let mut response = json!({"cursor":cursor,"has_updates":!items.is_empty(),"needs_attention_count":attention,"items":items});
+                if reset {
+                    response["cursor_reset"] = json!(true);
+                }
                 // A truncated snapshot still reports the global cursor. Resume at the last delivered item first.
                 if matches.len() > limit {
                     response["next_since_seq"] = json!(matches[limit - 1].last_change_seq);

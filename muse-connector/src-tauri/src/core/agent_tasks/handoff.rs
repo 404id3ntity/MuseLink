@@ -182,8 +182,14 @@ impl AgentTaskRuntime {
             if !st.enabled {
                 return Err(TaskError::Disabled);
             }
-            if st.tasks.values().filter(|t| t.status.is_active()).count() >= st.max_active_tasks {
-                return Err(TaskError::Busy("too many active agent tasks".into()));
+            if st
+                .tasks
+                .values()
+                .filter(|t| t.direction == TaskDirection::AgentToMuse && t.status.is_active())
+                .count()
+                >= st.max_inbox_handoffs
+            {
+                return Err(TaskError::Busy("too many pending Muse handoffs; acknowledge or archive existing handoffs first".into()));
             }
             st.validate_dependencies(&id, &target.token_id, &spec.depends_on)?;
             if spec.parent_task_id.as_ref().is_some_and(|p| {
@@ -211,7 +217,12 @@ impl AgentTaskRuntime {
             {
                 if t.token_id != target.token_id
                     || t.direction != TaskDirection::AgentToMuse
-                    || !st.mcp_visible(t)
+                    || !(st.mcp_visible(t)
+                        || (t.status == AgentTaskStatus::AwaitingApproval
+                            && !t.archived
+                            && t.worker
+                                .as_ref()
+                                .is_some_and(|w| w.worker_id == worker.worker_id)))
                 {
                     return Err(TaskError::Conflict("idempotency key already used".into()));
                 }
@@ -229,7 +240,13 @@ impl AgentTaskRuntime {
         let mut st = self.current_state();
         validate(&st)?;
         let direction = TaskDirection::AgentToMuse;
-        let (status, terminal_reason) = st.gate(&spec.depends_on, direction, &target.token_id);
+        let direct = st.inbox_mode == AgentTaskInboxMode::NotifyDirect;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let (status, terminal_reason) = if direct {
+            st.gate(&spec.depends_on, direction, &target.token_id)
+        } else {
+            (AgentTaskStatus::AwaitingApproval, None)
+        };
         let space_id = self.resolve_or_create_space_locked(&mut st, &spec);
         let now = now_iso();
         let result = TaskResult {
@@ -252,6 +269,8 @@ impl AgentTaskRuntime {
         };
         let actor = format!("worker:{}", worker.worker_id);
         let mut task = TaskRecord {
+            previous_attempt: None,
+            host_restarted_stale: false,
             task_id: id.clone(),
             space_id,
             token_id: target.token_id.clone(),
@@ -279,8 +298,9 @@ impl AgentTaskRuntime {
             event_seq: 0,
             dependency_override: false,
             pending_events: vec![],
-            approval_expires_at_ms: None,
-            approved_by: None,
+            approval_expires_at_ms: (!direct)
+                .then_some(now_ms + DEFAULT_APPROVAL_TTL_SECS as i64 * 1000),
+            approved_by: direct.then(|| "inbox:notify_direct".into()),
             plan: None,
             clarifications: vec![],
             revisions: vec![],
@@ -291,7 +311,13 @@ impl AgentTaskRuntime {
             created_at: now.clone(),
             updated_at: now.clone(),
         };
-        self.push_event(&mut task, "handoff_created", &actor, Some(status), None);
+        self.push_event(
+            &mut task,
+            "handoff_created",
+            &actor,
+            Some(status),
+            (!direct).then(|| "awaiting local or remote approval before delivery to Muse".into()),
+        );
         self.record_initial_block(&mut task);
         if let Some(key) = key {
             st.idempotency.insert(
@@ -303,9 +329,17 @@ impl AgentTaskRuntime {
             );
             st.pending.index = true;
         }
+        let approval = (!direct).then(|| approval_view_of(&task, now_ms));
         let receipt = self.handoff_receipt(&task);
         st.tasks.insert(id, task);
         self.finish(st)?;
+        drop(_access);
+        drop(_serial);
+        if let Some(view) = approval
+            && let Some(cb) = self.on_approval_created.get()
+        {
+            cb(&view);
+        }
         Ok(receipt)
     }
 }

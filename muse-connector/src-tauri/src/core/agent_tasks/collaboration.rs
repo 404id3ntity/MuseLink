@@ -7,9 +7,7 @@ impl RuntimeState {
     pub(super) fn mcp_visible(&self, t: &TaskRecord) -> bool {
         !t.archived
             && t.status.visible_to_mcp()
-            && (t.direction == TaskDirection::AgentToMuse
-                || t.approved_by.is_some()
-                || t.status != Cancelled)
+            && (t.approved_by.is_some() || t.status != Cancelled)
             && !self
                 .spaces
                 .iter()
@@ -70,7 +68,13 @@ impl RuntimeState {
                 _ => {
                     return (
                         BlockedByDependency,
-                        Some(format!("upstream dependency {id} failed or unavailable")),
+                        Some(
+                            if self.tasks.get(id).is_some_and(|t| t.visible_for(token)) {
+                                format!("upstream dependency {id} failed or unavailable")
+                            } else {
+                                "upstream dependency failed or unavailable".into()
+                            },
+                        ),
                     );
                 }
             }
@@ -91,6 +95,17 @@ impl AgentTaskRuntime {
     pub(super) fn recover_dependencies(&self) {
         let mut st = self.state.lock().unwrap();
         let mut changed = false;
+        for t in st
+            .tasks
+            .values_mut()
+            .filter(|t| matches!(t.status, Planning | Running) && !t.host_restarted_stale)
+        {
+            t.host_restarted_stale = true;
+            t.updated_at = now_iso();
+            self.push_event(t,"host_restarted_while_active","system:recovery",Some(t.status),
+                Some("host or MuseLink restarted while task was active; worker session may be disconnected".into()));
+            changed = true;
+        }
         let ids: Vec<_> = st
             .tasks
             .values()
@@ -243,6 +258,106 @@ impl AgentTaskRuntime {
         Ok(())
     }
 
+    pub fn release_claim(
+        &self,
+        id: &str,
+        worker_id: &str,
+        reason: &str,
+        progress: Option<&str>,
+    ) -> Result<AgentTaskStatusView, TaskError> {
+        self.release_to_queue(
+            id,
+            self.current_state(),
+            Some(worker_id),
+            &format!("worker:{worker_id}"),
+            reason,
+            progress,
+        )
+    }
+
+    pub(super) fn release_to_queue(
+        &self,
+        id: &str,
+        st: MutexGuard<'_, RuntimeState>,
+        worker_id: Option<&str>,
+        actor: &str,
+        reason: &str,
+        progress: Option<&str>,
+    ) -> Result<AgentTaskStatusView, TaskError> {
+        // Capture the owner's exact version before leaving the mutex for Git.
+        let (version, cwd, mode, baseline, scope, excluded, worktree) = {
+            let t = st.tasks.get(id).ok_or(TaskError::NotFound)?;
+            if let Some(w) = worker_id {
+                ensure_worker_owner(t, w)?;
+            }
+            let executing = matches!(
+                t.status,
+                Planning | AwaitingPlanReview | Running | NeedsInput | AwaitingReview
+            );
+            if t.direction == TaskDirection::AgentToMuse
+                || !(executing || (worker_id.is_none() && t.status == Claimed))
+            {
+                return Err(TaskError::Conflict("task has no releasable claim".into()));
+            }
+            (
+                t.last_change_seq,
+                t.effective_cwd.clone(),
+                t.workspace_mode,
+                st.baselines.get(id).cloned().unwrap_or_default(),
+                t.spec.scope_paths.clone(),
+                t.spec.out_of_scope.clone(),
+                t.managed_worktree
+                    .as_ref()
+                    .filter(|w| !w.cleaned)
+                    .map(|w| w.worktree_dir.clone()),
+            )
+        };
+        drop(st);
+        if reason.chars().count() > 300 || progress.is_some_and(|s| s.chars().count() > 4000) {
+            return Err(TaskError::Invalid(
+                "reason exceeds 300 characters or progress_summary exceeds 4000 characters".into(),
+            ));
+        }
+        let reason = sanitize_single_line(reason, 300);
+        if reason.is_empty() {
+            return Err(TaskError::Invalid("reason is required".into()));
+        }
+        let progress_summary = progress
+            .map(|s| sanitize_multiline(s, 4000))
+            .filter(|s| !s.is_empty());
+        let worktree_preserved = worktree.is_some_and(|p| p.is_dir());
+        let evidence = git_ops::collect_git_evidence(&cwd, mode, &baseline, &scope, &excluded);
+        let mut st = self.current_state();
+        let t = st.tasks.get_mut(id).ok_or(TaskError::NotFound)?;
+        if t.last_change_seq != version {
+            return Err(TaskError::Conflict(
+                "claim changed while collecting progress; retry".into(),
+            ));
+        }
+        let now = now_iso();
+        t.previous_attempt = Some(PreviousAttempt {
+            worker: t.worker.take(),
+            reason: reason.clone(),
+            progress_summary,
+            released_by: actor.into(),
+            released_at: now.clone(),
+            changed_files: evidence.task_changed_files,
+            diff_stat: evidence.diff_stat,
+            worktree_preserved,
+        });
+        t.to = Some(TaskEndpoint::agent(None));
+        t.host_restarted_stale = false;
+        t.status = Queued;
+        t.updated_at = now;
+        let event = if worker_id.is_some() {
+            "claim_released"
+        } else {
+            "claim_requeued"
+        };
+        self.push_event(t, event, actor, Some(Queued), Some(reason));
+        self.finish_view(st, id)
+    }
+
     pub fn post_worker_update(
         &self,
         task_id: &str,
@@ -276,6 +391,7 @@ impl AgentTaskRuntime {
             kind,
             sanitize_multiline(message, 4000),
         )?;
+        record.host_restarted_stale = false;
         self.finish_view(st, task_id)
     }
 
@@ -301,7 +417,7 @@ impl AgentTaskRuntime {
         let t = st
             .tasks
             .get_mut(id)
-            .filter(|t| t.token_id == token)
+            .filter(|t| t.visible_for(token))
             .ok_or(TaskError::NotFound)?;
         if t.status == MuseAcked {
             return Ok(status_view_of(t, chrono::Utc::now().timestamp_millis()));

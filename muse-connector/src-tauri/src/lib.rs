@@ -388,6 +388,19 @@ async fn post_agent_task_message(
     .map_err(|_| "failed to post task message".to_owned())?
 }
 #[tauri::command]
+async fn requeue_agent_task(
+    task_id: String,
+    reason: Option<String>,
+    state: tauri::State<'_, Services>,
+) -> Result<core::agent_tasks::TaskDetailView, String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        controller.requeue_agent_task(&task_id, reason.as_deref())
+    })
+    .await
+    .map_err(|_| "failed to requeue task".to_owned())?
+}
+#[tauri::command]
 async fn unblock_agent_task(
     task_id: String,
     state: tauri::State<'_, Services>,
@@ -2972,6 +2985,7 @@ pub fn run() {
             decide_agent_task_approval,
             reply_agent_task,
             post_agent_task_message,
+            requeue_agent_task,
             unblock_agent_task,
             cancel_agent_task,
             create_task_space,
