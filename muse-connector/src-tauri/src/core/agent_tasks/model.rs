@@ -49,6 +49,10 @@ pub struct TaskSpace {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentTaskStatus {
+    WaitingDependencies,
+    BlockedByDependency,
+    AwaitingMuseAck,
+    MuseAcked,
     AwaitingApproval,
     Queued,
     Claimed,
@@ -71,6 +75,7 @@ impl AgentTaskStatus {
         matches!(
             self,
             Self::Completed
+                | Self::MuseAcked
                 | Self::Failed
                 | Self::TimedOut
                 | Self::Cancelled
@@ -82,6 +87,31 @@ impl AgentTaskStatus {
 
     pub fn is_active(self) -> bool {
         !self.is_terminal()
+    }
+
+    pub fn needs_attention(self) -> bool {
+        matches!(
+            self,
+            Self::AwaitingApproval
+                | Self::AwaitingPlanReview
+                | Self::NeedsInput
+                | Self::AwaitingReview
+                | Self::EscalatedToUser
+                | Self::BlockedByDependency
+                | Self::AwaitingMuseAck
+        )
+    }
+
+    pub fn available_actions(self) -> Vec<&'static str> {
+        match self {
+            Self::AwaitingApproval => vec!["cancel"],
+            Self::AwaitingPlanReview => vec!["approve_plan", "reject_plan", "comment", "cancel"],
+            Self::NeedsInput => vec!["answer", "comment", "cancel"],
+            Self::AwaitingReview => vec!["accept", "request_revision", "comment"],
+            Self::AwaitingMuseAck => vec!["ack"],
+            _ if self.is_active() => vec!["comment", "cancel"],
+            _ => vec![],
+        }
     }
 
     pub fn visible_to_mcp(self) -> bool {
@@ -231,15 +261,7 @@ impl AgentTaskSubmitRequest {
             let clean = s.trim().to_owned();
             (!clean.is_empty() && clean.len() <= 64).then_some(clean)
         });
-        let depends_on = self
-            .depends_on
-            .into_iter()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty() && s.len() <= 64)
-            .take(16)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
+        let depends_on = clean_dependencies(self.depends_on)?;
         let timeout_sec = self
             .timeout_sec
             .unwrap_or(DEFAULT_TIMEOUT_SEC)
@@ -555,7 +577,126 @@ pub struct ManagedWorktreeState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TaskEndpoint {
+    Muse {
+        token_id: String,
+        label: String,
+    },
+    Agent {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worker_kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worker_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+    User {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+}
+
+pub type TaskEndpointKind = TaskEndpoint;
+
+impl TaskEndpoint {
+    pub(super) fn agent(worker: Option<&WorkerIdentity>) -> Self {
+        Self::Agent {
+            worker_kind: worker.map(|w| w.worker_kind.clone()),
+            worker_id: worker.map(|w| w.worker_id.clone()),
+            label: worker.and_then(|w| w.worker_name.clone()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskDirection {
+    #[default]
+    MuseToAgent,
+    AgentToMuse,
+    AgentToAgent,
+    UserToAgent,
+    UserToMuse,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageSenderRole {
+    Muse,
+    Agent,
+    User,
+    System,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskMessageKind {
+    Note,
+    Steer,
+    Progress,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskMessage {
+    pub id: String,
+    pub seq: u64,
+    pub sender_role: MessageSenderRole,
+    pub sender_label: String,
+    pub kind: TaskMessageKind,
+    pub body: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpstreamTaskContext {
+    pub task_id: String,
+    pub title: String,
+    pub status: AgentTaskStatus,
+    pub summary: Option<String>,
+    pub handoff_dir: String,
+    pub handoff_files: Vec<HandoffFileEntry>,
+    pub worktree_branch: Option<String>,
+    pub head_commit: Option<String>,
+    pub diff_stat: String,
+}
+
+impl TaskRecord {
+    pub fn effective_from(&self) -> TaskEndpointKind {
+        self.from.clone().unwrap_or_else(|| TaskEndpoint::Muse {
+            token_id: self.token_id.clone(),
+            label: self.token_label.clone(),
+        })
+    }
+    pub fn effective_to(&self) -> TaskEndpoint {
+        self.to
+            .clone()
+            .unwrap_or_else(|| TaskEndpoint::agent(self.worker.as_ref()))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskRecord {
+    #[serde(skip)]
+    pub(super) pending_events: Vec<TaskEvent>,
+    #[serde(default)]
+    pub(super) dependency_override: bool,
+    #[serde(default)]
+    pub direction: TaskDirection,
+    #[serde(default)]
+    pub from: Option<TaskEndpoint>,
+    #[serde(default)]
+    pub to: Option<TaskEndpoint>,
+    #[serde(default)]
+    pub messages: Vec<TaskMessage>,
+    #[serde(default)]
+    pub last_change_seq: u64,
+    #[serde(default)]
+    pub muse_ack_note: Option<String>,
+    #[serde(default)]
+    pub muse_acked_at: Option<String>,
+    #[serde(default)]
+    pub inherited_from_task_id: Option<String>,
     pub task_id: String,
     pub space_id: String,
     pub token_id: String,
@@ -597,6 +738,7 @@ pub struct TaskRecord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentTaskReplyAction {
+    Comment,
     Answer,
     ApprovePlan,
     RejectPlan,
@@ -642,6 +784,14 @@ pub struct TaskApprovalView {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentTaskStatusView {
+    pub direction: TaskDirection,
+    pub from: TaskEndpoint,
+    pub to: TaskEndpoint,
+    pub messages: Vec<TaskMessage>,
+    pub last_change_seq: u64,
+    pub muse_ack_note: Option<String>,
+    pub muse_acked_at: Option<String>,
+    pub inherited_from_task_id: Option<String>,
     pub task_id: String,
     pub space_id: String,
     pub status: AgentTaskStatus,
@@ -669,6 +819,14 @@ pub struct AgentTaskStatusView {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskDetailView {
+    pub direction: TaskDirection,
+    pub from: TaskEndpoint,
+    pub to: TaskEndpoint,
+    pub messages: Vec<TaskMessage>,
+    pub last_change_seq: u64,
+    pub muse_ack_note: Option<String>,
+    pub muse_acked_at: Option<String>,
+    pub inherited_from_task_id: Option<String>,
     pub task_id: String,
     pub space_id: String,
     pub token_id: String,
@@ -786,7 +944,23 @@ fn clean_list(
     Ok(cleaned)
 }
 
-fn clean_relative_paths(
+pub(super) fn clean_dependencies(ids: Vec<String>) -> Result<Vec<String>, String> {
+    if ids.len() > 16
+        || ids
+            .iter()
+            .any(|id| id.trim().is_empty() || id.len() > 64 || id.chars().any(char::is_control))
+    {
+        return Err("invalid depends_on (maximum 16 task IDs)".into());
+    }
+    Ok(ids
+        .into_iter()
+        .map(|id| id.trim().to_owned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect())
+}
+
+pub(super) fn clean_relative_paths(
     items: Vec<String>,
     max_items: usize,
     field: &str,

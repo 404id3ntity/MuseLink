@@ -2806,6 +2806,32 @@ impl ServiceController {
         Ok(view)
     }
 
+    pub fn post_agent_task_message(
+        &self,
+        task_id: &str,
+        message: &str,
+    ) -> Result<TaskDetailView, String> {
+        self.reply_agent_task(
+            task_id,
+            AgentTaskReplyRequest {
+                action: crate::core::agent_tasks::model::AgentTaskReplyAction::Comment,
+                message: Some(message.into()),
+                failed_criteria: Vec::new(),
+            },
+        )?;
+        self.get_agent_task(task_id)
+            .ok_or_else(|| "task not found".to_owned())
+    }
+
+    pub fn unblock_agent_task(&self, task_id: &str) -> Result<TaskDetailView, String> {
+        let detail = self
+            .agent_tasks
+            .unblock_task(task_id, "desktop:local")
+            .map_err(|e| e.message().to_owned())?;
+        self.status.send_modify(|_| {});
+        Ok(detail)
+    }
+
     pub fn cancel_agent_task(
         &self,
         task_id: &str,

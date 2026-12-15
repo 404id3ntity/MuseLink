@@ -30,7 +30,8 @@ pub const DEFAULT_MCP_PORT: u16 = 18796;
 pub const DEV_MCP_PORT: u16 = 18797;
 pub const LOCAL_MCP_TOKEN_PREFIX: &str = "mcp_";
 const LOCAL_MCP_TOKEN_FILE: &str = "local-mcp-token";
-const MAX_MCP_BODY_BYTES: usize = 256 * 1024;
+// Allow eight 64 KiB text artifacts, including JSON escape expansion.
+const MAX_MCP_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 
 #[derive(Clone)]
@@ -243,6 +244,16 @@ async fn handle_mcp_post(State(state): State<LocalMcpState>, req: Request) -> Re
         );
     };
 
+    // Keep the original cap for all other tools.
+    if bytes.len() > 256 * 1024
+        && !(payload["method"] == "tools/call"
+            && payload["params"]["name"] == "muselink_handoff_to_muse")
+    {
+        return json_resp(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            jsonrpc_error(Value::Null, -32600, "request body too large"),
+        );
+    }
     let id = payload.get("id").cloned();
     let method = payload
         .get("method")
@@ -305,10 +316,11 @@ async fn handle_mcp_post(State(state): State<LocalMcpState>, req: Request) -> Re
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             let tasks = state.tasks.clone();
-            let call_res =
-                tokio::task::spawn_blocking(move || dispatch_tool(&tasks, &tool_name, args))
-                    .await
-                    .unwrap_or_else(|_| Err("internal worker thread failure".to_owned()));
+            let call_res = tauri::async_runtime::spawn_blocking(move || {
+                dispatch_tool(&tasks, &tool_name, args)
+            })
+            .await
+            .unwrap_or_else(|_| Err("internal worker thread failure".to_owned()));
             match call_res {
                 Ok(value) => {
                     let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into());
@@ -350,6 +362,37 @@ fn dispatch_tool(tasks: &AgentTaskRuntime, name: &str, args: Value) -> Result<Va
         return Err("MuseLink Agent Tasks are currently disabled.".to_owned());
     }
     match name {
+        "muselink_get_task" => Ok(json!(
+            tasks
+                .get_task_for_mcp(req_str(&args, "task_id")?)
+                .map_err(map_task_err)?
+        )),
+        "muselink_list_muses" => {
+            let muses = tasks.list_muses();
+            Ok(json!({"count":muses.len(),"muses":muses}))
+        }
+        "muselink_handoff_to_muse" => {
+            let req = serde_json::from_value(args).map_err(|_| "invalid handoff request")?;
+            tasks.handoff_to_muse(req).map_err(map_task_err)
+        }
+        "muselink_post_update" => {
+            use super::agent_tasks::model::TaskMessageKind;
+            let kind = match args.get("kind").map(Value::as_str) {
+                None | Some(Some("progress")) => TaskMessageKind::Progress,
+                Some(Some("note")) => TaskMessageKind::Note,
+                _ => return Err("kind must be progress or note".into()),
+            };
+            Ok(json!(
+                tasks
+                    .post_worker_update(
+                        req_str(&args, "task_id")?,
+                        req_str(&args, "worker_id")?,
+                        req_str(&args, "message")?,
+                        kind
+                    )
+                    .map_err(map_task_err)?
+            ))
+        }
         "muselink_list_tasks" => {
             let space_id = args.get("space_id").and_then(Value::as_str);
             let status_filter = args
@@ -509,6 +552,30 @@ fn json_resp(status: StatusCode, body: Value) -> Response {
 
 fn tool_definitions() -> Value {
     json!([
+        {
+            "name":"muselink_get_task","description":"Read an approved, unarchived task including messages and reviews.",
+            "inputSchema":{"type":"object","required":["task_id"],"properties":{"task_id":{"type":"string"}}}
+        },
+        {
+            "name":"muselink_post_update","description":"Send progress or a note without changing the task state.",
+            "inputSchema":{"type":"object","required":["task_id","worker_id","message"],"properties":{
+                "task_id":{"type":"string"},"worker_id":{"type":"string"},"message":{"type":"string","maxLength":4000},
+                "kind":{"type":"string","enum":["progress","note"],"default":"progress"}}}
+        },
+        {
+            "name":"muselink_list_muses","description":"List eligible Muse recipients without credentials.",
+            "inputSchema":{"type":"object","properties":{}}
+        },
+        {
+            "name":"muselink_handoff_to_muse","description":"Send a summary and up to eight text artifacts to a Muse for acknowledgement. Specify target_token_id unless exactly one recipient is eligible.",
+            "inputSchema":{"type":"object","required":["worker_kind","worker_id","title","summary"],"properties":{
+                "worker_kind":{"type":"string"},"worker_id":{"type":"string"},"worker_name":{"type":"string"},
+                "target_token_id":{"type":"string"},"title":{"type":"string","maxLength":120},"summary":{"type":"string","description":"Up to 16 KiB"},
+                "space":{"type":"string"},"parent_task_id":{"type":"string"},"depends_on":{"type":"array","maxItems":16,"items":{"type":"string"}},
+                "idempotency_key":{"type":"string"},"artifacts":{"type":"array","maxItems":8,"items":{"type":"object","required":["rel_path","content"],
+                    "properties":{"rel_path":{"type":"string"},"content":{"type":"string","description":"Up to 64 KiB of text"}}}}
+            }}
+        },
         {
             "name": "muselink_list_tasks",
             "description": "List approved Muse tasks waiting in the local MuseLink inbox or currently active. Unapproved tasks are never visible.",
@@ -771,5 +838,34 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collaboration_tool_contracts_are_discoverable() {
+        let defs = tool_definitions();
+        let schemas = defs.as_array().unwrap();
+        for (name, required) in [
+            ("muselink_get_task", json!(["task_id"])),
+            (
+                "muselink_post_update",
+                json!(["task_id", "worker_id", "message"]),
+            ),
+            (
+                "muselink_handoff_to_muse",
+                json!(["worker_kind", "worker_id", "title", "summary"]),
+            ),
+            ("muselink_list_muses", Value::Null),
+        ] {
+            let tool = schemas.iter().find(|t| t["name"] == name).unwrap();
+            assert_eq!(tool["inputSchema"]["required"], required);
+        }
+        let update = schemas
+            .iter()
+            .find(|t| t["name"] == "muselink_post_update")
+            .unwrap();
+        assert_eq!(
+            update["inputSchema"]["properties"]["kind"]["enum"],
+            json!(["progress", "note"])
+        );
     }
 }

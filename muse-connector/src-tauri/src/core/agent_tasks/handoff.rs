@@ -1,0 +1,311 @@
+//! Local MCP to Muse. Never serialize the underlying token view.
+use super::super::model::{self, GitEvidence, TaskSpec};
+use super::*;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+#[derive(Serialize)]
+pub struct MuseTarget {
+    token_id: String,
+    label: String,
+    note: String,
+    last_used_at: Option<String>,
+    eligible: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Artifact {
+    rel_path: String,
+    content: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandoffRequest {
+    worker_kind: String,
+    worker_id: String,
+    worker_name: Option<String>,
+    target_token_id: Option<String>,
+    title: String,
+    summary: String,
+    space: Option<String>,
+    parent_task_id: Option<String>,
+    #[serde(default)]
+    depends_on: Vec<String>,
+    #[serde(default)]
+    artifacts: Vec<Artifact>,
+    idempotency_key: Option<String>,
+}
+
+fn clean_artifacts(artifacts: Vec<Artifact>) -> Result<Vec<(String, String)>, TaskError> {
+    if artifacts.len() > 8 {
+        return Err(TaskError::Invalid("at most 8 artifacts".into()));
+    }
+    let mut files: Vec<(String, String)> = Vec::new();
+    for item in artifacts {
+        let path = item.rel_path.replace('\\', "/");
+        if path.trim() != path
+            || path
+                .split('/')
+                .any(|p| p.is_empty() || p.ends_with([' ', '.']))
+            || path.chars().any(char::is_control)
+            || item.content.len() > 64 * 1024
+            || item.content.contains('\0')
+        {
+            return Err(TaskError::Invalid(
+                "invalid artifact path or text (64 KiB maximum)".into(),
+            ));
+        }
+        let path = model::clean_relative_paths(vec![path], 1, "artifacts")
+            .map_err(TaskError::Invalid)?
+            .pop()
+            .ok_or_else(|| TaskError::Invalid("empty artifact path".into()))?;
+        let lower = path.to_lowercase();
+        if files.iter().any(|(p, _)| {
+            let prev = p.to_lowercase();
+            prev == lower
+                || prev.starts_with(&format!("{lower}/"))
+                || lower.starts_with(&format!("{prev}/"))
+        }) {
+            return Err(TaskError::Invalid("conflicting artifact paths".into()));
+        }
+        files.push((path, item.content));
+    }
+    Ok(files)
+}
+
+impl AgentTaskRuntime {
+    pub fn list_muses(&self) -> Vec<MuseTarget> {
+        self.access
+            .agent_token_views(false)
+            .into_iter()
+            .filter(|v| v.enabled && v.effective_agent_tasks)
+            .map(|v| MuseTarget {
+                label: crate::core::agent_tokens::format_token_label(
+                    v.muse_name.as_deref(),
+                    &v.note,
+                    &v.id,
+                ),
+                token_id: v.id,
+                note: v.note,
+                last_used_at: v.last_used_at,
+                eligible: true,
+            })
+            .collect()
+    }
+
+    fn handoff_receipt(&self, t: &TaskRecord) -> Value {
+        json!({"task_id":t.task_id,"space_id":t.space_id,"status":t.status,
+            "target_token_id":t.token_id,"target_label":t.token_label,
+            "handoff_dir":self.store.handoff_dir(&t.task_id),
+            "handoff_files":t.latest_result.as_ref().map(|r|&r.handoff_files),"created_at":t.created_at})
+    }
+
+    pub fn handoff_to_muse(&self, req: HandoffRequest) -> Result<Value, TaskError> {
+        let mut worker = WorkerIdentity {
+            worker_kind: req.worker_kind,
+            worker_id: req.worker_id,
+            worker_name: req.worker_name,
+            worker_session_id: None,
+            external_ref: None,
+            identity_verified: false,
+            identity_source: "self_reported".into(),
+        };
+        worker.validate().map_err(TaskError::Invalid)?;
+        let title = sanitize_single_line(&req.title, model::MAX_TITLE_CHARS);
+        let summary = sanitize_multiline(&req.summary, MAX_SUMMARY_BYTES);
+        if title.is_empty()
+            || req.title.chars().count() > model::MAX_TITLE_CHARS
+            || summary.is_empty()
+            || req.summary.len() > MAX_SUMMARY_BYTES
+        {
+            return Err(TaskError::Invalid(
+                "title (1..120 characters) and summary (1..16 KiB) required".into(),
+            ));
+        }
+        let files = clean_artifacts(req.artifacts)?;
+        let deps = model::clean_dependencies(req.depends_on).map_err(TaskError::Invalid)?;
+        let key = req
+            .idempotency_key
+            .map(|key| {
+                if key.trim().is_empty()
+                    || key.len() > model::MAX_IDEMPOTENCY_KEY_CHARS
+                    || key.chars().any(char::is_control)
+                {
+                    return Err(TaskError::Invalid("invalid idempotency_key".into()));
+                }
+                // Escape separators so worker:key pairs cannot collide.
+                let escape = |s: &str| s.replace('%', "%25").replace(':', "%3A");
+                Ok(format!(
+                    "handoff:{}:{}",
+                    escape(&worker.worker_id),
+                    escape(key.trim())
+                ))
+            })
+            .transpose()?;
+        let _serial = self.handoff_writer.lock().unwrap();
+        let _access = self.access.legacy_requests.read().unwrap();
+        let targets = self.list_muses();
+        let target = match req.target_token_id {
+            Some(id) => targets.iter().find(|t| t.token_id == id),
+            None if targets.len() == 1 => targets.first(),
+            None => None,
+        }
+        .ok_or_else(|| TaskError::Invalid("specify an eligible target_token_id".into()))?;
+        let id = format!("tsk_{}", short_id());
+        let spec = TaskSpec {
+            title,
+            goal: sanitize_multiline(&summary, model::MAX_GOAL_CHARS),
+            root: String::new(),
+            cwd: String::new(),
+            acceptance_criteria: vec![],
+            out_of_scope: vec![],
+            scope_paths: vec![],
+            context_refs: vec![],
+            instructions: None,
+            require_plan_review: false,
+            workspace_mode: Some(WorkspaceMode::Inplace),
+            space: Some(
+                req.space
+                    .map(|s| sanitize_single_line(&s, 64))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| DEFAULT_SPACE_ID.into()),
+            ),
+            parent_task_id: req.parent_task_id,
+            depends_on: deps,
+            timeout_sec: model::DEFAULT_TIMEOUT_SEC,
+            max_revisions: 1,
+            idempotency_key: key.clone().unwrap_or_default(),
+        };
+        let validate = |st: &RuntimeState| -> Result<(), TaskError> {
+            if !st.enabled {
+                return Err(TaskError::Disabled);
+            }
+            if st.tasks.values().filter(|t| t.status.is_active()).count() >= st.max_active_tasks {
+                return Err(TaskError::Busy("too many active agent tasks".into()));
+            }
+            st.validate_dependencies(&id, &target.token_id, &spec.depends_on)?;
+            if spec.parent_task_id.as_ref().is_some_and(|p| {
+                !st.tasks
+                    .get(p)
+                    .is_some_and(|t| t.token_id == target.token_id && st.mcp_visible(t))
+            }) {
+                return Err(TaskError::Invalid("unknown parent task".into()));
+            }
+            if spec.space.as_ref().is_some_and(|name| {
+                st.spaces.iter().any(|s| {
+                    s.archived && (s.space_id == *name || s.name.eq_ignore_ascii_case(name))
+                })
+            }) {
+                return Err(TaskError::Conflict("space is archived".into()));
+            }
+            Ok(())
+        };
+        {
+            let st = self.current_state();
+            if let Some(t) = key
+                .as_ref()
+                .and_then(|k| st.idempotency.get(k))
+                .and_then(|e| st.tasks.get(&e.task_id))
+            {
+                if t.token_id != target.token_id
+                    || t.direction != TaskDirection::AgentToMuse
+                    || !st.mcp_visible(t)
+                {
+                    return Err(TaskError::Conflict("idempotency key already used".into()));
+                }
+                return Ok(self.handoff_receipt(t));
+            }
+            validate(&st)?;
+        }
+        let handoff_files = self.store.write_artifacts(&id, &files).map_err(|e| {
+            if e == "path changed; retry" {
+                TaskError::Conflict(e)
+            } else {
+                TaskError::Internal(e)
+            }
+        })?;
+        let mut st = self.current_state();
+        validate(&st)?;
+        let direction = TaskDirection::AgentToMuse;
+        let (status, terminal_reason) = st.gate(&spec.depends_on, direction, &target.token_id);
+        let space_id = self.resolve_or_create_space_locked(&mut st, &spec);
+        let now = now_iso();
+        let result = TaskResult {
+            task_id: id.clone(),
+            status,
+            revision: 1,
+            worker: Some(worker.clone()),
+            git_evidence: GitEvidence {
+                workspace_mode: WorkspaceMode::Inplace,
+                ..Default::default()
+            },
+            handoff_files,
+            verification_runs: vec![],
+            checklist: vec![],
+            summary,
+            summary_truncated: false,
+            full_log_rel_path: None,
+            self_reported_usage: None,
+            submitted_at: now.clone(),
+        };
+        let actor = format!("worker:{}", worker.worker_id);
+        let mut task = TaskRecord {
+            task_id: id.clone(),
+            space_id,
+            token_id: target.token_id.clone(),
+            token_label: target.label.clone(),
+            direction,
+            from: Some(TaskEndpoint::agent(Some(&worker))),
+            to: Some(TaskEndpoint::Muse {
+                token_id: target.token_id.clone(),
+                label: target.label.clone(),
+            }),
+            messages: vec![],
+            last_change_seq: 0,
+            muse_ack_note: None,
+            muse_acked_at: None,
+            inherited_from_task_id: None,
+            spec_hash: spec.compute_hash(),
+            spec,
+            status,
+            workspace_mode: WorkspaceMode::Inplace,
+            source_cwd: PathBuf::new(),
+            effective_cwd: PathBuf::new(),
+            managed_worktree: None,
+            worker: Some(worker),
+            revision: 1,
+            event_seq: 0,
+            dependency_override: false,
+            pending_events: vec![],
+            approval_expires_at_ms: None,
+            approved_by: None,
+            plan: None,
+            clarifications: vec![],
+            revisions: vec![],
+            latest_result: Some(result),
+            terminal_reason,
+            archived: false,
+            archived_at: None,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        self.push_event(&mut task, "handoff_created", &actor, Some(status), None);
+        self.record_initial_block(&mut task);
+        if let Some(key) = key {
+            st.idempotency.insert(
+                key,
+                IdempotencyEntry {
+                    task_id: id.clone(),
+                    created_at: now,
+                },
+            );
+            st.pending.index = true;
+        }
+        let receipt = self.handoff_receipt(&task);
+        st.tasks.insert(id, task);
+        self.finish(st)?;
+        Ok(receipt)
+    }
+}

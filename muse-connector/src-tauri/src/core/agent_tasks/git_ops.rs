@@ -100,10 +100,67 @@ pub fn create_managed_worktree(
     worktree_dir: &Path,
     branch_name: &str,
 ) -> Result<ManagedWorktreeState, String> {
+    create_managed_worktree_from_ref(source_cwd, worktree_dir, branch_name, None)
+}
+
+pub(super) fn verified_upstream_head(
+    source: &Path,
+    wt: &ManagedWorktreeState,
+    evidence: Option<&str>,
+) -> Result<String, &'static str> {
+    if wt.cleaned || !wt.worktree_dir.is_dir() {
+        return Err("upstream worktree is unavailable");
+    }
+    let common = |path: &Path| {
+        git_stdout_trimmed(
+            path,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .ok_or("cannot verify Git repository")
+    };
+    if common(source)? != common(&wt.worktree_dir)? {
+        return Err("different Git repositories");
+    }
+    let status = git_cmd(
+        &wt.worktree_dir,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-uall",
+            "--ignore-submodules=none",
+        ],
+    )
+    .map_err(|_| "cannot verify upstream status")?;
+    if !status.status.success() || !status.stdout.is_empty() {
+        return Err("unverified or uncommitted upstream changes");
+    }
+    let head =
+        git_stdout_trimmed(&wt.worktree_dir, &["rev-parse", "HEAD"]).ok_or("no upstream HEAD")?;
+    if evidence.is_some_and(|hash| hash.len() < 12 || !head.starts_with(hash)) {
+        return Err("upstream HEAD changed after review");
+    }
+    Ok(head)
+}
+
+pub fn create_managed_worktree_from_ref(
+    source_cwd: &Path,
+    worktree_dir: &Path,
+    branch_name: &str,
+    base_ref: Option<&str>,
+) -> Result<ManagedWorktreeState, String> {
     let repo_root_str = git_stdout_trimmed(source_cwd, &["rev-parse", "--show-toplevel"])
         .ok_or_else(|| "target directory is not a git repository".to_owned())?;
-    let base_commit = git_stdout_trimmed(source_cwd, &["rev-parse", "HEAD"])
-        .ok_or_else(|| "git repository has no HEAD commit yet".to_owned())?;
+    let base_commit = git_stdout_trimmed(
+        source_cwd,
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{}^{{commit}}", base_ref.unwrap_or("HEAD")),
+        ],
+    )
+    .ok_or_else(|| "git repository has no HEAD commit yet".to_owned())?;
     let repo_root = PathBuf::from(&repo_root_str);
 
     // Determine subfolder relative to repository root (if source_cwd is nested inside repo).

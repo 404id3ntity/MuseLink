@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use super::super::access::reject_reparse_ancestors;
 use super::super::audit::now_iso;
-use super::super::token;
+use super::super::{handle, path_guard, token};
 use super::model::{
     DEFAULT_SPACE_ID, GitBaseline, HandoffFileEntry, TaskDiskUsage, TaskEvent, TaskPlan,
     TaskRecord, TaskResult, TaskSpace,
@@ -58,6 +58,17 @@ impl TaskStore {
         }
     }
 
+    pub(crate) fn load_cursor(&self) -> u64 {
+        fs::read(self.root.join("cursor.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or(0)
+    }
+    pub(crate) fn save_cursor(&self, cursor: u64) -> Result<(), String> {
+        self.ensure_base_dirs()?;
+        atomic_write_json(&self.root.join("cursor.json"), &cursor)
+    }
+
     pub(crate) fn worktree_path_for(&self, task_id: &str) -> PathBuf {
         self.worktrees_root.join(task_id)
     }
@@ -76,6 +87,48 @@ impl TaskStore {
         Ok(dir)
     }
 
+    fn handoff_target(&self, id: &str, path: &str) -> Result<path_guard::Resolved, String> {
+        let base = self.handoff_dir(id);
+        reject_reparse_ancestors(&base.join(path)).map_err(|_| "unsafe handoff path")?;
+        let mut target = path_guard::resolve(&[("handoff".into(), base)].into(), "handoff", path)
+            .map_err(|_| "invalid handoff file path")?;
+        target.reject_reparse = true;
+        Ok(target)
+    }
+
+    pub(crate) fn write_artifacts(
+        &self,
+        id: &str,
+        files: &[(String, String)],
+    ) -> Result<Vec<HandoffFileEntry>, String> {
+        self.ensure_base_dirs()?;
+        reject_reparse_ancestors(&self.task_dir(id)).map_err(|_| "unsafe handoff path")?;
+        fs::create_dir(self.task_dir(id)).map_err(|_| "cannot reserve task directory")?;
+        self.ensure_handoff_dir(id)?;
+        for (path, body) in files {
+            let target = self.handoff_target(id, path)?;
+            if target.path.exists() {
+                return Err("duplicate artifact path".into());
+            }
+            handle::write(&target, body.as_bytes()).map_err(|e| match e {
+                handle::Error::Changed => "path changed; retry",
+                _ => "cannot write handoff file",
+            })?;
+        }
+        let entries = self.scan_handoff_files(id);
+        if entries.len() != files.len()
+            || !files.iter().all(|(path, body)| {
+                entries.iter().any(|f| {
+                    &f.rel_path == path
+                        && f.sha256 == format!("sha256-{:x}", Sha256::digest(body.as_bytes()))
+                })
+            })
+        {
+            return Err("handoff files changed; retry".into());
+        }
+        Ok(entries)
+    }
+
     pub(crate) fn write_unmerged_patch(&self, task_id: &str, patch: &str) -> Result<(), String> {
         let dir = self.task_dir(task_id);
         fs::create_dir_all(&dir).map_err(|e| format!("failed to create task dir: {e}"))?;
@@ -86,27 +139,29 @@ impl TaskStore {
 
     pub(crate) fn scan_handoff_files(&self, task_id: &str) -> Vec<HandoffFileEntry> {
         let base = self.handoff_dir(task_id);
-        if !base.is_dir() {
+        if !base.is_dir() || reject_reparse_ancestors(&base).is_err() {
             return Vec::new();
         }
         let mut out = Vec::new();
         let mut stack = vec![base.clone()];
+        let mut remaining = MAX_DISK_WALK_ENTRIES;
         while let Some(cur) = stack.pop() {
-            if out.len() >= MAX_HANDOFF_SCAN_FILES {
+            if remaining == 0 || out.len() >= MAX_HANDOFF_SCAN_FILES {
                 break;
             }
             let Ok(rd) = fs::read_dir(&cur) else {
                 continue;
             };
             for entry in rd.flatten() {
-                if out.len() >= MAX_HANDOFF_SCAN_FILES {
+                if remaining == 0 || out.len() >= MAX_HANDOFF_SCAN_FILES {
                     break;
                 }
+                remaining -= 1;
                 let path = entry.path();
                 let Ok(meta) = fs::symlink_metadata(&path) else {
                     continue;
                 };
-                if meta.file_type().is_symlink() {
+                if meta.file_type().is_symlink() || reject_reparse_ancestors(&path).is_err() {
                     continue;
                 }
                 if meta.is_dir() {
@@ -117,7 +172,14 @@ impl TaskStore {
                     };
                     let rel_path = rel.to_string_lossy().replace('\\', "/");
                     let size_bytes = meta.len();
-                    let sha256 = hash_file_bounded(&path, MAX_HANDOFF_READ_BYTES);
+                    let sha256 = if size_bytes > MAX_HANDOFF_READ_BYTES {
+                        "oversized".to_owned()
+                    } else {
+                        let Ok((_, digest)) = self.read_handoff_file(task_id, &rel_path) else {
+                            continue;
+                        };
+                        digest
+                    };
                     out.push(HandoffFileEntry {
                         rel_path,
                         size_bytes,
@@ -135,30 +197,11 @@ impl TaskStore {
         task_id: &str,
         rel_path: &str,
     ) -> Result<(Vec<u8>, String), String> {
-        let normalized = rel_path.trim().replace('\\', "/");
-        let trimmed = normalized.trim_matches('/');
-        if trimmed.is_empty()
-            || trimmed.contains('\0')
-            || trimmed.contains(':')
-            || trimmed
-                .split('/')
-                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
-        {
-            return Err("invalid handoff file path".to_owned());
+        let (bytes, _, truncated) =
+            self.read_handoff_file_bounded(task_id, rel_path, MAX_HANDOFF_READ_BYTES as usize)?;
+        if truncated {
+            return Err("handoff file exceeds 10 MiB read limit".into());
         }
-        let base = self.handoff_dir(task_id);
-        let candidate = base.join(trimmed.replace('/', std::path::MAIN_SEPARATOR_STR));
-        reject_reparse_ancestors(&candidate).map_err(|_| "unsafe handoff path".to_owned())?;
-        let meta =
-            fs::symlink_metadata(&candidate).map_err(|_| "handoff file not found".to_owned())?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err("handoff target is not a regular file".to_owned());
-        }
-        if meta.len() > MAX_HANDOFF_READ_BYTES {
-            return Err("handoff file exceeds 10 MiB read limit".to_owned());
-        }
-        let bytes =
-            fs::read(&candidate).map_err(|e| format!("failed to read handoff file: {e}"))?;
         let digest = format!("sha256-{:x}", Sha256::digest(&bytes));
         Ok((bytes, digest))
     }
@@ -171,7 +214,7 @@ impl TaskStore {
     ) -> Result<(Vec<u8>, u64, bool), String> {
         use std::io::Read as _;
         let normalized = rel_path.trim().replace('\\', "/");
-        let trimmed = normalized.trim_matches('/');
+        let trimmed = normalized.as_str();
         if trimmed.is_empty()
             || trimmed.contains('\0')
             || trimmed.contains(':')
@@ -181,17 +224,12 @@ impl TaskStore {
         {
             return Err("invalid handoff file path".to_owned());
         }
-        let base = self.handoff_dir(task_id);
-        let candidate = base.join(trimmed.replace('/', std::path::MAIN_SEPARATOR_STR));
-        reject_reparse_ancestors(&candidate).map_err(|_| "unsafe handoff path".to_owned())?;
-        let meta =
-            fs::symlink_metadata(&candidate).map_err(|_| "handoff file not found".to_owned())?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err("handoff target is not a regular file".to_owned());
-        }
-        let total_size = meta.len();
-        let file =
-            fs::File::open(&candidate).map_err(|e| format!("failed to read handoff file: {e}"))?;
+        let target = self.handoff_target(task_id, trimmed)?;
+        let file = handle::read(&target).map_err(|e| match e {
+            handle::Error::Changed => "path changed; retry",
+            _ => "handoff file not found",
+        })?;
+        let total_size = file.metadata().map_err(|_| "handoff file not found")?.len();
         let mut buf = Vec::new();
         file.take((max_bytes as u64).saturating_add(1))
             .read_to_end(&mut buf)
@@ -395,19 +433,6 @@ impl TaskStore {
             .filter_map(|line| serde_json::from_str::<TaskEvent>(line).ok())
             .collect()
     }
-}
-
-fn hash_file_bounded(path: &Path, limit: u64) -> String {
-    let Ok(meta) = fs::metadata(path) else {
-        return String::new();
-    };
-    if meta.len() > limit {
-        return "oversized".to_owned();
-    }
-    let Ok(bytes) = fs::read(path) else {
-        return String::new();
-    };
-    format!("sha256-{:x}", Sha256::digest(&bytes))
 }
 
 fn dir_size_bounded(root: &Path) -> u64 {

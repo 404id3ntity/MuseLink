@@ -375,6 +375,29 @@ async fn reply_agent_task(
         .map_err(|_| "failed to reply agent task".to_owned())?
 }
 #[tauri::command]
+async fn post_agent_task_message(
+    task_id: String,
+    message: String,
+    state: tauri::State<'_, Services>,
+) -> Result<core::agent_tasks::TaskDetailView, String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        controller.post_agent_task_message(&task_id, &message)
+    })
+    .await
+    .map_err(|_| "failed to post task message".to_owned())?
+}
+#[tauri::command]
+async fn unblock_agent_task(
+    task_id: String,
+    state: tauri::State<'_, Services>,
+) -> Result<core::agent_tasks::TaskDetailView, String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || controller.unblock_agent_task(&task_id))
+        .await
+        .map_err(|_| "failed to unblock task".to_owned())?
+}
+#[tauri::command]
 async fn cancel_agent_task(
     task_id: String,
     reason: Option<String>,
@@ -2948,6 +2971,8 @@ pub fn run() {
             get_agent_task,
             decide_agent_task_approval,
             reply_agent_task,
+            post_agent_task_message,
+            unblock_agent_task,
             cancel_agent_task,
             create_task_space,
             rename_task_space,
