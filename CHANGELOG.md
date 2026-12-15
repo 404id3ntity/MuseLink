@@ -12,6 +12,8 @@
   - 配置仅限本机桌面端修改（不暴露任何 `/agent/v1` 或 `/approval` 写入口）；`AccessRuntime` 动态将已配置的外部可执行文件与参数中引用的本地脚本纳入 `write_protected` 写保护防 AI 篡改提权，外部返回路径统一经 `search.rs::external_entry` 完成授权根、敏感目录、子目录令牌与符号链接/重解析点二次过滤。
 
 ### 修复
+- **修复 `git -C <目录>` 与子命令 `-c`/`-C` 参数被误判为配置注入并加固 Git 策略校验**（[#57](https://github.com/Aenvo/MuseLink/issues/57)，感谢 [@quinnmacro](https://github.com/quinnmacro) 反馈）：直调命令模式现严格区分大小写与全局/子命令参数位置，工作区内的 `git -C <dir> status`、`git switch -c`、`git commit -C`、`git grep -c` 等常规操作不再触发每次强制单次确认，同时补齐紧贴写法 `-c<key>=<val>`、`--config-env` 与 `--upload-pack` 等配置注入防护。
+  - 在 `core/exec_policy.rs` 新增共享原始大小写解析器 `parse_git_invocation` 与工作区边界校验 `evaluate_in_workspace`（接入 `core/exec_runtime.rs`）：全局 `-C` 支持相对子路径及经 `canonicalize_direct` + `within` 确认位于当前授权工作区内的绝对路径，同时拦截 `..`、前缀碰撞、工作区外目录、符号链接/目录联结逃逸及 `.git/hooks` 等敏感目录；正确消费 `-C` 参数以防目录名伪装子命令，同步让 `is_read_only_direct` 对 `git -C <dir> status` 等只读命令走只读沙箱快路径，并拦截紧贴写法 `-c<k>=<v>`、`--config-env`、`--upload-pack`、`--receive-pack`、`clone --config`/`-c` 与 `archive --exec`。
 - **启动失败退出码规范化与 Linux 图形环境前置预检**（[#55](https://github.com/Aenvo/MuseLink/issues/55)，感谢 [@julian-lin-labs](https://github.com/julian-lin-labs) 反馈）：启动配置发现失败、桌面应用初始化失败或 Linux 缺少可用图形会话 / GTK 初始化失败时，进程现会向标准错误输出与运行日志写入清晰报错并以非零状态码干净退出，避免静默返回 `0` 或反复触发 `SIGABRT` core-dump，使 systemd `Restart=on-failure` 等服务拉起机制正常工作。
   - 在 `lib.rs` 中将 `RuntimeProfile::discover()` 与 `tauri::Builder::build()` 失败改为写入运行日志与 `stderr` 后返回退出码 `1`，在 `RunEvent::ExitRequested` 中透传原始退出码而不再硬编码 `0`；在 Linux 侧进入 Tauri 之前新增 `DISPLAY` / `WAYLAND_DISPLAY` 检查及基于 `RTLD_DEFAULT` / `libgtk-3.so.0` 的 `gtk_init_check` 预检（符号不可用时静默跳过，不阻塞正常桌面启动）。
 
