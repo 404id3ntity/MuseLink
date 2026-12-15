@@ -766,18 +766,17 @@ mod tests {
     }
 
     #[cfg(windows)]
-    fn write_test_script(dir: &Path, name: &str, body_ps1: &str) -> ExternalSearchConfig {
-        let script = dir.join(format!("{name}.ps1"));
-        std::fs::write(&script, body_ps1).unwrap();
-        let ps = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
-            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    fn write_test_script(dir: &Path, name: &str, body_cmd: &str) -> ExternalSearchConfig {
+        let script = dir.join(format!("{name}.cmd"));
+        std::fs::write(&script, format!("@echo off\r\n{body_cmd}\r\n")).unwrap();
+        let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("cmd.exe");
         ExternalSearchConfig {
-            executable: ps.to_string_lossy().into_owned(),
+            executable: cmd.to_string_lossy().into_owned(),
             args: vec![
-                "-NoProfile".into(),
-                "-ExecutionPolicy".into(),
-                "Bypass".into(),
-                "-File".into(),
+                "/d".into(),
+                "/c".into(),
                 script.to_string_lossy().into_owned(),
             ],
             fallback_to_built_in: true,
@@ -878,18 +877,27 @@ mod tests {
         std::fs::write(&hit, "ok").unwrap();
 
         #[cfg(windows)]
-        let cfg = write_test_script(
-            &dir,
-            "echo_json",
-            &format!(
-                "$in = [Console]::In.ReadToEnd() | ConvertFrom-Json\n\
-                 if ($in.version -ne 1 -or $in.query -ne 'match' -or $in.regex -ne $false -or $in.case_sensitive -ne $false) {{ exit 2 }}\n\
-                 if ($in.extensions.Count -ne 1 -or $in.extensions[0] -ne 'txt') {{ exit 4 }}\n\
-                 if ($env:GITHUB_TOKEN) {{ exit 3 }}\n\
-                 @{{ entries = @(@{{ path = '{}'; isDir = $false; size = 2 }}); complete = $true }} | ConvertTo-Json -Compress",
-                hit.to_string_lossy().replace('\'', "''")
-            ),
-        );
+        let captured_stdin = dir.join("captured-stdin.json");
+        #[cfg(windows)]
+        let cfg = {
+            let response_file = dir.join("echo-response.json");
+            let response_json = serde_json::json!({
+                "entries": [{ "path": hit, "isDir": false, "size": 2 }],
+                "complete": true
+            });
+            std::fs::write(&response_file, response_json.to_string()).unwrap();
+            write_test_script(
+                &dir,
+                "echo_json",
+                &format!(
+                    "findstr \"^\" > \"{}\"\r\n\
+                     if defined GITHUB_TOKEN exit /b 3\r\n\
+                     type \"{}\"",
+                    captured_stdin.display(),
+                    response_file.display(),
+                ),
+            )
+        };
         #[cfg(unix)]
         let cfg = write_test_script(
             &dir,
@@ -915,16 +923,34 @@ mod tests {
             &AtomicBool::new(false),
         )
         .unwrap();
+        #[cfg(windows)]
+        {
+            let payload: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&captured_stdin).unwrap()).unwrap();
+            assert_eq!(payload["version"], 1);
+            assert_eq!(payload["query"], "match");
+            assert_eq!(payload["regex"], false);
+            assert_eq!(payload["case_sensitive"], false);
+            assert_eq!(payload["extensions"], serde_json::json!(["txt"]));
+        }
         assert!(result.complete);
         assert_eq!(result.paths, vec![hit]);
 
         // Structured JSON error on exit status 0 must still fail cleanly.
         #[cfg(windows)]
-        let err_cfg = write_test_script(
-            &dir,
-            "json_error",
-            "Write-Output '{\"error\":{\"code\":\"daemon_offline\",\"message\":\"arke not running\"}}'",
-        );
+        let err_cfg = {
+            let err_file = dir.join("err-response.json");
+            std::fs::write(
+                &err_file,
+                r#"{"error":{"code":"daemon_offline","message":"arke not running"}}"#,
+            )
+            .unwrap();
+            write_test_script(
+                &dir,
+                "json_error",
+                &format!("type \"{}\"", err_file.display()),
+            )
+        };
         #[cfg(unix)]
         let err_cfg = write_test_script(
             &dir,
@@ -950,7 +976,7 @@ mod tests {
     fn enforces_timeout_and_terminates_slow_command() {
         let dir = test_temp_dir("timeout");
         #[cfg(windows)]
-        let cfg = write_test_script(&dir, "slow", "Start-Sleep -Seconds 10");
+        let cfg = write_test_script(&dir, "slow", "ping -n 11 127.0.0.1 >nul");
         #[cfg(unix)]
         let cfg = write_test_script(&dir, "slow", "sleep 10");
 
@@ -965,7 +991,13 @@ mod tests {
             &AtomicBool::new(false),
         )
         .unwrap_err();
-        assert!(!err.is_empty());
+        assert!(
+            err.contains("timed out")
+                || err.contains("超时")
+                || err.contains("タイムアウト")
+                || err.contains("시간이 초과"),
+            "expected timeout error, got: {err}"
+        );
         assert!(
             started.elapsed() < Duration::from_secs(4),
             "slow external command was not terminated promptly"
