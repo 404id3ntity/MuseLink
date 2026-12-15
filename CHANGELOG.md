@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [v0.6.6] - 2026-12-15
+
 ### 新增功能
 - **开放搜索引擎选择与受控外部搜索命令（JSON v1 协议）**（[#56](https://github.com/Aenvo/MuseLink/issues/56)，感谢 [@Dusk541](https://github.com/Dusk541) 建议）：在「设置 → 数据」新增搜索引擎选项，支持「自动」「仅内置索引」（切换后立即停止并回收托管 Everything 进程，释放常驻内存）与「外部搜索命令」，让已有 Arke、Listary 等全盘搜索工具的用户可直接接入本机搜索程序，并提供一键「测试搜索」与失败自动回退内置索引开关。
   - 新增 `core/external_search.rs` 实现跨平台 JSON v1 stdin/stdout 协议（`stdin` 传 `{"version":1,"query","regex":false,"case_sensitive":false,"extensions":[...],"limit","roots"}`，`stdout` 支持 `{"paths":[...],"complete":true}`、`{"entries":[{"path":...}]}`、纯路径数组及结构化错误 `{"error":{"code","message"}}`），严格以无 Shell `argv` 数组启动、复用 `env_scrub` 剥离敏感凭证与 `MUSE_*` 变量、绑定 Windows `ChildJob` / Unix `setsid`+`killpg` 进程树清理并强制 2.5 秒超时与 8 MiB 输出上限。

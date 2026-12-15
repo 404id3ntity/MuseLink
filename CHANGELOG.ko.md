@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [v0.6.6] - 2026-12-15
+
 ### 신규 기능
 - **검색 엔진 선택 및 제어형 외부 검색 명령(JSON v1 프로토콜)** ([#56](https://github.com/Aenvo/MuseLink/issues/56), [@Dusk541](https://github.com/Dusk541) 제안): 「설정 → 데이터」에 검색 엔진 선택기를 추가해 **자동**, **내장 인덱스만 사용**(전환 즉시 관리형 Everything 프로세스를 종료해 상주 메모리 회수), **외부 검색 명령**을 지원합니다. Arke, Listary 등 기존 전체 검색 도구를 사용하는 환경에서 로컬 명령을 연결할 수 있으며 **검색 테스트** 버튼과 실패 시 내장 인덱스 자동 대체 옵션을 제공합니다.
   - 크로스 플랫폼 JSON v1 stdin/stdout 프로토콜(`stdin`: `{"version":1,"query","regex":false,"case_sensitive":false,"extensions":[...],"limit","roots"}`, `stdout`: `{"paths":[...],"complete":true}`·`{"entries":[{"path":...}]}`·경로 배열·구조화 오류 `{"error":{"code","message"}}`)을 `core/external_search.rs`에 구현했습니다. 셸을 거치지 않는 `argv` 배열 실행, `env_scrub` 기반 민감/`MUSE_*` 환경 변수 제거, 2.5초 시간 초과 및 8 MiB 출력 제한, Windows `ChildJob` / Unix `setsid`+`killpg` 프로세스 트리 정리를 강제합니다.

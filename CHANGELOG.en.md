@@ -6,6 +6,8 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 
 ## [Unreleased]
 
+## [v0.6.6] - 2026-12-15
+
 ### Added
 - **Configurable search engine & controlled external search command (JSON v1)** ([#56](https://github.com/Aenvo/MuseLink/issues/56), thanks to [@Dusk541](https://github.com/Dusk541)): Added a **Search engine** selector under **Settings → Data** supporting **Automatic**, **Built-in index only** (immediately stopping and reclaiming managed Everything processes to free memory), and **External search command**, enabling users running tools such as Arke or Listary to plug in a local search command with a built-in **Test search** action and optional automatic fallback to the built-in index.
   - Added `core/external_search.rs` implementing the cross-platform JSON v1 stdin/stdout protocol (`stdin`: `{"version":1,"query","regex":false,"case_sensitive":false,"extensions":[...],"limit","roots"}`; `stdout`: `{"paths":[...],"complete":true}`, `{"entries":[{"path":...}]}`, a path array, or structured `{"error":{"code","message"}}`), invoked directly via an `argv` array without a shell, scrubbing sensitive and `MUSE_*` environment variables via `env_scrub`, enforcing a 2.5 s timeout and 8 MiB stdout cap, and reclaiming child process trees via Windows `ChildJob` / Unix `setsid`+`killpg`.
