@@ -9,7 +9,7 @@ import type { Confirmation } from "@/components/feedback";
 import { LocalMcpDialog } from "@/components/local-mcp-card";
 import { TaskCanvas } from "@/components/tasks/task-canvas";
 import { TaskDetail } from "@/components/tasks/task-detail";
-import { trashCopy } from "@/components/tasks/task-meta";
+import { isReverseHandoff, trashCopy } from "@/components/tasks/task-meta";
 import { TaskSidebar } from "@/components/tasks/task-sidebar";
 import { Button } from "@/components/ui/button";
 import {
@@ -74,12 +74,14 @@ export default function TasksPage({
   } | null>(null);
 
   const [replyText, setReplyText] = useState("");
+  const [messageText, setMessageText] = useState("");
   const [trashTarget, setTrashTarget] = useState<TaskDetailView | null>(null);
   const [trashIncludeWorktree, setTrashIncludeWorktree] = useState(true);
   const loadSeqRef = useRef(0);
 
   useEffect(() => {
     setReplyText("");
+    setMessageText("");
   }, [selectedTaskId]);
 
   useEffect(() => {
@@ -305,15 +307,76 @@ export default function TasksPage({
     });
   };
 
-  const handleApproval = (taskId: string, approve: boolean) => {
+  const handleApproval = (task: TaskDetailView, approve: boolean) => {
+    const reverse = isReverseHandoff(task);
     void bridge
       .run(
-        approve ? t("正在同意接收任务") : t("正在拒绝任务"),
+        approve
+          ? reverse
+            ? t("正在同意发送给 Muse")
+            : t("正在同意接收任务")
+          : t("正在拒绝任务"),
         "decide_agent_task_approval",
-        { taskId, approve, reason: null },
-        approve ? t("已同意接收，等待本机 Agent 接取") : t("已拒绝该任务"),
+        { taskId: task.task_id, approve, reason: null },
+        approve
+          ? reverse
+            ? t("已同意发送，等待 Muse 签收")
+            : t("已同意接收，等待本机 Agent 接取")
+          : t("已拒绝该任务"),
       )
       .then(() => void loadTasks());
+  };
+
+  const handlePostMessage = (taskId: string, message: string) => {
+    const clean = message.trim();
+    if (!clean) return;
+    void bridge
+      .run(
+        t("正在发送补充说明"),
+        "post_agent_task_message",
+        { taskId, message: clean },
+        t("补充说明已发送"),
+      )
+      .then((res) => {
+        if (res.ok) setMessageText("");
+        void loadTasks();
+      });
+  };
+
+  const handleUnblock = (task: TaskDetailView) => {
+    confirm({
+      title: t("解除任务「{0}」的前置熔断？", task.spec.title),
+      description: t("解除后将不再等待异常的上游前置，任务会重新回到待接取状态。"),
+      action: t("解除熔断"),
+      execute: async () => {
+        const res = await bridge.run(
+          t("正在解除前置熔断"),
+          "unblock_agent_task",
+          { taskId: task.task_id },
+          t("已解除前置熔断"),
+        );
+        await loadTasks();
+        return res.ok;
+      },
+    });
+  };
+
+  const handleRequeue = (task: TaskDetailView) => {
+    confirm({
+      title: t("释放任务「{0}」的当前认领？", task.spec.title),
+      description: t("将解绑当前 Agent 会话并重新开放接取；已有独立副本改动与上下文会保留，供新的 Agent 无缝接手。"),
+      action: t("释放认领"),
+      execute: async () => {
+        const res = await bridge.run(
+          t("正在释放任务认领"),
+          "requeue_agent_task",
+          { taskId: task.task_id, reason: "released by user" },
+          t("已释放认领，等待重新接取"),
+        );
+        await loadTasks();
+        return res.ok;
+      },
+    });
   };
 
   const handleReply = (
@@ -481,8 +544,13 @@ export default function TasksPage({
       busy={busy}
       replyText={replyText}
       onReplyTextChange={setReplyText}
+      messageText={messageText}
+      onMessageTextChange={setMessageText}
       onApproval={handleApproval}
       onReply={handleReply}
+      onPostMessage={handlePostMessage}
+      onUnblock={handleUnblock}
+      onRequeue={handleRequeue}
       onCancel={handleCancel}
       onToggleArchive={handleToggleArchive}
       onOpenTrash={openTrashDialog}
@@ -593,8 +661,13 @@ export default function TasksPage({
             refreshing={loading}
             replyText={replyText}
             onReplyTextChange={setReplyText}
+            messageText={messageText}
+            onMessageTextChange={setMessageText}
             onApproval={handleApproval}
             onReply={handleReply}
+            onPostMessage={handlePostMessage}
+            onUnblock={handleUnblock}
+            onRequeue={handleRequeue}
             onCancel={handleCancel}
             onToggleArchive={handleToggleArchive}
             onOpenTrash={openTrashDialog}

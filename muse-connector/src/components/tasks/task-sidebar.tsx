@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import {
   AlertTriangle,
   Archive,
+  ArrowRight,
   BookOpen,
   FolderKanban,
   MoreHorizontal,
@@ -15,7 +16,13 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Separator } from "@/components/ui/separator";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { AgentBrandLogo, ConnectAgentButton, MuseLogo } from "@/components/tasks/brand-logos";
-import { isArchivable, sortActiveTasks, statusMeta } from "@/components/tasks/task-meta";
+import {
+  formatEndpointLabel,
+  isArchivable,
+  isReverseHandoff,
+  sortActiveTasks,
+  statusMeta,
+} from "@/components/tasks/task-meta";
 import type { TaskDetailView, TaskSpaceSummary } from "@/lib/use-bridge";
 import { cn } from "@/lib/utils";
 
@@ -36,7 +43,20 @@ function TaskTreeItem({
   const meta = statusMeta(t, task.status);
   const canArchive = isArchivable(task.status);
   const hasDrift = (task.latest_result?.git_evidence.drift_warnings.length ?? 0) > 0;
+  const reverse = isReverseHandoff(task);
+  const museLabel = formatEndpointLabel(
+    t,
+    reverse ? task.to : task.from,
+    task.token_label,
+  );
   const workerLabel = task.worker?.worker_name ?? task.worker?.worker_kind ?? null;
+  const routeTooltip = reverse
+    ? `${workerLabel ?? t("本机 Agent")} → ${museLabel}`
+    : workerLabel
+      ? `${museLabel} → ${workerLabel}`
+      : `${museLabel} → ${t("等待接取")}`;
+  const hasWarningFlag =
+    Boolean(task.host_restarted_stale) || task.status === "blocked_by_dependency";
 
   return (
     <div
@@ -94,21 +114,32 @@ function TaskTreeItem({
 
       <div
         className="flex items-center gap-1.5 text-[11px] text-muted-foreground"
-        title={
-          workerLabel
-            ? `${task.token_label} → ${workerLabel}`
-            : `${task.token_label} → ${t("等待接取")}`
-        }
+        title={routeTooltip}
       >
-        <MuseLogo className="size-3.5" />
-        {task.worker ? (
-          <AgentBrandLogo
-            workerKind={task.worker.worker_kind}
-            workerName={task.worker.worker_name}
-            className="size-3.5 text-foreground/85"
-          />
+        {reverse ? (
+          <>
+            <AgentBrandLogo
+              workerKind={task.worker?.worker_kind}
+              workerName={task.worker?.worker_name}
+              className="size-3.5 text-foreground/85"
+            />
+            <ArrowRight className="size-2.5 shrink-0 opacity-60" />
+            <MuseLogo className="size-3.5" />
+          </>
         ) : (
-          <span className="truncate text-[11px] text-muted-foreground/75">{t("等待接取")}</span>
+          <>
+            <MuseLogo className="size-3.5" />
+            <ArrowRight className="size-2.5 shrink-0 opacity-60" />
+            {task.worker ? (
+              <AgentBrandLogo
+                workerKind={task.worker.worker_kind}
+                workerName={task.worker.worker_name}
+                className="size-3.5 text-foreground/85"
+              />
+            ) : (
+              <span className="truncate text-[11px] text-muted-foreground/75">{t("等待接取")}</span>
+            )}
+          </>
         )}
         <span className="opacity-60">·</span>
         <span className="tabular-nums">
@@ -118,6 +149,11 @@ function TaskTreeItem({
           <AlertTriangle
             className="ml-auto size-3 shrink-0 text-status-error"
             aria-label={t("超出约定范围")}
+          />
+        ) : hasWarningFlag ? (
+          <AlertTriangle
+            className="ml-auto size-3 shrink-0 text-status-warning"
+            aria-label={t("需人工关注")}
           />
         ) : null}
       </div>

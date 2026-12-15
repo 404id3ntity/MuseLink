@@ -76,6 +76,10 @@ export type RemoteApprovalMode = "remote_preferred" | "remote_only" | "both";
 export type AgentTaskInboxMode = "strict_approval" | "notify_direct";
 export type WorkspaceMode = "inplace" | "managed_worktree" | "external_worktree";
 export type AgentTaskStatus =
+  | "waiting_dependencies"
+  | "blocked_by_dependency"
+  | "awaiting_muse_ack"
+  | "muse_acked"
   | "awaiting_approval"
   | "queued"
   | "claimed"
@@ -91,6 +95,37 @@ export type AgentTaskStatus =
   | "denied"
   | "expired"
   | "escalated_to_user";
+export type TaskDirection =
+  | "muse_to_agent"
+  | "agent_to_muse"
+  | "agent_to_agent"
+  | "user_to_agent"
+  | "user_to_muse";
+export type TaskEndpoint =
+  | { kind: "muse"; token_id: string; label: string }
+  | { kind: "agent"; worker_kind?: string | null; worker_id?: string | null; label?: string | null }
+  | { kind: "user"; label?: string | null };
+export type MessageSenderRole = "muse" | "agent" | "user" | "system";
+export type TaskMessageKind = "note" | "steer" | "progress";
+export interface TaskMessage {
+  id: string;
+  seq: number;
+  sender_role: MessageSenderRole;
+  sender_label: string;
+  kind: TaskMessageKind;
+  body: string;
+  created_at: string;
+}
+export interface PreviousAttempt {
+  worker?: WorkerIdentity | null;
+  reason: string;
+  progress_summary?: string | null;
+  released_by: string;
+  released_at: string;
+  changed_files: string[];
+  diff_stat: string;
+  worktree_preserved: boolean;
+}
 export interface AgentTokenScopes {
   search: boolean;
   read: boolean;
@@ -180,6 +215,9 @@ export interface PurgeArchivedOutcome {
   errors: string[];
 }
 export interface TaskApprovalView {
+  direction?: TaskDirection;
+  from?: TaskEndpoint;
+  to?: TaskEndpoint;
   task_id: string;
   space_id: string;
   title: string;
@@ -314,6 +352,16 @@ export interface TaskSpec {
   idempotency_key: string;
 }
 export interface TaskDetailView {
+  previous_attempt?: PreviousAttempt | null;
+  host_restarted_stale?: boolean;
+  direction?: TaskDirection;
+  from?: TaskEndpoint;
+  to?: TaskEndpoint;
+  messages?: TaskMessage[];
+  last_change_seq?: number;
+  muse_ack_note?: string | null;
+  muse_acked_at?: string | null;
+  inherited_from_task_id?: string | null;
   task_id: string;
   space_id: string;
   token_id: string;

@@ -8,10 +8,13 @@ import {
   GitBranch,
   GitMerge,
   LayoutGrid,
+  MessageSquare,
   RefreshCw,
+  RotateCcw,
   Send,
   Settings2,
   Trash2,
+  Unlock,
   X,
   XCircle,
 } from "lucide-react";
@@ -25,7 +28,15 @@ import { ConnectAgentButton } from "@/components/tasks/brand-logos";
 import { DiffViewer } from "@/components/tasks/diff-viewer";
 import { HandoffSection } from "@/components/tasks/handoff-section";
 import { MarkdownView } from "@/components/tasks/markdown-view";
-import { isArchivable, isTerminal, statusMeta, trashCopy } from "@/components/tasks/task-meta";
+import {
+  canRequeueTask,
+  formatEndpointLabel,
+  isArchivable,
+  isReverseHandoff,
+  isTerminal,
+  statusMeta,
+  trashCopy,
+} from "@/components/tasks/task-meta";
 import { formatBytes, type TaskDetailView } from "@/lib/use-bridge";
 import { cn } from "@/lib/utils";
 
@@ -38,8 +49,13 @@ export function TaskDetail({
   refreshing = false,
   replyText,
   onReplyTextChange,
+  messageText,
+  onMessageTextChange,
   onApproval,
   onReply,
+  onPostMessage,
+  onUnblock,
+  onRequeue,
   onCancel,
   onToggleArchive,
   onOpenTrash,
@@ -60,12 +76,17 @@ export function TaskDetail({
   refreshing?: boolean;
   replyText: string;
   onReplyTextChange: (value: string) => void;
-  onApproval: (taskId: string, approve: boolean) => void;
+  messageText: string;
+  onMessageTextChange: (value: string) => void;
+  onApproval: (task: TaskDetailView, approve: boolean) => void;
   onReply: (
     taskId: string,
     action: "answer" | "approve_plan" | "reject_plan" | "accept" | "request_revision",
     message?: string,
   ) => void;
+  onPostMessage: (taskId: string, message: string) => void;
+  onUnblock: (task: TaskDetailView) => void;
+  onRequeue: (task: TaskDetailView) => void;
   onCancel: (task: TaskDetailView) => void;
   onToggleArchive: (task: TaskDetailView, archived: boolean) => void;
   onOpenTrash: (task: TaskDetailView) => void;
@@ -102,9 +123,18 @@ export function TaskDetail({
   }
 
   const meta = statusMeta(t, task.status);
-  const workerLabel = task.worker?.worker_name ?? task.worker?.worker_kind ?? t("等待接取");
+  const reverse = isReverseHandoff(task);
+  const museLabel = formatEndpointLabel(t, reverse ? task.to : task.from, task.token_label);
+  const workerLabel =
+    task.worker?.worker_name ??
+    task.worker?.worker_kind ??
+    (reverse ? t("本机 Agent") : t("等待接取"));
   const isCanvas = mode === "canvas";
   const canArchive = isArchivable(task.status);
+  const canRequeue = canRequeueTask(task);
+  const canPostMessage = !isTerminal(task.status) && task.status !== "awaiting_approval";
+  const messages = task.messages ?? [];
+  const approvalAcceptLabel = reverse ? t("同意发送") : t("同意接收");
 
   const formatAnswerPrefix = (answeredBy?: string | null) => {
     if (!answeredBy) return t("回复：");
@@ -121,14 +151,24 @@ export function TaskDetail({
     return t("{0} 回复：", answeredBy);
   };
 
-  const subtitleText = `${task.token_label} → ${workerLabel} · ${task.effective_cwd}`;
+  const subtitleText = reverse
+    ? `${workerLabel} → ${museLabel}`
+    : task.effective_cwd
+      ? `${museLabel} → ${workerLabel} · ${task.effective_cwd}`
+      : `${museLabel} → ${workerLabel}`;
   const subtitleTitle = task.worker
     ? `${task.task_id} · ${t("执行者名称由本机 MCP 客户端自报，未做身份验签；代码改动以 MuseLink 独立采集的 Git 差集为准。")}`
     : task.task_id;
 
+  const formatMessageSender = (role: string, label: string) => {
+    if (role === "user") return t("你");
+    if (role === "system") return t("系统");
+    return label;
+  };
+
   const bodyContent = (
     <div className="flex flex-col gap-4 text-sm">
-      {/* 1. 达到返工上限或需要人工介入提示 */}
+      {/* 1. 状态与异常提醒横幅 */}
       {task.status === "escalated_to_user" ? (
         <div className="flex flex-col gap-1.5 rounded-lg border border-status-error/45 bg-status-error/10 p-3 text-xs text-status-error">
           <span className="inline-flex items-center gap-1.5 font-medium">
@@ -143,13 +183,97 @@ export function TaskDetail({
         </div>
       ) : null}
 
+      {task.status === "blocked_by_dependency" ? (
+        <div className="flex flex-col gap-2 rounded-lg border border-status-warning/45 bg-banner-sandbox-bg/30 p-3 text-xs">
+          <span className="inline-flex items-center gap-1.5 font-medium text-status-warning">
+            <AlertTriangle className="size-4 shrink-0" />
+            {t("前置依赖异常，此任务已自动暂停")}
+          </span>
+          {task.terminal_reason ? (
+            <span className="text-foreground/85">{task.terminal_reason}</span>
+          ) : null}
+          <div>
+            <Button size="sm" variant="warning" disabled={busy} onClick={() => onUnblock(task)}>
+              <Unlock data-icon="inline-start" />
+              {t("解除熔断")}
+            </Button>
+          </div>
+        </div>
+      ) : null}
+
+      {task.host_restarted_stale && !isTerminal(task.status) ? (
+        <div className="flex flex-col gap-2 rounded-lg border border-status-warning/45 bg-banner-sandbox-bg/30 p-3 text-xs">
+          <span className="inline-flex items-center gap-1.5 font-medium text-status-warning">
+            <AlertTriangle className="size-4 shrink-0" />
+            {t("应用或电脑曾重启，原 Agent 会话可能已断开")}
+          </span>
+          <span className="text-foreground/85">
+            {t("已保留当前任务与独立副本现场。你可以检查改动，或点击释放认领让新的 Agent 会话接着完成。")}
+          </span>
+          {canRequeue ? (
+            <div>
+              <Button size="sm" variant="warning" disabled={busy} onClick={() => onRequeue(task)}>
+                <RotateCcw data-icon="inline-start" />
+                {t("释放认领")}
+              </Button>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {task.status === "awaiting_muse_ack" ? (
+        <div className="rounded-lg border border-status-warning/45 bg-banner-sandbox-bg/30 p-3 text-xs text-foreground/90">
+          {t("已送达 {0} 收件箱，等待对方拉取并签收。", museLabel)}
+        </div>
+      ) : null}
+
+      {task.status === "muse_acked" ? (
+        <div className="flex flex-col gap-1 rounded-lg border bg-muted/35 p-3 text-xs">
+          <span className="font-medium text-foreground">
+            {t("{0} 已签收此交接", museLabel)}
+          </span>
+          {task.muse_ack_note ? (
+            <span className="text-muted-foreground">{task.muse_ack_note}</span>
+          ) : null}
+        </div>
+      ) : null}
+
+      {task.previous_attempt ? (
+        <div className="flex flex-col gap-1.5 rounded-lg border bg-muted/30 p-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-medium text-foreground">{t("前任交接现场")}</span>
+            {task.previous_attempt.worktree_preserved ? (
+              <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+                {t("已保留原独立副本")}
+              </Badge>
+            ) : null}
+          </div>
+          <span className="text-muted-foreground">
+            {t(
+              "交棒原因：{0}",
+              task.previous_attempt.reason,
+            )}
+          </span>
+          {task.previous_attempt.progress_summary ? (
+            <MarkdownView content={task.previous_attempt.progress_summary} className="text-xs" />
+          ) : null}
+          {task.previous_attempt.changed_files.length > 0 ? (
+            <span className="text-caption text-muted-foreground">
+              {t("已保留 {0} 个改动文件", task.previous_attempt.changed_files.length)}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+
       {/* 2. 目标、验收标准与边界 */}
       <div className="flex flex-col gap-2.5">
         {!isCanvas ? (
-          <span className="text-caption font-medium text-muted-foreground">{t("目标")}</span>
+          <span className="text-caption font-medium text-muted-foreground">
+            {reverse ? t("交接摘要") : t("目标")}
+          </span>
         ) : null}
         <MarkdownView content={task.spec.goal} className={isCanvas ? "text-xs leading-relaxed" : "text-sm"} />
-        {!isCanvas ? (
+        {!isCanvas && !reverse ? (
           <div className="grid gap-2.5 sm:grid-cols-2">
             <div className="rounded-lg border p-3">
               <span className="text-caption font-medium text-muted-foreground">{t("验收标准")}</span>
@@ -277,6 +401,55 @@ export function TaskDetail({
         </div>
       ) : null}
 
+      {/* 4.5 任务内往来消息与追加指示 */}
+      {messages.length > 0 || canPostMessage ? (
+        <div className="flex flex-col gap-2 rounded-lg border p-3">
+          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground">
+            <MessageSquare className="size-3.5" />
+            {t("往来消息")}
+          </span>
+          {messages.length > 0 ? (
+            <div className="flex max-h-48 flex-col gap-1.5 overflow-y-auto">
+              {messages.map((msg) => (
+                <div key={msg.id} className="flex flex-col gap-0.5 rounded bg-muted/40 p-2 text-xs">
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                    <span className="font-medium text-foreground">
+                      {formatMessageSender(msg.sender_role, msg.sender_label)}
+                    </span>
+                    <span className="font-mono">#{msg.seq}</span>
+                  </div>
+                  <MarkdownView content={msg.body} className="text-xs" />
+                </div>
+              ))}
+            </div>
+          ) : null}
+          {canPostMessage ? (
+            <div className="flex gap-2">
+              <Input
+                value={messageText}
+                onChange={(e) => onMessageTextChange(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey && messageText.trim() && !busy) {
+                    e.preventDefault();
+                    onPostMessage(task.task_id, messageText);
+                  }
+                }}
+                placeholder={t("向当前任务发送补充说明或追加指示…")}
+              />
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={busy || !messageText.trim()}
+                onClick={() => onPostMessage(task.task_id, messageText)}
+              >
+                <Send data-icon="inline-start" />
+                {t("发送")}
+              </Button>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
       {/* 5. 交接文件 */}
       <HandoffSection
         taskId={task.task_id}
@@ -323,11 +496,11 @@ export function TaskDetail({
                 worktreeCleaned={task.worktree_cleaned}
               />
             </div>
-          ) : (
+          ) : !reverse ? (
             <span className="text-caption text-muted-foreground">
               {t("目标目录非 Git 仓库，跳过 Git 变更比对。")}
             </span>
-          )}
+          ) : null}
 
           {task.latest_result.verification_runs.length > 0 ? (
             <div className="flex flex-col gap-1">
@@ -407,6 +580,13 @@ export function TaskDetail({
                 {task.worktree_merged ? t("清理临时副本") : t("放弃本次副本改动")}
               </Button>
             </>
+          ) : null}
+
+          {canRequeue ? (
+            <Button size="sm" variant="outline" disabled={busy} onClick={() => onRequeue(task)}>
+              <RotateCcw data-icon="inline-start" />
+              {t("释放认领")}
+            </Button>
           ) : null}
 
           {!isTerminal(task.status) ? (
@@ -504,11 +684,11 @@ export function TaskDetail({
           </p>
           {task.status === "awaiting_approval" ? (
             <div className="flex flex-wrap items-center gap-2 pt-1">
-              <Button size="sm" disabled={busy} onClick={() => onApproval(task.task_id, true)}>
+              <Button size="sm" disabled={busy} onClick={() => onApproval(task, true)}>
                 <CheckCircle2 data-icon="inline-start" />
-                {t("同意接收")}
+                {approvalAcceptLabel}
               </Button>
-              <Button size="sm" variant="danger" disabled={busy} onClick={() => onApproval(task.task_id, false)}>
+              <Button size="sm" variant="danger" disabled={busy} onClick={() => onApproval(task, false)}>
                 <XCircle data-icon="inline-start" />
                 {t("拒绝")}
               </Button>
@@ -580,11 +760,11 @@ export function TaskDetail({
         {/* 待确认行内主操作（精简直接，不再套厚重黄框） */}
         {task.status === "awaiting_approval" ? (
           <div className="flex flex-wrap items-center gap-2 pt-1.5">
-            <Button size="sm" disabled={busy} onClick={() => onApproval(task.task_id, true)}>
+            <Button size="sm" disabled={busy} onClick={() => onApproval(task, true)}>
               <CheckCircle2 data-icon="inline-start" />
-              {t("同意接收")}
+              {approvalAcceptLabel}
             </Button>
-            <Button size="sm" variant="danger" disabled={busy} onClick={() => onApproval(task.task_id, false)}>
+            <Button size="sm" variant="danger" disabled={busy} onClick={() => onApproval(task, false)}>
               <XCircle data-icon="inline-start" />
               {t("拒绝")}
             </Button>

@@ -1,8 +1,9 @@
 import type { Translate } from "@/lib/i18n";
-import type { AgentTaskStatus, TaskDetailView } from "@/lib/use-bridge";
+import type { AgentTaskStatus, TaskDetailView, TaskEndpoint } from "@/lib/use-bridge";
 
 export const TERMINAL_STATUSES: ReadonlySet<AgentTaskStatus> = new Set([
   "completed",
+  "muse_acked",
   "failed",
   "timed_out",
   "cancelled",
@@ -17,6 +18,17 @@ export const ATTENTION_STATUSES: ReadonlySet<AgentTaskStatus> = new Set([
   "needs_input",
   "awaiting_review",
   "escalated_to_user",
+  "blocked_by_dependency",
+  "awaiting_muse_ack",
+]);
+
+export const REQUEUEABLE_STATUSES: ReadonlySet<AgentTaskStatus> = new Set([
+  "claimed",
+  "planning",
+  "awaiting_plan_review",
+  "running",
+  "needs_input",
+  "awaiting_review",
 ]);
 
 export function isTerminal(status: AgentTaskStatus): boolean {
@@ -32,8 +44,30 @@ export function isArchivable(status: AgentTaskStatus): boolean {
   );
 }
 
-export function needsUserAttention(status: AgentTaskStatus): boolean {
-  return ATTENTION_STATUSES.has(status);
+export function isReverseHandoff(task: Pick<TaskDetailView, "direction">): boolean {
+  return task.direction === "agent_to_muse";
+}
+
+export function canRequeueTask(task: Pick<TaskDetailView, "direction" | "status">): boolean {
+  return !isReverseHandoff(task) && REQUEUEABLE_STATUSES.has(task.status);
+}
+
+export function needsUserAttention(
+  status: AgentTaskStatus,
+  hostRestartedStale = false,
+): boolean {
+  return ATTENTION_STATUSES.has(status) || (hostRestartedStale && !isTerminal(status));
+}
+
+export function formatEndpointLabel(
+  t: Translate,
+  endpoint: TaskEndpoint | undefined,
+  fallback: string,
+): string {
+  if (!endpoint) return fallback;
+  if (endpoint.kind === "muse") return endpoint.label || fallback;
+  if (endpoint.kind === "user") return endpoint.label || t("你");
+  return endpoint.label || endpoint.worker_kind || fallback;
 }
 
 export function statusMeta(
@@ -45,6 +79,14 @@ export function statusMeta(
   textClass: string;
 } {
   switch (status) {
+    case "waiting_dependencies":
+      return { label: t("等待前置"), variant: "secondary", textClass: "text-muted-foreground" };
+    case "blocked_by_dependency":
+      return { label: t("前置异常暂停"), variant: "warning", textClass: "text-status-warning" };
+    case "awaiting_muse_ack":
+      return { label: t("待 Muse 签收"), variant: "warning", textClass: "text-status-warning" };
+    case "muse_acked":
+      return { label: t("Muse 已签收"), variant: "secondary", textClass: "text-muted-foreground" };
     case "awaiting_approval":
       return { label: t("待确认"), variant: "warning", textClass: "text-status-warning" };
     case "queued":
@@ -78,7 +120,7 @@ export function sortActiveTasks(tasks: TaskDetailView[]): TaskDetailView[] {
   const attention: TaskDetailView[] = [];
   const others: TaskDetailView[] = [];
   for (const task of tasks) {
-    if (needsUserAttention(task.status)) attention.push(task);
+    if (needsUserAttention(task.status, task.host_restarted_stale)) attention.push(task);
     else others.push(task);
   }
   return [...attention, ...others];

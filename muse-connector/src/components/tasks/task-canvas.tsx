@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type PointerEvent, type WheelEvent } from "react";
 import {
   AlertTriangle,
+  ArrowRight,
   FileText,
   GitBranch,
   Inbox,
@@ -24,7 +25,11 @@ import {
 import { Separator } from "@/components/ui/separator";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { AgentBrandLogo, MuseLogo } from "@/components/tasks/brand-logos";
-import { statusMeta } from "@/components/tasks/task-meta";
+import {
+  formatEndpointLabel,
+  isReverseHandoff,
+  statusMeta,
+} from "@/components/tasks/task-meta";
 import type { TaskDetailView, TaskSpaceSummary } from "@/lib/use-bridge";
 import { cn } from "@/lib/utils";
 
@@ -324,17 +329,28 @@ export function TaskCanvas({
                       (edge.fromId === selectedTaskId || edge.toId === selectedTaskId);
                     const isOutgoingFromSelected =
                       selectedTaskId !== null && edge.fromId === selectedTaskId;
+                    const blockedEdge = to.task.status === "blocked_by_dependency";
+                    const satisfiedEdge =
+                      from.task.status === "completed" || from.task.status === "muse_acked";
                     return (
                       <path
                         key={`${edge.fromId}->${edge.toId}`}
                         d={d}
                         fill="none"
                         stroke="currentColor"
-                        strokeWidth={active ? 2 : 1.5}
+                        strokeWidth={active || blockedEdge ? 2 : 1.5}
                         strokeDasharray={
-                          edge.kind === "depends" || isOutgoingFromSelected ? "5 4" : undefined
+                          !satisfiedEdge && (edge.kind === "depends" || isOutgoingFromSelected)
+                            ? "5 4"
+                            : undefined
                         }
-                        className={active ? "text-link-accent" : "text-border"}
+                        className={
+                          blockedEdge
+                            ? "text-status-warning"
+                            : active
+                              ? "text-link-accent"
+                              : "text-border"
+                        }
                       />
                     );
                   })}
@@ -346,7 +362,21 @@ export function TaskCanvas({
                   const selected = task.task_id === selectedTaskId;
                   const related = selectedTaskId ? highlightedIds.has(task.task_id) : true;
                   const hasDrift = (task.latest_result?.git_evidence.drift_warnings.length ?? 0) > 0;
+                  const reverse = isReverseHandoff(task);
+                  const museLabel = formatEndpointLabel(
+                    t,
+                    reverse ? task.to : task.from,
+                    task.token_label,
+                  );
                   const workerLabel = task.worker?.worker_name ?? task.worker?.worker_kind ?? null;
+                  const routeTooltip = reverse
+                    ? `${workerLabel ?? t("本机 Agent")} → ${museLabel}`
+                    : workerLabel
+                      ? `${museLabel} → ${workerLabel}`
+                      : `${museLabel} → ${t("等待接取")}`;
+                  const warningRing =
+                    !selected &&
+                    (task.status === "blocked_by_dependency" || Boolean(task.host_restarted_stale));
 
                   return (
                     <button
@@ -359,7 +389,9 @@ export function TaskCanvas({
                         "absolute flex cursor-pointer flex-col justify-between gap-2 rounded-xl border bg-card p-3.5 text-left shadow-xs transition-all",
                         selected
                           ? "border-link-accent ring-1 ring-link-accent/50"
-                          : "border-border hover:border-foreground/35",
+                          : warningRing
+                            ? "border-status-warning/65 hover:border-status-warning"
+                            : "border-border hover:border-foreground/35",
                         !related && "opacity-55",
                       )}
                     >
@@ -374,23 +406,34 @@ export function TaskCanvas({
 
                       <div
                         className="flex items-center gap-1.5 text-[11px] text-muted-foreground"
-                        title={
-                          workerLabel
-                            ? `${task.token_label} → ${workerLabel}`
-                            : `${task.token_label} → ${t("等待接取")}`
-                        }
+                        title={routeTooltip}
                       >
-                        <MuseLogo className="size-3.5" />
-                        {task.worker ? (
-                          <AgentBrandLogo
-                            workerKind={task.worker.worker_kind}
-                            workerName={task.worker.worker_name}
-                            className="size-3.5 text-foreground/85"
-                          />
+                        {reverse ? (
+                          <>
+                            <AgentBrandLogo
+                              workerKind={task.worker?.worker_kind}
+                              workerName={task.worker?.worker_name}
+                              className="size-3.5 text-foreground/85"
+                            />
+                            <ArrowRight className="size-2.5 shrink-0 opacity-60" />
+                            <MuseLogo className="size-3.5" />
+                          </>
                         ) : (
-                          <span className="truncate text-[11px] text-muted-foreground/75">
-                            {t("等待接取")}
-                          </span>
+                          <>
+                            <MuseLogo className="size-3.5" />
+                            <ArrowRight className="size-2.5 shrink-0 opacity-60" />
+                            {task.worker ? (
+                              <AgentBrandLogo
+                                workerKind={task.worker.worker_kind}
+                                workerName={task.worker.worker_name}
+                                className="size-3.5 text-foreground/85"
+                              />
+                            ) : (
+                              <span className="truncate text-[11px] text-muted-foreground/75">
+                                {t("等待接取")}
+                              </span>
+                            )}
+                          </>
                         )}
                         <span className="opacity-60">·</span>
                         <span className="tabular-nums">
@@ -409,6 +452,16 @@ export function TaskCanvas({
                           <Badge variant="secondary" className="gap-1 px-1.5 py-0 text-[10px]">
                             <FileText className="size-2.5" />
                             {t("{0} 个交接件", task.handoff_files.length)}
+                          </Badge>
+                        ) : null}
+                        {task.host_restarted_stale ? (
+                          <Badge variant="warning" className="gap-1 px-1.5 py-0 text-[10px]">
+                            <AlertTriangle className="size-2.5" />
+                            {t("会话可能已断开")}
+                          </Badge>
+                        ) : task.previous_attempt && task.status === "queued" ? (
+                          <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
+                            {t("待接棒")}
                           </Badge>
                         ) : null}
                         {hasDrift ? (
