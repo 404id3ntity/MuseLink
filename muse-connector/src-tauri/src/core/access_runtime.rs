@@ -4840,30 +4840,30 @@ mod tests {
         // returns both authorized and unauthorized paths, and must become dynamically write-protected.
         #[cfg(windows)]
         let (ext_cfg, script_rel) = {
-            let script = allowed_root.join("adapter.ps1");
-            let body = format!(
-                "$null = [Console]::In.ReadToEnd()\n\
-                 @{{ paths = @('{}','{}','{}'); complete = $true }} | ConvertTo-Json -Compress",
-                hit_a.to_string_lossy().replace('\'', "''"),
-                hit_b.to_string_lossy().replace('\'', "''"),
-                hit_outside.to_string_lossy().replace('\'', "''"),
-            );
+            let response_file = base.join("adapter-response.json");
+            let response_json = serde_json::json!({
+                "paths": [hit_a, hit_b, hit_outside],
+                "complete": true
+            });
+            std::fs::write(&response_file, response_json.to_string()).unwrap();
+
+            let script = allowed_root.join("adapter.cmd");
+            let body = format!("@echo off\r\ntype \"{}\"\r\n", response_file.display());
             std::fs::write(&script, body).unwrap();
-            let ps = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
-                .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+            let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                .join("System32")
+                .join("cmd.exe");
             (
                 ExternalSearchConfig {
-                    executable: ps.to_string_lossy().into_owned(),
+                    executable: cmd.to_string_lossy().into_owned(),
                     args: vec![
-                        "-NoProfile".into(),
-                        "-ExecutionPolicy".into(),
-                        "Bypass".into(),
-                        "-File".into(),
+                        "/d".into(),
+                        "/c".into(),
                         script.to_string_lossy().into_owned(),
                     ],
                     fallback_to_built_in: true,
                 },
-                "adapter.ps1",
+                "adapter.cmd",
             )
         };
         #[cfg(unix)]
@@ -5007,17 +5007,16 @@ mod tests {
         // 3) Failing external command falls back to built_in when enabled, or returns ExternalUnavailable when disabled.
         #[cfg(windows)]
         let failing_cfg = {
-            let script = allowed_root.join("fail.ps1");
-            std::fs::write(&script, "exit 9").unwrap();
-            let ps = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
-                .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+            let script = allowed_root.join("fail.cmd");
+            std::fs::write(&script, "@echo off\r\nexit /b 9\r\n").unwrap();
+            let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                .join("System32")
+                .join("cmd.exe");
             ExternalSearchConfig {
-                executable: ps.to_string_lossy().into_owned(),
+                executable: cmd.to_string_lossy().into_owned(),
                 args: vec![
-                    "-NoProfile".into(),
-                    "-ExecutionPolicy".into(),
-                    "Bypass".into(),
-                    "-File".into(),
+                    "/d".into(),
+                    "/c".into(),
                     script.to_string_lossy().into_owned(),
                 ],
                 fallback_to_built_in: true,
