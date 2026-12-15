@@ -6,6 +6,10 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 
 ## [Unreleased]
 
+### Improvements
+- **Tighten background tray refreshes and hidden-window event emissions** ([#55](https://github.com/Aenvo/MuseLink/issues/55)): System tray tooltip and menu updates are now skipped when nothing changed across periodic health checks, background `bridge-log` and `bridge-snapshot` events are no longer pushed while the main window is hidden or not yet created, and reopening the main window immediately pushes the latest snapshot alongside incremental log catch-up.
+  - Added `TrayRenderState` / `TrayRenderCache` diffing in `tray.rs` so unchanged supervisor ticks skip `run_on_main_thread` dispatches and native tray/menu writes altogether (committing cached fields only after successful updates); tracked main-window visibility via `MainWindowVisibility` in `lib.rs` to gate background event loops without polling native window state from Tokio workers, and emit a fresh `bridge-snapshot` when `open_main` or focus restores a hidden window.
+
 ## [v0.6.6] - 2026-12-15
 
 ### Added

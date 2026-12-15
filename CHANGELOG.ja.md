@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 改善
+- **バックグラウンドのトレイ更新と非表示ウィンドウへのイベント配信を最適化**（[#55](https://github.com/Aenvo/MuseLink/issues/55)）：定期巡回で状態や文言に変化がない場合はシステムトレイやメニューのネイティブ更新をスキップし、メインウィンドウが未作成またはトレイに格納されている間は WebView への `bridge-log`・`bridge-snapshot` 配信を抑止します。メインウィンドウを再度開いた際には最新スナップショットを即時配信し、ログも差分補完されます。
+  - `tray.rs` に `TrayRenderState`／`TrayRenderCache` の差分比較を導入し、変化のない巡回では `run_on_main_thread` のスケジュールとプラットフォーム API 呼び出し自体を省略（更新成功した項目のみキャッシュ反映）。`lib.rs` では原子的な `MainWindowVisibility` でメインウィンドウの表示状態を追跡し、Tokio ワーカーからのネイティブ可視状態ポーリングを排除しつつ、`open_main` またはフォーカス復帰時に最新の `bridge-snapshot` を即時再送します。
+
 ## [v0.6.6] - 2026-12-15
 
 ### 新機能

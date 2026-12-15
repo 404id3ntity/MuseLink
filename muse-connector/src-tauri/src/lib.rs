@@ -2155,9 +2155,46 @@ mod updater_tests {
             DisplayPreflight::Ready
         );
     }
+
+    #[test]
+    fn main_window_visibility_tracks_transitions_and_returns_previous_state() {
+        let visibility = MainWindowVisibility::new(false);
+        assert!(!visibility.is_visible());
+        assert!(!visibility.set_visible(true));
+        assert!(visibility.is_visible());
+        assert!(visibility.set_visible(true));
+        assert!(visibility.set_visible(false));
+        assert!(!visibility.is_visible());
+    }
 }
 
 const STARTUP_FAILURE_EXIT_CODE: i32 = 1;
+
+pub(crate) struct MainWindowVisibility(std::sync::atomic::AtomicBool);
+
+impl MainWindowVisibility {
+    fn new(visible: bool) -> Self {
+        Self(std::sync::atomic::AtomicBool::new(visible))
+    }
+
+    fn is_visible(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    fn set_visible(&self, visible: bool) -> bool {
+        self.0.swap(visible, Ordering::AcqRel)
+    }
+}
+
+pub(crate) fn set_main_window_visible(app: &tauri::AppHandle, visible: bool) -> bool {
+    app.try_state::<MainWindowVisibility>()
+        .is_some_and(|state| state.set_visible(visible))
+}
+
+fn is_main_window_visible(app: &tauri::AppHandle) -> bool {
+    app.try_state::<MainWindowVisibility>()
+        .is_some_and(|state| state.is_visible())
+}
 
 fn exit_code_for_request(code: Option<i32>) -> i32 {
     code.unwrap_or(0)
@@ -2318,8 +2355,8 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--autostart"]),
         ))
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::CloseRequested { api, .. } => {
                 let _ = window.set_always_on_top(false);
                 #[cfg(target_os = "macos")]
                 let _ = window.set_visible_on_all_workspaces(false);
@@ -2331,18 +2368,41 @@ pub fn run() {
                     .is_none_or(|state| state.desktop_state().close_to_tray);
                 if close_to_tray {
                     if window.hide().is_ok() {
+                        if window.label() == "main" {
+                            set_main_window_visible(window.app_handle(), false);
+                        }
                         let _ = window.emit("desktop-visibility", false);
                     }
                     api.prevent_close();
                 } else {
+                    if window.label() == "main" {
+                        set_main_window_visible(window.app_handle(), false);
+                    }
                     api.prevent_close();
                     window.app_handle().exit(0);
                 }
             }
+            tauri::WindowEvent::Destroyed if window.label() == "main" => {
+                set_main_window_visible(window.app_handle(), false);
+            }
+            tauri::WindowEvent::Focused(true) if window.label() == "main" => {
+                if !set_main_window_visible(window.app_handle(), true) {
+                    let _ = window.emit("desktop-visibility", true);
+                    if let Some(state) = window.try_state::<Services>() {
+                        let _ = window.emit("bridge-snapshot", state.snapshot());
+                    }
+                }
+            }
+            _ => {}
         })
         .setup(move |app| {
             app.manage(startup.clone());
             app.manage(updater::UpdaterRuntime::default());
+            let initially_visible = app
+                .get_webview_window("main")
+                .and_then(|window| window.is_visible().ok())
+                .unwrap_or(false);
+            app.manage(MainWindowVisibility::new(initially_visible));
             let _ = app.notification().on_action({
                 let handle = app.handle().clone();
                 move |performed| {
@@ -2384,8 +2444,8 @@ pub fn run() {
             let events = startup.clone();
             tauri::async_runtime::spawn(async move {
                 while status.changed().await.is_ok() {
-                    if let Some(window) = handle.get_webview_window("main")
-                        && window.is_visible().unwrap_or(false)
+                    if is_main_window_visible(&handle)
+                        && let Some(window) = handle.get_webview_window("main")
                     {
                         let _ = window.emit("bridge-snapshot", events.snapshot());
                     }
@@ -2397,10 +2457,18 @@ pub fn run() {
                     loop {
                         match receiver.recv().await {
                             Ok(record) => {
-                                let _ = handle.emit("bridge-log", record);
+                                if is_main_window_visible(&handle)
+                                    && let Some(window) = handle.get_webview_window("main")
+                                {
+                                    let _ = window.emit("bridge-log", record);
+                                }
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                let _ = handle.emit("bridge-log-gap", ());
+                                if is_main_window_visible(&handle)
+                                    && let Some(window) = handle.get_webview_window("main")
+                                {
+                                    let _ = window.emit("bridge-log-gap", ());
+                                }
                             }
                             Err(_) => break,
                         }
@@ -2455,8 +2523,6 @@ pub fn run() {
                                                 tauri::UserAttentionType::Critical,
                                             ));
                                             let _ = window.set_focus();
-                                            let _ =
-                                                window.emit("bridge-snapshot", events.snapshot());
                                         }
                                         // macOS 全屏应用 Space 会隔离其他应用的普通 NSWindow，未聚焦时补发系统通知横幅
                                         // 确保用户即便在全屏应用中也能收到右上角提醒，点击横幅即可直达审批弹窗。
@@ -2479,7 +2545,10 @@ pub fn run() {
                                 }
                                 ApprovalEvent::Drained => {
                                     if let Some(window) = main_handle.get_webview_window("main") {
-                                        let _ = window.emit("bridge-snapshot", events.snapshot());
+                                        if visible {
+                                            let _ =
+                                                window.emit("bridge-snapshot", events.snapshot());
+                                        }
                                         if !has_local_prompt(&events) {
                                             if approval_topmost.swap(false, Ordering::AcqRel) {
                                                 let _ = window.set_always_on_top(false);
@@ -2490,6 +2559,7 @@ pub fn run() {
                                             if auto_shown.swap(false, Ordering::AcqRel)
                                                 && window.hide().is_ok()
                                             {
+                                                set_main_window_visible(&main_handle, false);
                                                 let _ = window.emit("desktop-visibility", false);
                                                 #[cfg(target_os = "macos")]
                                                 let _ = main_handle.hide();
@@ -2548,7 +2618,6 @@ pub fn run() {
                                             tauri::UserAttentionType::Critical,
                                         ));
                                         let _ = window.set_focus();
-                                        let _ = window.emit("bridge-snapshot", events.snapshot());
                                     }
                                     #[cfg(target_os = "macos")]
                                     if !was_focused {
@@ -2563,7 +2632,10 @@ pub fn run() {
                                 }
                                 SwitchPromptEvent::Drained => {
                                     if let Some(window) = main_handle.get_webview_window("main") {
-                                        let _ = window.emit("bridge-snapshot", events.snapshot());
+                                        if visible {
+                                            let _ =
+                                                window.emit("bridge-snapshot", events.snapshot());
+                                        }
                                         if !has_local_prompt(&events) {
                                             if approval_topmost.swap(false, Ordering::AcqRel) {
                                                 let _ = window.set_always_on_top(false);
@@ -2574,6 +2646,7 @@ pub fn run() {
                                             if auto_shown.swap(false, Ordering::AcqRel)
                                                 && window.hide().is_ok()
                                             {
+                                                set_main_window_visible(&main_handle, false);
                                                 let _ = window.emit("desktop-visibility", false);
                                                 #[cfg(target_os = "macos")]
                                                 let _ = main_handle.hide();

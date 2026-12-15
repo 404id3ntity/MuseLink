@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 优化
+- **收紧后台托盘刷新与隐藏窗口事件推送**（[#55](https://github.com/Aenvo/MuseLink/issues/55)）：系统托盘在巡检周期内状态与文案未变化时不再重复调用平台托盘/菜单接口，主窗口未创建或隐藏至托盘期间不再向 WebView 持续推送 `bridge-log` 与 `bridge-snapshot` 事件，重新打开主窗口时立即补发最新快照并同步拉取增量日志。
+  - 在 `tray.rs` 中引入 `TrayRenderState` / `TrayRenderCache` 差量比对，托盘提示词、菜单项文案、可用态与菜单结构均未变化时直接在后台跳过 `run_on_main_thread` 调度与平台控件写入，并仅在对应项调用成功后提交缓存；在 `lib.rs` 中以原子状态 `MainWindowVisibility` 追踪主窗口显隐并在 `open_main` / 隐藏恢复聚焦时即时补发 `bridge-snapshot`，避免后台 Tokio 线程周期性跨线程查询窗口可见性或向隐藏/未创建的 WebView 持续投递事件。
+
 ## [v0.6.6] - 2026-12-15
 
 ### 新增功能

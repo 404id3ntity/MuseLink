@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 개선
+- **백그라운드 트레이 갱신 및 숨겨진 창 이벤트 전송 최적화** ([#55](https://github.com/Aenvo/MuseLink/issues/55)): 정기 상태 점검에서 표시 내용에 변화가 없으면 시스템 트레이와 메뉴의 네이티브 갱신을 건너뛰고, 메인 창이 아직 생성되지 않았거나 트레이에 숨겨진 동안에는 WebView로의 `bridge-log`·`bridge-snapshot` 전송을 중단합니다. 메인 창을 다시 열면 최신 스냅샷을 즉시 보강 전송하고 로그도 순번 기준으로 누락분 없이 보완합니다.
+  - `tray.rs`에 `TrayRenderState` / `TrayRenderCache` 차분 비교를 도입해 변경이 없는 주기에서는 `run_on_main_thread` 예약과 플랫폼 위젯 호출 자체를 생략하고 갱신에 성공한 항목만 캐시에 반영하도록 했습니다. `lib.rs`에서는 원자적 `MainWindowVisibility`로 메인 창 표시 상태를 추적해 Tokio 워커의 주기적 네이티브 창 상태 조회를 제거하고, `open_main` 또는 숨김 해제 포커스 복원 시 최신 `bridge-snapshot`을 즉시 재전송합니다.
+
 ## [v0.6.6] - 2026-12-15
 
 ### 신규 기능
