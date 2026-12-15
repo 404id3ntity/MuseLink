@@ -6,6 +6,15 @@
 
 ## [Unreleased]
 
+### 新增功能
+- **开放搜索引擎选择与受控外部搜索命令（JSON v1 协议）**（[#56](https://github.com/Aenvo/MuseLink/issues/56)，感谢 [@Dusk541](https://github.com/Dusk541) 建议）：在「设置 → 数据」新增搜索引擎选项，支持「自动」「仅内置索引」（切换后立即停止并回收托管 Everything 进程，释放常驻内存）与「外部搜索命令」，让已有 Arke、Listary 等全盘搜索工具的用户可直接接入本机搜索程序，并提供一键「测试搜索」与失败自动回退内置索引开关。
+  - 新增 `core/external_search.rs` 实现跨平台 JSON v1 stdin/stdout 协议（`stdin` 传 `{"version":1,"query","regex":false,"case_sensitive":false,"extensions":[...],"limit","roots"}`，`stdout` 支持 `{"paths":[...],"complete":true}`、`{"entries":[{"path":...}]}`、纯路径数组及结构化错误 `{"error":{"code","message"}}`），严格以无 Shell `argv` 数组启动、复用 `env_scrub` 剥离敏感凭证与 `MUSE_*` 变量、绑定 Windows `ChildJob` / Unix `setsid`+`killpg` 进程树清理并强制 2.5 秒超时与 8 MiB 输出上限。
+  - 配置仅限本机桌面端修改（不暴露任何 `/agent/v1` 或 `/approval` 写入口）；`AccessRuntime` 动态将已配置的外部可执行文件与参数中引用的本地脚本纳入 `write_protected` 写保护防 AI 篡改提权，外部返回路径统一经 `search.rs::external_entry` 完成授权根、敏感目录、子目录令牌与符号链接/重解析点二次过滤。
+
+### 修复
+- **启动失败退出码规范化与 Linux 图形环境前置预检**（[#55](https://github.com/Aenvo/MuseLink/issues/55)，感谢 [@julian-lin-labs](https://github.com/julian-lin-labs) 反馈）：启动配置发现失败、桌面应用初始化失败或 Linux 缺少可用图形会话 / GTK 初始化失败时，进程现会向标准错误输出与运行日志写入清晰报错并以非零状态码干净退出，避免静默返回 `0` 或反复触发 `SIGABRT` core-dump，使 systemd `Restart=on-failure` 等服务拉起机制正常工作。
+  - 在 `lib.rs` 中将 `RuntimeProfile::discover()` 与 `tauri::Builder::build()` 失败改为写入运行日志与 `stderr` 后返回退出码 `1`，在 `RunEvent::ExitRequested` 中透传原始退出码而不再硬编码 `0`；在 Linux 侧进入 Tauri 之前新增 `DISPLAY` / `WAYLAND_DISPLAY` 检查及基于 `RTLD_DEFAULT` / `libgtk-3.so.0` 的 `gtk_init_check` 预检（符号不可用时静默跳过，不阻塞正常桌面启动）。
+
 ## [v0.6.5] - 2026-12-14
 
 ### 优化
