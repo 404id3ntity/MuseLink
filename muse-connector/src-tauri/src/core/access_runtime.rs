@@ -673,6 +673,10 @@ impl AccessRuntime {
             && write_roots.iter().any(|(alias, path)| {
                 !super::access::is_network_path(path) && read_roots.get(alias) == Some(path)
             });
+        let effective_agent_tasks = record.enabled
+            && write_roots.iter().any(|(alias, path)| {
+                !super::access::is_network_path(path) && read_roots.get(alias) == Some(path)
+            });
         let mut union = BTreeSet::new();
         for alias in search_roots
             .keys()
@@ -718,6 +722,7 @@ impl AccessRuntime {
             token_hint: record.token_hint.clone(),
             enabled: record.enabled,
             scopes: record.scopes,
+            agent_task_inbox_mode: record.agent_task_inbox_mode,
             roots: record
                 .roots
                 .as_ref()
@@ -728,6 +733,7 @@ impl AccessRuntime {
             effective_read,
             effective_write,
             effective_exec,
+            effective_agent_tasks,
             effective_roots: union.into_iter().collect(),
             has_effective_grant,
             has_pending_secret,
@@ -892,6 +898,7 @@ impl AccessRuntime {
             token_hint,
             enabled: true,
             scopes: draft.scopes,
+            agent_task_inbox_mode: draft.agent_task_inbox_mode,
             roots,
             created_at: now_iso(),
             last_used_at: None,
@@ -959,6 +966,7 @@ impl AccessRuntime {
             entry.record.note = note;
             entry.record.enabled = update.enabled;
             entry.record.scopes = update.scopes;
+            entry.record.agent_task_inbox_mode = update.agent_task_inbox_mode;
             entry.record.roots = roots;
             let updated_record = entry.record.clone();
             agent_tokens::save_store(&self.agent_tokens_path, &next)
@@ -3289,6 +3297,7 @@ mod tests {
                     note: "backend".into(),
                     scopes: AgentTokenScopes::default(),
                     roots: None,
+                    agent_task_inbox_mode: Default::default(),
                 },
                 false,
                 |secret| redaction = secret.into(),
@@ -3918,8 +3927,10 @@ mod tests {
                         read: true,
                         write: false,
                         exec: false,
+                        agent_tasks: false,
                     },
                     roots: Some(BTreeSet::from(["workspace/frontend".into()])),
+                    agent_task_inbox_mode: Default::default(),
                 },
                 false,
                 |_| {},
@@ -4068,8 +4079,10 @@ mod tests {
                         read: true,
                         write: true,
                         exec: true,
+                        agent_tasks: false,
                     },
                     roots: Some(BTreeSet::from(["orders".into()])),
+                    agent_task_inbox_mode: Default::default(),
                 },
                 true,
                 |_| {},
@@ -4115,8 +4128,10 @@ mod tests {
                         read: true,
                         write: true,
                         exec: true,
+                        agent_tasks: false,
                     },
                     roots: None,
+                    agent_task_inbox_mode: Default::default(),
                 },
                 true,
                 |_| {},
@@ -4189,8 +4204,10 @@ mod tests {
                         read: true,
                         write: true,
                         exec: true,
+                        agent_tasks: false,
                     },
                     roots: None,
+                    agent_task_inbox_mode: Default::default(),
                 },
                 true,
                 |_| {},
@@ -4371,8 +4388,10 @@ mod tests {
                         read: true,
                         write: false,
                         exec: false,
+                        agent_tasks: false,
                     },
                     roots: Some(BTreeSet::from(["work/allowed".into()])),
+                    agent_task_inbox_mode: Default::default(),
                 },
                 false,
                 |_| {},
@@ -4387,8 +4406,10 @@ mod tests {
                         read: true,
                         write: false,
                         exec: false,
+                        agent_tasks: false,
                     },
                     roots: None,
+                    agent_task_inbox_mode: Default::default(),
                 },
                 false,
                 |_| {},
@@ -4468,8 +4489,10 @@ mod tests {
                         read: true,
                         write: false,
                         exec: false,
+                        agent_tasks: false,
                     },
                     roots: Some(std::collections::BTreeSet::from(["work/sub".into()])),
+                    agent_task_inbox_mode: Default::default(),
                 },
                 false,
                 |_| {},

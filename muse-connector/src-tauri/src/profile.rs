@@ -431,6 +431,12 @@ pub struct DesktopState {
     pub device_name: String,
     pub device_name_update: Option<DeviceNameUpdate>,
     pub exec_enabled: bool,
+    #[serde(default)]
+    pub agent_tasks_enabled: bool,
+    #[serde(default)]
+    pub agent_task_workspace_mode: crate::core::agent_tasks::WorkspaceMode,
+    #[serde(default)]
+    pub agent_task_inbox_mode: crate::core::agent_tokens::AgentTaskInboxMode,
     pub remote_approval_enabled: bool,
     pub remote_approval_mode: crate::core::remote_approval::RemoteApprovalMode,
     pub legacy_api_enabled: bool,
@@ -452,6 +458,9 @@ impl Default for DesktopState {
             device_name: String::new(),
             device_name_update: None,
             exec_enabled: false,
+            agent_tasks_enabled: false,
+            agent_task_workspace_mode: crate::core::agent_tasks::WorkspaceMode::default(),
+            agent_task_inbox_mode: crate::core::agent_tokens::AgentTaskInboxMode::default(),
             remote_approval_enabled: false,
             remote_approval_mode: crate::core::remote_approval::RemoteApprovalMode::default(),
             legacy_api_enabled: false,

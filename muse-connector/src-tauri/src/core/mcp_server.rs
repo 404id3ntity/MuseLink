@@ -1,0 +1,773 @@
+//! 本地受控 Streamable HTTP MCP Server（仅绑定 127.0.0.1 + 独立本地 Bearer Token）。
+//! 为 Antigravity、Cursor、Codex、Claude Code 及第三方多 Agent 编排器（如 Orca）提供统一任务接入通道。
+//! 安全边界：
+//! - 仅回环监听，绝不经 Tailscale / Cloudflare 隧道暴露；
+//! - 本地 Token（`mcp_...`）与远程 `mfa_` 令牌及 `/approval` `mas_` Cookie 严格三向隔离；
+//! - 校验 Host 与 Origin 防 DNS Rebinding / 浏览器跨站请求；
+//! - 绝不暴露未过审批（`awaiting_approval`）的任务或 MuseLink 凭证。
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::Response;
+use axum::routing::{get, post};
+use serde_json::{Value, json};
+use subtle::ConstantTimeEq;
+use tokio::sync::watch;
+
+use super::agent_tasks::{
+    AgentTaskRuntime, AgentTaskStatus, ChecklistItem, PlanSubmitInput, ResultSubmitInput,
+    TaskError, VerificationRun, WorkerIdentity,
+};
+use super::token;
+
+pub const DEFAULT_MCP_PORT: u16 = 18796;
+pub const DEV_MCP_PORT: u16 = 18797;
+pub const LOCAL_MCP_TOKEN_PREFIX: &str = "mcp_";
+const LOCAL_MCP_TOKEN_FILE: &str = "local-mcp-token";
+const MAX_MCP_BODY_BYTES: usize = 256 * 1024;
+const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+
+#[derive(Clone)]
+pub struct LocalMcpState {
+    tasks: Arc<AgentTaskRuntime>,
+    token_secret: Arc<RwLock<String>>,
+    token_path: PathBuf,
+}
+
+impl LocalMcpState {
+    pub fn open(bridge_home: &Path, tasks: Arc<AgentTaskRuntime>) -> Self {
+        let token_path = bridge_home.join(LOCAL_MCP_TOKEN_FILE);
+        let secret = load_or_create_token(&token_path);
+        Self {
+            tasks,
+            token_secret: Arc::new(RwLock::new(secret)),
+            token_path,
+        }
+    }
+
+    pub fn token_secret(&self) -> String {
+        self.token_secret.read().unwrap().clone()
+    }
+
+    pub fn token_hint(&self) -> String {
+        mask_mcp_token(&self.token_secret())
+    }
+
+    pub fn rotate_token(&self) -> Result<String, String> {
+        let next = format!("{LOCAL_MCP_TOKEN_PREFIX}{}", token::generate());
+        token::save_bytes(&self.token_path, next.as_bytes())
+            .map_err(|e| format!("failed to persist local MCP token: {e}"))?;
+        *self.token_secret.write().unwrap() = next.clone();
+        Ok(next)
+    }
+
+    fn verify_bearer(&self, headers: &HeaderMap) -> bool {
+        let Some(raw) = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+        else {
+            return false;
+        };
+        let Some(provided) = raw.strip_prefix("Bearer ").map(str::trim) else {
+            return false;
+        };
+        let expected = self.token_secret.read().unwrap();
+        let a = provided.as_bytes();
+        let b = expected.as_bytes();
+        a.len() == b.len() && bool::from(a.ct_eq(b))
+    }
+}
+
+fn load_or_create_token(path: &Path) -> String {
+    if let Ok(existing) = token::load_limited(path, 128)
+        && existing.starts_with(LOCAL_MCP_TOKEN_PREFIX)
+        && existing.len() >= 24
+    {
+        return existing;
+    }
+    let fresh = format!("{LOCAL_MCP_TOKEN_PREFIX}{}", token::generate());
+    let _ = token::save_bytes(path, fresh.as_bytes());
+    fresh
+}
+
+pub fn mask_mcp_token(secret: &str) -> String {
+    let body = secret
+        .strip_prefix(LOCAL_MCP_TOKEN_PREFIX)
+        .unwrap_or(secret);
+    if body.len() >= 8 {
+        format!(
+            "{LOCAL_MCP_TOKEN_PREFIX}{}…{}",
+            &body[..4],
+            &body[body.len() - 4..]
+        )
+    } else {
+        format!("{LOCAL_MCP_TOKEN_PREFIX}…")
+    }
+}
+
+pub fn router(state: LocalMcpState) -> Router {
+    Router::new()
+        .route(
+            "/mcp",
+            post(handle_mcp_post)
+                .get(handle_mcp_get)
+                .delete(handle_mcp_delete),
+        )
+        .route("/health", get(handle_health))
+        .with_state(state)
+}
+
+/// Bind exclusively to loopback `127.0.0.1` (trying `preferred_port`, then falling back to an OS-assigned port).
+pub async fn bind_loopback(preferred_port: u16) -> std::io::Result<(tokio::net::TcpListener, u16)> {
+    match tokio::net::TcpListener::bind(("127.0.0.1", preferred_port)).await {
+        Ok(listener) => {
+            let port = listener.local_addr()?.port();
+            Ok((listener, port))
+        }
+        Err(_) => {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+            let port = listener.local_addr()?.port();
+            Ok((listener, port))
+        }
+    }
+}
+
+pub async fn serve_listener(
+    state: LocalMcpState,
+    listener: tokio::net::TcpListener,
+    mut shutdown: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = shutdown.changed().await;
+        })
+        .await
+}
+
+fn validate_loopback_headers(headers: &HeaderMap) -> Result<(), Response> {
+    if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        let host_only = host.split(':').next().unwrap_or(host);
+        let is_local = host_only.eq_ignore_ascii_case("127.0.0.1")
+            || host_only.eq_ignore_ascii_case("localhost")
+            || host.starts_with("[::1]");
+        if !is_local {
+            return Err(json_resp(
+                StatusCode::FORBIDDEN,
+                json!({"error": "host_not_loopback"}),
+            ));
+        }
+    }
+    // Reject browser cross-origin calls (DNS rebinding / CSRF defense).
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let is_local_origin = origin.starts_with("http://127.0.0.1")
+            || origin.starts_with("http://localhost")
+            || origin.starts_with("http://[::1]");
+        if !is_local_origin {
+            return Err(json_resp(
+                StatusCode::FORBIDDEN,
+                json!({"error": "origin_forbidden"}),
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn handle_health(State(state): State<LocalMcpState>, req: Request) -> Response {
+    if let Err(resp) = validate_loopback_headers(req.headers()) {
+        return resp;
+    }
+    json_resp(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "service": "muselink-local-mcp",
+            "enabled": state.tasks.is_enabled(),
+        }),
+    )
+}
+
+async fn handle_mcp_get(State(state): State<LocalMcpState>, req: Request) -> Response {
+    if let Err(resp) = validate_loopback_headers(req.headers()) {
+        return resp;
+    }
+    if !state.verify_bearer(req.headers()) {
+        return unauthorized_resp();
+    }
+    Response::builder()
+        .status(StatusCode::METHOD_NOT_ALLOWED)
+        .header(header::ALLOW, "POST, DELETE")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::empty())
+        .unwrap()
+}
+
+async fn handle_mcp_delete(State(state): State<LocalMcpState>, req: Request) -> Response {
+    if let Err(resp) = validate_loopback_headers(req.headers()) {
+        return resp;
+    }
+    if !state.verify_bearer(req.headers()) {
+        return unauthorized_resp();
+    }
+    Response::builder()
+        .status(StatusCode::NO_CONTENT)
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::empty())
+        .unwrap()
+}
+
+async fn handle_mcp_post(State(state): State<LocalMcpState>, req: Request) -> Response {
+    let (parts, body) = req.into_parts();
+    if let Err(resp) = validate_loopback_headers(&parts.headers) {
+        return resp;
+    }
+    if !state.verify_bearer(&parts.headers) {
+        return unauthorized_resp();
+    }
+    let Ok(bytes) = to_bytes(body, MAX_MCP_BODY_BYTES).await else {
+        return json_resp(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            jsonrpc_error(Value::Null, -32600, "request body too large"),
+        );
+    };
+    let Ok(payload) = serde_json::from_slice::<Value>(&bytes) else {
+        return json_resp(
+            StatusCode::BAD_REQUEST,
+            jsonrpc_error(Value::Null, -32700, "invalid JSON-RPC payload"),
+        );
+    };
+
+    let id = payload.get("id").cloned();
+    let method = payload
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let params = payload.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    // JSON-RPC notifications have no "id".
+    if id.is_none() || method.starts_with("notifications/") {
+        return Response::builder()
+            .status(StatusCode::ACCEPTED)
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(Body::empty())
+            .unwrap();
+    }
+    let rpc_id = id.unwrap_or(Value::Null);
+
+    match method.as_str() {
+        "initialize" => json_resp(
+            StatusCode::OK,
+            json!({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": {
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {
+                        "tools": { "listChanged": false }
+                    },
+                    "serverInfo": {
+                        "name": "muselink-local-mcp",
+                        "version": env!("CARGO_PKG_VERSION")
+                    },
+                    "instructions": "MuseLink local agent task bridge. Use muselink_list_tasks to discover approved tasks, muselink_claim_task to lock one, follow require_plan_review when enabled, ask clarifications via muselink_ask_clarification instead of guessing, and finish with muselink_submit_result."
+                }
+            }),
+        ),
+        "ping" => json_resp(
+            StatusCode::OK,
+            json!({ "jsonrpc": "2.0", "id": rpc_id, "result": {} }),
+        ),
+        "tools/list" => json_resp(
+            StatusCode::OK,
+            json!({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": {
+                    "tools": tool_definitions()
+                }
+            }),
+        ),
+        "tools/call" => {
+            let tool_name = params
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let tasks = state.tasks.clone();
+            let call_res =
+                tokio::task::spawn_blocking(move || dispatch_tool(&tasks, &tool_name, args))
+                    .await
+                    .unwrap_or_else(|_| Err("internal worker thread failure".to_owned()));
+            match call_res {
+                Ok(value) => {
+                    let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into());
+                    json_resp(
+                        StatusCode::OK,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": rpc_id,
+                            "result": {
+                                "content": [{ "type": "text", "text": text }],
+                                "structuredContent": value,
+                                "isError": false
+                            }
+                        }),
+                    )
+                }
+                Err(msg) => json_resp(
+                    StatusCode::OK,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "result": {
+                            "content": [{ "type": "text", "text": msg }],
+                            "isError": true
+                        }
+                    }),
+                ),
+            }
+        }
+        _ => json_resp(
+            StatusCode::OK,
+            jsonrpc_error(rpc_id, -32601, &format!("method not found: {method}")),
+        ),
+    }
+}
+
+fn dispatch_tool(tasks: &AgentTaskRuntime, name: &str, args: Value) -> Result<Value, String> {
+    if !tasks.is_enabled() {
+        return Err("MuseLink Agent Tasks are currently disabled.".to_owned());
+    }
+    match name {
+        "muselink_list_tasks" => {
+            let space_id = args.get("space_id").and_then(Value::as_str);
+            let status_filter = args
+                .get("status")
+                .and_then(Value::as_str)
+                .and_then(|s| serde_json::from_value::<AgentTaskStatus>(json!(s)).ok());
+            let items = tasks.list_tasks_for_mcp(space_id, status_filter);
+            Ok(json!({ "tasks": items, "count": items.len() }))
+        }
+        "muselink_claim_task" => {
+            let task_id = req_str(&args, "task_id")?;
+            let worker = WorkerIdentity {
+                worker_kind: req_str(&args, "worker_kind")?.to_owned(),
+                worker_id: req_str(&args, "worker_id")?.to_owned(),
+                worker_name: args
+                    .get("worker_name")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                worker_session_id: args
+                    .get("worker_session_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                external_ref: args.get("external_ref").cloned(),
+            };
+            let ext_wt = args.get("external_worktree_path").and_then(Value::as_str);
+            let payload = tasks
+                .claim_task(task_id, worker, ext_wt)
+                .map_err(map_task_err)?;
+            serde_json::to_value(payload).map_err(|e| e.to_string())
+        }
+        "muselink_submit_plan" => {
+            let task_id = req_str(&args, "task_id")?;
+            let worker_id = req_str(&args, "worker_id")?;
+            let summary = req_str(&args, "summary")?.to_owned();
+            let files_to_touch = string_array(&args, "files_to_touch");
+            let risks = string_array(&args, "risks");
+            let view = tasks
+                .submit_plan(
+                    task_id,
+                    worker_id,
+                    PlanSubmitInput {
+                        summary,
+                        files_to_touch,
+                        risks,
+                    },
+                )
+                .map_err(map_task_err)?;
+            serde_json::to_value(view).map_err(|e| e.to_string())
+        }
+        "muselink_ask_clarification" => {
+            let task_id = req_str(&args, "task_id")?;
+            let worker_id = req_str(&args, "worker_id")?;
+            let question = req_str(&args, "question")?;
+            let options = string_array(&args, "options");
+            let view = tasks
+                .ask_clarification(task_id, worker_id, question, options)
+                .map_err(map_task_err)?;
+            serde_json::to_value(view).map_err(|e| e.to_string())
+        }
+        "muselink_poll_reply" => {
+            let task_id = req_str(&args, "task_id")?;
+            let since_event = args.get("since_event").and_then(Value::as_u64).unwrap_or(0);
+            let wait_ms = args
+                .get("wait_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(15_000);
+            let view = tasks
+                .wait_for_change(None, task_id, since_event, wait_ms)
+                .map_err(map_task_err)?;
+            serde_json::to_value(view).map_err(|e| e.to_string())
+        }
+        "muselink_submit_result" => {
+            let task_id = req_str(&args, "task_id")?;
+            let worker_id = req_str(&args, "worker_id")?;
+            let summary = req_str(&args, "summary")?.to_owned();
+            let checklist: Vec<ChecklistItem> = args
+                .get("checklist")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            let verification_runs: Vec<VerificationRun> = args
+                .get("verification_runs")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            let external_ref = args.get("external_ref").cloned();
+            let self_reported_usage = args.get("self_reported_usage").cloned();
+            let result = tasks
+                .submit_result(
+                    task_id,
+                    worker_id,
+                    ResultSubmitInput {
+                        summary,
+                        checklist,
+                        verification_runs,
+                        external_ref,
+                        self_reported_usage,
+                    },
+                )
+                .map_err(map_task_err)?;
+            serde_json::to_value(result).map_err(|e| e.to_string())
+        }
+        _ => Err(format!("unknown MCP tool: {name}")),
+    }
+}
+
+fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("missing required string argument: {key}"))
+}
+
+fn string_array(args: &Value, key: &str) -> Vec<String> {
+    args.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn map_task_err(err: TaskError) -> String {
+    err.message().to_owned()
+}
+
+fn unauthorized_resp() -> Response {
+    json_resp(
+        StatusCode::UNAUTHORIZED,
+        json!({"error": "unauthorized", "message": "valid local MCP Bearer token required"}),
+    )
+}
+
+fn jsonrpc_error(id: Value, code: i32, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message }
+    })
+}
+
+fn json_resp(status: StatusCode, body: Value) -> Response {
+    let bytes = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(bytes))
+        .unwrap()
+}
+
+fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "muselink_list_tasks",
+            "description": "List approved Muse tasks waiting in the local MuseLink inbox or currently active. Unapproved tasks are never visible.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "space_id": { "type": "string", "description": "Optional task space ID filter" },
+                    "status": { "type": "string", "description": "Optional status filter (e.g. queued, running, planning)" }
+                }
+            }
+        },
+        {
+            "name": "muselink_claim_task",
+            "description": "Atomically claim a queued task (CAS lock). Returns the full task spec, acceptance criteria, boundary notice, and effective_cwd (isolated git worktree when enabled).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["task_id", "worker_kind", "worker_id"],
+                "properties": {
+                    "task_id": { "type": "string" },
+                    "worker_kind": { "type": "string", "description": "Client kind, e.g. antigravity, cursor, codex, claude_code, orca" },
+                    "worker_id": { "type": "string", "description": "Unique identifier for this worker session" },
+                    "worker_name": { "type": "string", "description": "Human-readable client display name" },
+                    "worker_session_id": { "type": "string" },
+                    "external_worktree_path": { "type": "string", "description": "Optional path if an external orchestrator (e.g. Orca) manages the worktree" },
+                    "external_ref": { "type": "object" }
+                }
+            }
+        },
+        {
+            "name": "muselink_submit_plan",
+            "description": "Submit a concise execution plan before editing files when require_plan_review is true.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["task_id", "worker_id", "summary", "files_to_touch"],
+                "properties": {
+                    "task_id": { "type": "string" },
+                    "worker_id": { "type": "string" },
+                    "summary": { "type": "string" },
+                    "files_to_touch": { "type": "array", "items": { "type": "string" } },
+                    "risks": { "type": "array", "items": { "type": "string" } }
+                }
+            }
+        },
+        {
+            "name": "muselink_ask_clarification",
+            "description": "Pause execution and ask Muse or the user a concrete question instead of guessing on ambiguous requirements.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["task_id", "worker_id", "question"],
+                "properties": {
+                    "task_id": { "type": "string" },
+                    "worker_id": { "type": "string" },
+                    "question": { "type": "string" },
+                    "options": { "type": "array", "items": { "type": "string" } }
+                }
+            }
+        },
+        {
+            "name": "muselink_poll_reply",
+            "description": "Long-poll a task until plan review decision, clarification answer, acceptance, or revision feedback arrives.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["task_id"],
+                "properties": {
+                    "task_id": { "type": "string" },
+                    "since_event": { "type": "integer", "minimum": 0 },
+                    "wait_ms": { "type": "integer", "minimum": 0, "maximum": 25000 }
+                }
+            }
+        },
+        {
+            "name": "muselink_submit_result",
+            "description": "Submit structured work results, verification command exit codes, and checklist statuses. MuseLink independently computes Git diff evidence and drift warnings.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["task_id", "worker_id", "summary"],
+                "properties": {
+                    "task_id": { "type": "string" },
+                    "worker_id": { "type": "string" },
+                    "summary": { "type": "string" },
+                    "verification_runs": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["command", "exit_code"],
+                            "properties": {
+                                "command": { "type": "string" },
+                                "exit_code": { "type": "integer" },
+                                "summary": { "type": "string" }
+                            }
+                        }
+                    },
+                    "checklist": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["criterion", "status"],
+                            "properties": {
+                                "criterion": { "type": "string" },
+                                "status": { "type": "string", "enum": ["passed", "failed", "blocked"] },
+                                "evidence": { "type": "string" }
+                            }
+                        }
+                    },
+                    "external_ref": { "type": "object" },
+                    "self_reported_usage": { "type": "object" }
+                }
+            }
+        }
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use tower::ServiceExt;
+
+    use crate::core::access::{AccessPolicy, GrantScope, ScopeMode};
+    use crate::core::access_runtime::AccessRuntime;
+    use crate::core::agent_tasks::{AgentTaskSubmitRequest, WorkspaceMode};
+    use crate::core::agent_tokens::{AgentPrincipal, AgentTaskInboxMode, AgentTokenScopes};
+    use crate::profile::{ProfileKind, RuntimeProfile};
+
+    #[tokio::test]
+    async fn mcp_jsonrpc_auth_and_end_to_end_task_flow() {
+        let base = std::env::temp_dir().join(format!("muselink-mcp-test-{}", token::generate()));
+        let home = base.join("home");
+        let root_dir = base.join("workspace");
+        let proj = root_dir.join("demo");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let policy = AccessPolicy {
+            mode: ScopeMode::Folders,
+            roots: BTreeMap::from([("work".to_owned(), root_dir)]),
+            network_roots: BTreeMap::new(),
+            folder_grants: None,
+            disks: None,
+            search: GrantScope::Folders,
+            read: GrantScope::Folders,
+            write: GrantScope::Folders,
+        };
+        let profile = RuntimeProfile {
+            kind: ProfileKind::Production,
+            onboarding_qa: false,
+            home: home.clone(),
+        };
+        let (access, _) = AccessRuntime::open(&profile);
+        access.save_and_reconcile(policy, true, || {}).unwrap();
+        let rt = AgentTaskRuntime::new(
+            &home,
+            true,
+            WorkspaceMode::Inplace,
+            AgentTaskInboxMode::NotifyDirect,
+            access,
+        );
+        let mcp_state = LocalMcpState::open(&home, rt.clone());
+        let secret = mcp_state.token_secret();
+        let app = router(mcp_state);
+
+        // 1. Unauthenticated request is rejected (401).
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::HOST, "127.0.0.1:18796")
+            .body(Body::from(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Non-loopback Origin is rejected (403).
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::HOST, "127.0.0.1:18796")
+            .header(header::ORIGIN, "https://evil.example")
+            .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+            .body(Body::from(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 3. Submit approved task (notify_direct) & claim via MCP tools/call.
+        let principal = AgentPrincipal {
+            token_id: "tok_mcp".to_owned(),
+            muse_name: Some("Muse".to_owned()),
+            previous_muse_name: None,
+            note: String::new(),
+            token_hint: "mfa_mcp…1234".to_owned(),
+            scopes: AgentTokenScopes {
+                search: true,
+                read: true,
+                write: true,
+                exec: false,
+                agent_tasks: true,
+            },
+            agent_task_inbox_mode: AgentTaskInboxMode::NotifyDirect,
+            roots: None,
+        };
+        let (_, submitted) = rt
+            .submit_task(
+                &principal,
+                AgentTaskSubmitRequest {
+                    title: "MCP smoke task".to_owned(),
+                    goal: "Verify local MCP tool flow".to_owned(),
+                    root: "work".to_owned(),
+                    cwd: "demo".to_owned(),
+                    acceptance_criteria: vec!["ok".to_owned()],
+                    out_of_scope: vec!["none".to_owned()],
+                    scope_paths: vec![],
+                    context_refs: vec![],
+                    instructions: None,
+                    require_plan_review: false,
+                    workspace_mode: Some(WorkspaceMode::Inplace),
+                    space: None,
+                    parent_task_id: None,
+                    depends_on: vec![],
+                    timeout_sec: None,
+                    max_revisions: None,
+                    idempotency_key: "mcp-idem-1".to_owned(),
+                },
+                "127.0.0.1",
+            )
+            .unwrap();
+
+        let call_body = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "muselink_claim_task",
+                "arguments": {
+                    "task_id": submitted.task_id,
+                    "worker_kind": "antigravity",
+                    "worker_id": "agy-session-1",
+                    "worker_name": "Antigravity"
+                }
+            }
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::HOST, "127.0.0.1:18796")
+            .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+            .body(Body::from(serde_json::to_vec(&call_body).unwrap()))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let raw = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        let body_json: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(body_json["result"]["isError"], json!(false));
+        assert_eq!(
+            body_json["result"]["structuredContent"]["status"],
+            json!("running")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

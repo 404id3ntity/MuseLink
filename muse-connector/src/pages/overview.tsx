@@ -185,7 +185,7 @@ export default function Overview({ bridge, confirm, guideVisible, guiding, guide
           </CardHeader>
           <CardContent className="flex flex-col items-start">
             <Button type="button" size="sm" variant="outline" onClick={onOpenRemoteApproval}>
-              {t("前往文件权限页")}
+              {t("前往权限页")}
             </Button>
           </CardContent>
         </Card>

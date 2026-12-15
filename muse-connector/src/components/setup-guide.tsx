@@ -114,7 +114,7 @@ export default function SetupGuide({
       address,
       trial.instruction,
       deviceName.saved,
-      primaryToken ? tokenCapabilities(primaryToken) : snapshot.exec_available,
+      primaryToken ? tokenCapabilities(primaryToken, Boolean(snapshot.agent_tasks?.enabled)) : snapshot.exec_available,
       primaryToken?.note ?? "",
       kind === "tailscale_serve",
       snapshot.platform,

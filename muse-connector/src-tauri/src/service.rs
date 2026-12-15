@@ -2,6 +2,11 @@
 use crate::core::{
     access::{AccessPolicy, GrantScope, ScopeMode},
     access_runtime::{AccessRuntime, HealthProbeGuard, IndexStatus},
+    agent_tasks::{
+        AgentTaskReplyRequest, AgentTaskRuntime, AgentTaskStatusView, AgentTasksSnapshot,
+        PurgeArchivedOutcome, TaskAuditSink, TaskDeleteOutcome, TaskDetailView, TaskSpace,
+        WorkspaceMode,
+    },
     agent_tokens::{
         AgentPrincipal, AgentTokenDraft, AgentTokenUpdate, AgentTokenView, IssuedAgentToken,
     },
@@ -13,6 +18,7 @@ use crate::core::{
         RecentExecView, RevokeTimedOutcome, SessionGrantView, TimedGrantTier, TimedGrantView,
         TimedRevokeTarget,
     },
+    mcp_server::{self, DEFAULT_MCP_PORT, DEV_MCP_PORT, LocalMcpState},
     remote_approval::{
         IssuedPairingCode, RemoteApprovalMode, RemoteApprovalRuntime, RemoteApprovalSnapshot,
     },
@@ -59,6 +65,30 @@ impl Drop for Runtime {
         }
     }
 }
+
+struct McpRuntimeHandle {
+    task: tauri::async_runtime::JoinHandle<std::io::Result<()>>,
+    shutdown: watch::Sender<bool>,
+    port: u16,
+}
+
+impl Drop for McpRuntimeHandle {
+    fn drop(&mut self) {
+        let _ = self.shutdown.send(true);
+        self.task.abort();
+    }
+}
+
+#[derive(Clone, Serialize)]
+pub struct LocalMcpConfigView {
+    pub enabled: bool,
+    pub running: bool,
+    pub port: Option<u16>,
+    pub endpoint: Option<String>,
+    pub token: String,
+    pub token_hint: String,
+    pub default_workspace_mode: WorkspaceMode,
+}
 #[derive(Clone, Serialize)]
 pub struct Snapshot {
     pub run_id: String,
@@ -87,6 +117,7 @@ pub struct Snapshot {
     pub exec_sessions: Vec<SessionGrantView>,
     pub timed_grants: Vec<TimedGrantView>,
     pub recent_execs: Vec<RecentExecView>,
+    pub agent_tasks: AgentTasksSnapshot,
     pub remote_approval: RemoteApprovalSnapshot,
     pub fresh_setup: bool,
     pub setup_error: Option<String>,
@@ -122,6 +153,12 @@ impl AuditSink for ApiAuditSink {
     }
 }
 
+impl TaskAuditSink for ApiAuditSink {
+    fn record_task_audit(&self, entry: AuditEntry) {
+        self.0.audit().record(&entry);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClearLogsScope {
@@ -150,6 +187,9 @@ pub struct ServiceController {
     pub logs: Arc<Audit>,
     access: Arc<AccessRuntime>,
     exec: Arc<ExecRuntime>,
+    agent_tasks: Arc<AgentTaskRuntime>,
+    local_mcp: LocalMcpState,
+    mcp_runtime: Mutex<Option<McpRuntimeHandle>>,
     remote_approval: Arc<RemoteApprovalRuntime>,
     connection_switch: Arc<ConnectionSwitchRuntime>,
     access_update: Mutex<()>,
@@ -303,6 +343,23 @@ impl ServiceController {
         exec.set_exec_memory_limit_mb(exec_memory_limit_mb);
         exec.attach_audit(Arc::new(ApiAuditSink(api.clone())));
         api.attach_exec(exec.clone());
+        let agent_tasks = AgentTaskRuntime::new(
+            &profile.home,
+            desktop.agent_tasks_enabled,
+            desktop.agent_task_workspace_mode,
+            desktop.agent_task_inbox_mode,
+            access.clone(),
+        );
+        agent_tasks.set_audit_sink(Arc::new(ApiAuditSink(api.clone())));
+        let exec_for_tasks = exec.clone();
+        agent_tasks.set_on_change(Arc::new(move || {
+            exec_for_tasks.bump_external_event();
+        }));
+        api.attach_agent_tasks(agent_tasks.clone());
+        let local_mcp = LocalMcpState::open(&profile.home, agent_tasks.clone());
+        let mcp_secret = local_mcp.token_secret();
+        api.audit().protect_secret(&mcp_secret);
+        agent_tasks.set_mcp_status(false, None, Some(local_mcp.token_hint()));
         let (remote_approval, remote_approval_err) = RemoteApprovalRuntime::open(
             &profile.home,
             desktop.remote_approval_enabled,
@@ -353,6 +410,7 @@ impl ServiceController {
             logs.runtime_event(RuntimeLogCategory::Service, "warning", &err);
         }
         logs.protect_secret(&api.token());
+        logs.protect_secret(&mcp_secret);
         if let Some(secret) = access.take_migrated_legacy_secret() {
             api.audit().protect_secret(&secret);
             logs.protect_secret(&secret);
@@ -382,6 +440,9 @@ impl ServiceController {
             logs,
             access,
             exec,
+            agent_tasks,
+            local_mcp,
+            mcp_runtime: Mutex::new(None),
             remote_approval,
             connection_switch: ConnectionSwitchRuntime::new(),
             access_update: Mutex::new(()),
@@ -571,6 +632,7 @@ impl ServiceController {
             exec_sessions: views.sessions,
             timed_grants: views.timed_grants,
             recent_execs: views.recent_execs,
+            agent_tasks: self.agent_tasks.snapshot(),
             remote_approval,
             setup_error,
             file_access_warnings,
@@ -653,10 +715,12 @@ impl ServiceController {
         }
         let access = self.access.clone();
         let exec = self.exec.clone();
+        let agent_tasks = self.agent_tasks.clone();
         let logs = self.logs.clone();
         let global_exec = self.exec.is_enabled();
         let token_id = id.to_owned();
         let enabled = update.enabled;
+        let allows_rw = update.scopes.read && update.scopes.write;
         let view = tokio::task::spawn_blocking(move || {
             let tid = token_id.clone();
             let view = access.update_agent_token_and_reconcile(
@@ -674,7 +738,11 @@ impl ServiceController {
                                 "Muse 토큰이 비활성화되었습니다",
                             ),
                         );
+                        agent_tasks.revoke_token_tasks(&tid, "token disabled");
                     } else {
+                        if !allows_rw {
+                            agent_tasks.revoke_token_tasks(&tid, "read/write scope disabled");
+                        }
                         exec.reconcile_access();
                     }
                 },
@@ -715,6 +783,7 @@ impl ServiceController {
         }
         let access = self.access.clone();
         let exec = self.exec.clone();
+        let agent_tasks = self.agent_tasks.clone();
         let api = self.api.clone();
         let logs = self.logs.clone();
         let global_exec = self.exec.is_enabled();
@@ -738,6 +807,7 @@ impl ServiceController {
                             "Muse 토큰이 교체되었습니다",
                         ),
                     );
+                    agent_tasks.revoke_token_tasks(&tid, "token rotated");
                 },
             )?;
             logs.runtime_entry(
@@ -771,6 +841,7 @@ impl ServiceController {
         let _update = self.access_update.lock().await;
         let access = self.access.clone();
         let exec = self.exec.clone();
+        let agent_tasks = self.agent_tasks.clone();
         let logs = self.logs.clone();
         let token_id = id.to_owned();
         let removed = tokio::task::spawn_blocking(move || {
@@ -785,6 +856,7 @@ impl ServiceController {
                         "Muse 토큰이 취소되었습니다",
                     ),
                 );
+                agent_tasks.revoke_token_tasks(&tid, "token revoked");
             })?;
             if removed {
                 logs.runtime_entry(
@@ -821,6 +893,7 @@ impl ServiceController {
         let _update = self.access_update.lock().await;
         let access = self.access.clone();
         let exec = self.exec.clone();
+        let agent_tasks = self.agent_tasks.clone();
         let logs = self.logs.clone();
         tokio::task::spawn_blocking(move || {
             access.revoke_all_agent_tokens_and_reconcile(move || {
@@ -830,6 +903,7 @@ impl ServiceController {
                     "すべての Muse トークンが取り消されました",
                     "모든 Muse 토큰이 취소되었습니다",
                 ));
+                agent_tasks.revoke_all_tasks("all tokens revoked");
             })?;
             logs.runtime_entry(
                 "info",
@@ -885,6 +959,7 @@ impl ServiceController {
                     note: String::new(),
                     scopes: crate::core::agent_tokens::AgentTokenScopes::default(),
                     roots: None,
+                    agent_task_inbox_mode: Default::default(),
                 })
                 .await?;
             Ok(())
@@ -1738,6 +1813,9 @@ impl ServiceController {
     pub fn spawn_supervisor(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
         tauri::async_runtime::spawn(async move {
+            if let Some(controller) = weak.upgrade() {
+                controller.sync_local_mcp_runtime().await;
+            }
             loop {
                 let Some(controller) = weak.upgrade() else {
                     break;
@@ -2508,6 +2586,319 @@ impl ServiceController {
         })
     }
 
+    pub fn agent_tasks(&self) -> &Arc<AgentTaskRuntime> {
+        &self.agent_tasks
+    }
+
+    pub async fn sync_local_mcp_runtime(&self) {
+        if self.exiting.load(Ordering::Relaxed) || self.maintenance.load(Ordering::Relaxed) {
+            self.stop_local_mcp().await;
+            return;
+        }
+        let should_run = self.agent_tasks.is_enabled();
+        if should_run {
+            let _ = self.start_local_mcp().await;
+        } else {
+            self.stop_local_mcp().await;
+        }
+    }
+
+    async fn start_local_mcp(&self) -> Result<u16, String> {
+        let mut guard = self.mcp_runtime.lock().await;
+        if let Some(handle) = guard.as_ref() {
+            return Ok(handle.port);
+        }
+        let preferred_port = if self.profile.is_development() {
+            DEV_MCP_PORT
+        } else {
+            DEFAULT_MCP_PORT
+        };
+        let (listener, port) = mcp_server::bind_loopback(preferred_port)
+            .await
+            .map_err(|e| format!("failed to bind local MCP loopback port: {e}"))?;
+        let (tx, rx) = watch::channel(false);
+        let state = self.local_mcp.clone();
+        let task = tauri::async_runtime::spawn(async move {
+            mcp_server::serve_listener(state, listener, rx).await
+        });
+        *guard = Some(McpRuntimeHandle {
+            task,
+            shutdown: tx,
+            port,
+        });
+        self.agent_tasks
+            .set_mcp_status(true, Some(port), Some(self.local_mcp.token_hint()));
+        self.logs.runtime_event(
+            RuntimeLogCategory::Service,
+            "info",
+            &format!("Local Agent MCP server listening on http://127.0.0.1:{port}/mcp"),
+        );
+        self.status.send_modify(|_| {});
+        Ok(port)
+    }
+
+    pub async fn stop_local_mcp(&self) {
+        let handle = self.mcp_runtime.lock().await.take();
+        if let Some(handle) = handle {
+            let _ = handle.shutdown.send(true);
+            handle.task.abort();
+        }
+        self.agent_tasks
+            .set_mcp_status(false, None, Some(self.local_mcp.token_hint()));
+        self.status.send_modify(|_| {});
+    }
+
+    pub async fn set_agent_tasks_enabled(&self, enabled: bool) -> Result<(), String> {
+        let mut next = self.desktop_state();
+        next.agent_tasks_enabled = enabled;
+        self.profile.save_desktop(&next)?;
+        *self.desktop.write().unwrap() = next;
+        self.agent_tasks.set_enabled(enabled);
+        if enabled {
+            self.start_local_mcp().await?;
+        } else {
+            self.stop_local_mcp().await;
+        }
+        self.status.send_modify(|_| {});
+        Ok(())
+    }
+
+    pub async fn set_agent_task_workspace_mode(&self, mode: WorkspaceMode) -> Result<(), String> {
+        let mut next = self.desktop_state();
+        next.agent_task_workspace_mode = mode;
+        self.profile.save_desktop(&next)?;
+        *self.desktop.write().unwrap() = next;
+        self.agent_tasks.set_default_workspace_mode(mode);
+        self.status.send_modify(|_| {});
+        Ok(())
+    }
+
+    pub async fn set_agent_task_inbox_mode(
+        &self,
+        mode: crate::core::agent_tokens::AgentTaskInboxMode,
+    ) -> Result<(), String> {
+        let mut next = self.desktop_state();
+        next.agent_task_inbox_mode = mode;
+        self.profile.save_desktop(&next)?;
+        *self.desktop.write().unwrap() = next;
+        self.agent_tasks.set_inbox_mode(mode);
+        self.status.send_modify(|_| {});
+        Ok(())
+    }
+
+    pub async fn get_local_mcp_config(&self) -> LocalMcpConfigView {
+        let snap = self.agent_tasks.snapshot();
+        LocalMcpConfigView {
+            enabled: snap.enabled,
+            running: snap.mcp_running,
+            port: snap.mcp_port,
+            endpoint: snap.mcp_endpoint,
+            token: self.local_mcp.token_secret(),
+            token_hint: self.local_mcp.token_hint(),
+            default_workspace_mode: snap.default_workspace_mode,
+        }
+    }
+
+    pub async fn rotate_local_mcp_token(&self) -> Result<LocalMcpConfigView, String> {
+        let next = self.local_mcp.rotate_token()?;
+        self.api.audit().protect_secret(&next);
+        self.logs.protect_secret(&next);
+        let snap = self.agent_tasks.snapshot();
+        self.agent_tasks.set_mcp_status(
+            snap.mcp_running,
+            snap.mcp_port,
+            Some(self.local_mcp.token_hint()),
+        );
+        self.status.send_modify(|_| {});
+        Ok(self.get_local_mcp_config().await)
+    }
+
+    pub fn list_agent_tasks(&self, space_id: Option<&str>) -> Vec<TaskDetailView> {
+        self.agent_tasks.list_space_tasks(space_id)
+    }
+
+    pub fn get_agent_task(&self, task_id: &str) -> Option<TaskDetailView> {
+        self.agent_tasks.get_task_detail(task_id)
+    }
+
+    pub fn decide_agent_task_approval(
+        &self,
+        task_id: &str,
+        approve: bool,
+        reason: Option<&str>,
+    ) -> Result<AgentTaskStatusView, String> {
+        let view = self
+            .agent_tasks
+            .decide_approval(task_id, approve, "desktop:local", reason)
+            .map_err(|e| e.message().to_owned())?;
+        self.status.send_modify(|_| {});
+        Ok(view)
+    }
+
+    pub fn reply_agent_task(
+        &self,
+        task_id: &str,
+        req: AgentTaskReplyRequest,
+    ) -> Result<AgentTaskStatusView, String> {
+        let view = self
+            .agent_tasks
+            .reply_task(None, "desktop:local", task_id, req)
+            .map_err(|e| e.message().to_owned())?;
+        self.status.send_modify(|_| {});
+        Ok(view)
+    }
+
+    pub fn cancel_agent_task(
+        &self,
+        task_id: &str,
+        reason: Option<&str>,
+    ) -> Result<AgentTaskStatusView, String> {
+        let view = self
+            .agent_tasks
+            .cancel_task(None, "desktop:local", task_id, reason)
+            .map_err(|e| e.message().to_owned())?;
+        self.status.send_modify(|_| {});
+        Ok(view)
+    }
+
+    pub fn create_task_space(
+        &self,
+        name: &str,
+        description: Option<&str>,
+    ) -> Result<TaskSpace, String> {
+        let space = self
+            .agent_tasks
+            .create_space(name, description)
+            .map_err(|e| e.message().to_owned())?;
+        self.status.send_modify(|_| {});
+        Ok(space)
+    }
+
+    pub fn rename_task_space(
+        &self,
+        space_id: &str,
+        name: &str,
+        archived: Option<bool>,
+    ) -> Result<TaskSpace, String> {
+        let space = self
+            .agent_tasks
+            .rename_space(space_id, name, archived)
+            .map_err(|e| e.message().to_owned())?;
+        self.status.send_modify(|_| {});
+        Ok(space)
+    }
+
+    pub fn update_task_space(
+        &self,
+        space_id: &str,
+        name: Option<&str>,
+        description: Option<&str>,
+    ) -> Result<TaskSpace, String> {
+        let space = self
+            .agent_tasks
+            .update_space(space_id, name, description)
+            .map_err(|e| e.message().to_owned())?;
+        self.status.send_modify(|_| {});
+        Ok(space)
+    }
+
+    pub fn move_task_to_space(&self, task_id: &str, space_id: &str) -> Result<(), String> {
+        self.agent_tasks
+            .move_task_to_space(task_id, space_id)
+            .map_err(|e| e.message().to_owned())?;
+        self.status.send_modify(|_| {});
+        Ok(())
+    }
+
+    pub fn merge_task_worktree(&self, task_id: &str) -> Result<String, String> {
+        let out = self
+            .agent_tasks
+            .merge_worktree(task_id)
+            .map_err(|e| e.message().to_owned())?;
+        self.status.send_modify(|_| {});
+        Ok(out)
+    }
+
+    pub fn discard_task_worktree(&self, task_id: &str) -> Result<(), String> {
+        self.agent_tasks
+            .discard_worktree(task_id)
+            .map_err(|e| e.message().to_owned())?;
+        self.status.send_modify(|_| {});
+        Ok(())
+    }
+
+    pub fn set_agent_task_archived(
+        &self,
+        task_id: &str,
+        archived: bool,
+    ) -> Result<TaskDetailView, String> {
+        let view = self
+            .agent_tasks
+            .set_task_archived(task_id, archived)
+            .map_err(|e| e.message().to_owned())?;
+        self.status.send_modify(|_| {});
+        Ok(view)
+    }
+
+    pub fn delete_agent_task_to_trash(
+        &self,
+        task_id: &str,
+        include_worktree: bool,
+        force_unmerged_worktree: bool,
+    ) -> Result<TaskDeleteOutcome, String> {
+        let out = self
+            .agent_tasks
+            .delete_task_to_trash(task_id, include_worktree, force_unmerged_worktree)
+            .map_err(|e| e.message().to_owned())?;
+        self.status.send_modify(|_| {});
+        Ok(out)
+    }
+
+    pub fn purge_archived_agent_tasks(
+        &self,
+        space_id: Option<&str>,
+        include_unmerged_worktrees: bool,
+    ) -> PurgeArchivedOutcome {
+        let out = self
+            .agent_tasks
+            .purge_archived_tasks(space_id, include_unmerged_worktrees);
+        self.status.send_modify(|_| {});
+        out
+    }
+
+    pub fn delete_task_space(&self, space_id: &str) -> Result<(), String> {
+        self.agent_tasks
+            .delete_space(space_id)
+            .map_err(|e| e.message().to_owned())?;
+        self.status.send_modify(|_| {});
+        Ok(())
+    }
+
+    pub fn handoff_dir_for_task(&self, task_id: &str) -> Result<std::path::PathBuf, String> {
+        self.agent_tasks
+            .handoff_dir_for_task(task_id)
+            .map_err(|e| e.message().to_owned())
+    }
+
+    pub fn get_agent_task_diff(
+        &self,
+        task_id: &str,
+    ) -> Result<Vec<crate::core::agent_tasks::TaskFileDiff>, String> {
+        self.agent_tasks
+            .get_task_file_diffs(task_id)
+            .map_err(|e| e.message().to_owned())
+    }
+
+    pub fn read_task_handoff_preview(
+        &self,
+        task_id: &str,
+        rel_path: &str,
+    ) -> Result<crate::core::agent_tasks::HandoffFilePreview, String> {
+        self.agent_tasks
+            .preview_handoff_file(task_id, rel_path)
+            .map_err(|e| e.message().to_owned())
+    }
+
     pub async fn recheck_sandbox(&self) -> bool {
         // 先在阻塞线程池执行探针，避免持异步锁阻塞 Tokio worker。
         let revision = self.exec.begin_probe();
@@ -3123,6 +3514,7 @@ impl ServiceController {
         actor: &str,
     ) -> Result<bool, String> {
         let exec = self.exec.clone();
+        let agent_tasks = self.agent_tasks.clone();
         let tid = token_id.to_owned();
         let changed = self
             .access
@@ -3136,6 +3528,7 @@ impl ServiceController {
                         "Muse 전용 토큰이 원격 승인 콘솔에서 긴급 비활성화되었습니다",
                     ),
                 );
+                agent_tasks.revoke_token_tasks(&tid, "emergency disabled by remote approval");
             })?;
         if let Some(label) = changed {
             self.connection_switch
@@ -3179,6 +3572,7 @@ impl ServiceController {
     }
     pub async fn suspend_for_update(&self) -> Result<(), String> {
         self.connection_switch.abort_pending("suspended for update");
+        self.stop_local_mcp().await;
         {
             let mut runtime = self.runtime.lock().await;
             self.maintenance.store(true, Ordering::Relaxed);
@@ -3199,6 +3593,7 @@ impl ServiceController {
                 let _ = self.start_locked(&mut runtime).await;
             }
         }
+        self.sync_local_mcp_runtime().await;
         self.prewarm_file_search();
     }
     pub fn mark_public_result(
@@ -4540,6 +4935,7 @@ mod tests {
                         exec: false,
                         ..Default::default()
                     },
+                    agent_task_inbox_mode: Default::default(),
                     roots: None,
                 },
             )
@@ -6198,6 +6594,7 @@ mod tests {
                 note: "backend".into(),
                 scopes: AgentTokenScopes::default(),
                 roots: None,
+                agent_task_inbox_mode: Default::default(),
             })
             .await
             .unwrap();
@@ -6206,6 +6603,7 @@ mod tests {
                 note: "frontend".into(),
                 scopes: AgentTokenScopes::default(),
                 roots: None,
+                agent_task_inbox_mode: Default::default(),
             })
             .await
             .unwrap();
@@ -6217,8 +6615,10 @@ mod tests {
                     read: true,
                     write: true,
                     exec: false,
+                    agent_tasks: false,
                 },
                 roots: None,
+                agent_task_inbox_mode: Default::default(),
             })
             .await
             .unwrap();
@@ -6517,8 +6917,10 @@ mod tests {
                     read: true,
                     write: true,
                     exec: true,
+                    agent_tasks: false,
                 },
                 roots: None,
+                agent_task_inbox_mode: Default::default(),
             })
             .await
             .unwrap();
@@ -6900,8 +7302,10 @@ mod tests {
                     read: true,
                     write: true,
                     exec: true,
+                    agent_tasks: false,
                 },
                 roots: None,
+                agent_task_inbox_mode: Default::default(),
             })
             .await
             .unwrap();
@@ -7099,8 +7503,10 @@ mod tests {
                 read: true,
                 write: true,
                 exec: true,
+                agent_tasks: false,
             },
             roots: None,
+            agent_task_inbox_mode: Default::default(),
         };
         let tok_a = controller
             .create_agent_token(make_token("muse-a"))
@@ -7525,8 +7931,10 @@ mod tests {
                     read: true,
                     write: true,
                     exec: true,
+                    agent_tasks: false,
                 },
                 roots: None,
+                agent_task_inbox_mode: Default::default(),
             })
             .await
             .unwrap();
@@ -7538,8 +7946,10 @@ mod tests {
                     read: true,
                     write: true,
                     exec: true,
+                    agent_tasks: false,
                 },
                 roots: None,
+                agent_task_inbox_mode: Default::default(),
             })
             .await
             .unwrap();
@@ -7859,6 +8269,7 @@ mod tests {
                 note: "posture-test".into(),
                 scopes: crate::core::agent_tokens::AgentTokenScopes::default(),
                 roots: None,
+                agent_task_inbox_mode: Default::default(),
             })
             .await
             .unwrap();
@@ -8019,6 +8430,7 @@ mod tests {
                 note: "primary-muse".into(),
                 scopes: crate::core::agent_tokens::AgentTokenScopes::default(),
                 roots: None,
+                agent_task_inbox_mode: Default::default(),
             })
             .await
             .unwrap();
@@ -8027,6 +8439,7 @@ mod tests {
                 note: "other-muse".into(),
                 scopes: crate::core::agent_tokens::AgentTokenScopes::default(),
                 roots: None,
+                agent_task_inbox_mode: Default::default(),
             })
             .await
             .unwrap();
@@ -8498,6 +8911,7 @@ mod tests {
                 note: "issue41-card".into(),
                 scopes: crate::core::agent_tokens::AgentTokenScopes::default(),
                 roots: None,
+                agent_task_inbox_mode: Default::default(),
             })
             .await
             .unwrap();
@@ -8736,8 +9150,10 @@ mod tests {
                     read: true,
                     write: true,
                     exec: true,
+                    agent_tasks: false,
                 },
                 roots: None,
+                agent_task_inbox_mode: Default::default(),
             })
             .await
             .unwrap();
@@ -8889,8 +9305,10 @@ mod tests {
                     read: true,
                     write: true,
                     exec: true,
+                    agent_tasks: false,
                 },
                 roots: None,
+                agent_task_inbox_mode: Default::default(),
             })
             .await
             .unwrap();

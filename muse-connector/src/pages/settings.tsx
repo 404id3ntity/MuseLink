@@ -287,7 +287,7 @@ export default function Settings({
             <FieldContent>
               <FieldLabel htmlFor="legacy-api-enabled">{t("旧版 /api 接口")}</FieldLabel>
               <FieldDescription>
-                {t("仅用于兼容早期 File Bridge（/api/*），需先在「文件权限」保存指定文件夹后才可开启；MuseLink v0.1.0 及以上用户无需开启。")}
+                {t("仅用于兼容早期 File Bridge（/api/*），需先在「权限」保存指定文件夹后才可开启；MuseLink v0.1.0 及以上用户无需开启。")}
               </FieldDescription>
             </FieldContent>
             <Switch

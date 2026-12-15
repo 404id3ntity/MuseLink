@@ -38,7 +38,7 @@ import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectVa
 import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { publicAddress } from "@/lib/setup-progress";
-import { agentTrial, connectorBrief, formatTokenLabel, hasFileGrant, tokenCapabilities } from "@/lib/agent-setup";
+import { agentTrial, connectorBrief, formatTokenLabel, hasFileGrant, markCollabBriefSynced, tokenCapabilities } from "@/lib/agent-setup";
 import type {
   AgentTokenScopes,
   AgentTokenView,
@@ -95,6 +95,7 @@ function defaultScopesFromPolicy(snapshot: Snapshot): AgentTokenScopes {
     read: !!policy && policy.read !== "off",
     write: !!policy && policy.write !== "off",
     exec: snapshot.exec_enabled,
+    agent_tasks: false,
   };
 }
 
@@ -277,7 +278,7 @@ export default function AgentConnection({
       effectiveOrigin,
       trial.instruction,
       deviceName.saved,
-      tokenCapabilities(token),
+      tokenCapabilities(token, Boolean(snapshot.agent_tasks?.enabled)),
       token.note,
       snapshot.desktop.provider.kind === "tailscale_serve",
       snapshot.platform,
@@ -328,6 +329,9 @@ export default function AgentConnection({
     }
     setClipboard({ tokenId: token.id, instructions, copied });
     if (copied) {
+      if (snapshot.agent_tasks?.enabled) {
+        markCollabBriefSynced(snapshot.profile);
+      }
       clearTokenCopiedFeedback();
       toast.success(t("说明已复制，可以发给 Muse。"));
       copyResetTimer.current = window.setTimeout(() => {
@@ -388,7 +392,7 @@ export default function AgentConnection({
     const defaults = defaultScopesFromPolicy(snapshot);
     const ensured = defaults.search || defaults.read || defaults.write || defaults.exec
       ? defaults
-      : { search: true, read: true, write: false, exec: false };
+      : { search: true, read: true, write: false, exec: false, agent_tasks: false };
     setEditor({
       mode: "create",
       token: null,
@@ -407,7 +411,7 @@ export default function AgentConnection({
       token,
       note: token.note,
       enabled: token.enabled,
-      scopes: { ...token.scopes },
+      scopes: { ...token.scopes, agent_tasks: Boolean(token.scopes.agent_tasks) },
       rootMode: token.roots ? "selected" : "global",
       selectedRoots: token.roots ? [...token.roots] : [],
     });
@@ -483,6 +487,7 @@ export default function AgentConnection({
       write: globalAllows.write ? editor.scopes.write : false,
       exec: globalAllows.exec ? editor.scopes.exec
         : snapshot.sandbox_backend === "unsupported" && !!editor.token?.scopes.exec,
+      agent_tasks: Boolean(editor.token?.scopes.agent_tasks),
     };
     if (
       !effectiveSubmittedScopes.search &&
@@ -503,7 +508,14 @@ export default function AgentConnection({
       const result = await bridge.run<IssuedAgentToken>(
         t("正在创建 Muse 专用令牌"),
         "create_agent_token",
-        { draft: { note: editor.note.trim(), scopes: effectiveSubmittedScopes, roots } },
+        {
+          draft: {
+            note: editor.note.trim(),
+            scopes: effectiveSubmittedScopes,
+            agent_task_inbox_mode: "strict_approval",
+            roots,
+          },
+        },
         t("Muse 专用令牌已创建"),
         false,
       );
@@ -526,6 +538,7 @@ export default function AgentConnection({
           note: editor.note.trim(),
           enabled: editor.enabled,
           scopes: effectiveSubmittedScopes,
+          agent_task_inbox_mode: editor.token.agent_task_inbox_mode ?? "strict_approval",
           roots,
         },
       },
@@ -549,6 +562,7 @@ export default function AgentConnection({
           note: token.note,
           enabled: nextEnabled,
           scopes: token.scopes,
+          agent_task_inbox_mode: token.agent_task_inbox_mode ?? "strict_approval",
           roots: token.roots,
         },
       },
@@ -595,12 +609,12 @@ export default function AgentConnection({
 
   const description = tokens.length === 0
     ? !policy
-      ? t("在「文件权限」保存授权后，即可为不同的 Muse 分别创建独立专用令牌。")
+      ? t("在「权限」保存授权后，即可为不同的 Muse 分别创建独立专用令牌。")
       : !hasPermission
         ? t("保存至少一项访问权限后，即可创建 Muse 专用令牌。")
         : t("为不同的 Muse 创建独立令牌，分别设置操作权限和可访问的目录。")
     : !ready
-      ? t("请检查「文件权限」授权，或至少启用一个有效令牌。")
+      ? t("请检查「权限」授权，或至少启用一个有效令牌。")
       : t("为不同的 Muse 创建独立令牌，分别设置操作权限和可访问的目录。");
 
   const renderTreeNodes = (nodes: AuthorizedFolderNode[], depth: number) =>
@@ -980,6 +994,7 @@ export default function AgentConnection({
                     ["write", t("写入与建目录"), globalAllows.write],
                     ...(execSupported ? [["exec", t("执行本机命令"), globalAllows.exec] as const] : []),
                   ] as const).map(([key, label, globalOn]) => {
+                    const checkedValue = Boolean(editor.scopes[key]);
                     const rowContent = (
                       <label
                         key={key}
@@ -992,7 +1007,7 @@ export default function AgentConnection({
                           {label}
                         </span>
                         <Switch
-                          checked={globalOn ? editor.scopes[key] : false}
+                          checked={globalOn ? checkedValue : false}
                           disabled={!globalOn}
                           onCheckedChange={(checked) => {
                             if (!globalOn) return;
@@ -1006,7 +1021,9 @@ export default function AgentConnection({
                       return (
                         <Tooltip key={key}>
                           <TooltipTrigger asChild>{rowContent}</TooltipTrigger>
-                          <TooltipContent>{t("需先在「文件权限」开启总开关")}</TooltipContent>
+                          <TooltipContent>
+                            {t("需先在「权限」开启总开关")}
+                          </TooltipContent>
                         </Tooltip>
                       );
                     }
@@ -1057,7 +1074,7 @@ export default function AgentConnection({
                       <p className="text-caption text-status-error" role="alert">{treeError}</p>
                     ) : null}
                     <p className="text-caption text-muted-foreground">
-                      {t("仅可从「文件权限」已授权的目录及其子目录中勾选")}
+                      {t("仅可从「权限」已授权的目录及其子目录中勾选")}
                     </p>
                   </>
                 ) : null}

@@ -33,6 +33,9 @@ use tokio::sync::{Semaphore, broadcast};
 
 use super::access::{ERR_NOT_AUTHORIZED, ERR_PROTECTED, ERR_REPARSE, Operation};
 use super::access_runtime::{AccessRuntime, AgentSearchError};
+use super::agent_tasks::{
+    AgentTaskReplyRequest, AgentTaskRuntime, AgentTaskSubmitRequest, MAX_TASK_WAIT_MS, TaskError,
+};
 use super::agent_tokens::{AgentPrincipal, IdentityUpdateError};
 use super::audit::{
     AgentLogKind, Audit, AuditEntry, DEFAULT_AGENT_LOGS_LIMIT, MAX_AGENT_LOGS_LIMIT, now_iso,
@@ -224,6 +227,7 @@ struct Inner {
     control_jobs: Arc<Semaphore>,
     access: std::sync::OnceLock<Arc<AccessRuntime>>,
     exec: std::sync::OnceLock<Arc<ExecRuntime>>,
+    agent_tasks: std::sync::OnceLock<Arc<AgentTaskRuntime>>,
     remote_approval: std::sync::OnceLock<Arc<RemoteApprovalRuntime>>,
     remote_state_revision: Mutex<u64>,
     runtime_logs: std::sync::OnceLock<Arc<Audit>>,
@@ -263,6 +267,7 @@ impl ApiState {
                     control_jobs: Arc::new(Semaphore::new(4)),
                     access: std::sync::OnceLock::new(),
                     exec: std::sync::OnceLock::new(),
+                    agent_tasks: std::sync::OnceLock::new(),
                     remote_approval: std::sync::OnceLock::new(),
                     remote_state_revision: Mutex::new(0),
                     runtime_logs: std::sync::OnceLock::new(),
@@ -302,6 +307,7 @@ impl ApiState {
                     control_jobs: Arc::new(Semaphore::new(4)),
                     access: std::sync::OnceLock::new(),
                     exec: std::sync::OnceLock::new(),
+                    agent_tasks: std::sync::OnceLock::new(),
                     remote_approval: std::sync::OnceLock::new(),
                     remote_state_revision: Mutex::new(0),
                     runtime_logs: std::sync::OnceLock::new(),
@@ -355,6 +361,9 @@ impl ApiState {
     pub(crate) fn attach_exec(&self, exec: Arc<ExecRuntime>) {
         let _ = self.inner.exec.set(exec);
     }
+    pub(crate) fn attach_agent_tasks(&self, tasks: Arc<AgentTaskRuntime>) {
+        let _ = self.inner.agent_tasks.set(tasks);
+    }
     pub(crate) fn attach_remote_approval(&self, remote: Arc<RemoteApprovalRuntime>) {
         let _ = self.inner.remote_approval.set(remote);
     }
@@ -379,6 +388,9 @@ impl ApiState {
     }
     pub(crate) fn exec(&self) -> Option<&Arc<ExecRuntime>> {
         self.inner.exec.get()
+    }
+    pub(crate) fn agent_tasks(&self) -> Option<&Arc<AgentTaskRuntime>> {
+        self.inner.agent_tasks.get()
     }
     pub(crate) fn remote_approval(&self) -> Option<&Arc<RemoteApprovalRuntime>> {
         self.inner.remote_approval.get()
@@ -861,6 +873,15 @@ pub fn router(state: ApiState) -> Router {
         .route("/exec", post(agent_exec_submit))
         .route("/exec/{job_id}", get(agent_exec_status))
         .route("/exec/{job_id}/cancel", post(agent_exec_cancel))
+        .route("/agent-tasks", post(agent_task_submit))
+        .route("/agent-tasks/{task_id}", get(agent_task_status))
+        .route("/agent-tasks/{task_id}/result", get(agent_task_result))
+        .route(
+            "/agent-tasks/{task_id}/handoff",
+            get(agent_task_handoff_read),
+        )
+        .route("/agent-tasks/{task_id}/reply", post(agent_task_reply))
+        .route("/agent-tasks/{task_id}/cancel", post(agent_task_cancel))
         .route("/device-name/confirm", post(confirm_device_name))
         .route("/client/identity", post(agent_client_identity))
         .fallback(not_found)
@@ -1371,6 +1392,7 @@ async fn agent_connection_switch_status(
 
 async fn agent_roots(State(state): State<ApiState>, request: Request) -> Response {
     let exec = state.inner.exec.get().cloned();
+    let tasks = state.inner.agent_tasks.get().cloned();
     agent_metadata(state, request, move |access, principal| {
         let aliases = |operation| {
             access
@@ -1380,8 +1402,12 @@ async fn agent_roots(State(state): State<ApiState>, request: Request) -> Respons
                 .collect::<Vec<_>>()
         };
         let (exec_cwd_required_roots, network_roots) = access.agent_root_hints_for(principal);
+        let tasks_available = tasks.as_ref().is_some_and(|t| t.available_for(principal));
         Some(json!({
             "exec": exec.as_ref().is_some_and(|e| e.available_for(principal)),
+            "agent_tasks": tasks_available,
+            "agent_task_modes": if tasks_available { json!(["mcp_desktop"]) } else { json!([]) },
+            "agent_worktree_supported": tasks_available,
             "logs": true,
             "version": "1",
             "roots": {
@@ -2355,6 +2381,272 @@ async fn agent_exec_cancel(
                 Some(&job_id),
                 None,
             ),
+        }
+    })
+    .await
+}
+
+fn task_error_response(
+    state: &ApiState,
+    parts: &axum::http::request::Parts,
+    task_id: Option<&str>,
+    err: TaskError,
+) -> Response {
+    let (code, body) = match err {
+        TaskError::Disabled => (
+            403,
+            json!({"error": "agent_tasks_disabled", "message": "agent tasks are disabled"}),
+        ),
+        TaskError::Forbidden(m) => (403, json!({"error": m})),
+        TaskError::Invalid(m) => (400, json!({"error": m})),
+        TaskError::NotFound => (404, json!({"error": "task not found"})),
+        TaskError::Conflict(m) => (409, json!({"error": m})),
+        TaskError::Busy(m) => (429, json!({"error": m})),
+        TaskError::Internal(m) => (500, json!({"error": m})),
+    };
+    respond(state, parts, code, body, true, None, task_id, None)
+}
+
+async fn agent_task_submit(State(state): State<ApiState>, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let body = match post_gate_limited(&state, &parts, body, 64 * 1024).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let Ok(req) = serde_json::from_value::<AgentTaskSubmitRequest>(body) else {
+        return post_failure(&state, &parts, 400, "invalid agent task request", true).await;
+    };
+    let Some(tasks) = state.inner.agent_tasks.get().cloned() else {
+        return post_failure(&state, &parts, 403, "agent_tasks_disabled", true).await;
+    };
+    let client = client_of(&parts);
+    blocking_response(state.inner.control_jobs.clone(), move || {
+        let _guard = state.access_guard();
+        let Some(principal) = state.agent_principal(auth_header(&parts)) else {
+            return unauthorized_response(&state, &parts);
+        };
+        match tasks.submit_task(&principal, req, &client) {
+            Ok((code, view)) => exec_no_store_response(code, &view),
+            Err(err) => task_error_response(&state, &parts, None, err),
+        }
+    })
+    .await
+}
+
+async fn agent_task_status(
+    State(state): State<ApiState>,
+    AxumPath(task_id): AxumPath<String>,
+    request: Request,
+) -> Response {
+    let (parts, _) = request.into_parts();
+    let q = query_map(parts.uri.query());
+    let wait_ms = q
+        .get("wait_ms")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0)
+        .min(MAX_TASK_WAIT_MS);
+    let since_event = q
+        .get("since_event")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+
+    let Ok(slot) = state.inner.control_jobs.clone().acquire_owned().await else {
+        return json_resp(500, &json!({"error": "service unavailable"}));
+    };
+    let init_state = state.clone();
+    let init_parts = parts.clone();
+    let init_id = task_id.clone();
+    let auth_res = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let _guard = init_state.access_guard();
+        if let Some(resp) = get_auth_failure(&init_state, &init_parts) {
+            return Err(resp);
+        }
+        let Some(principal) = init_state.agent_principal(auth_header(&init_parts)) else {
+            return Err(unauthorized_response(&init_state, &init_parts));
+        };
+        let Some(tasks) = init_state.inner.agent_tasks.get().cloned() else {
+            return Err(task_error_response(
+                &init_state,
+                &init_parts,
+                Some(&init_id),
+                TaskError::Disabled,
+            ));
+        };
+        match tasks.get_status_for(&principal.token_id, &init_id) {
+            Ok(view) => Ok((principal.token_id, tasks, view)),
+            Err(err) => Err(task_error_response(
+                &init_state,
+                &init_parts,
+                Some(&init_id),
+                err,
+            )),
+        }
+    })
+    .await;
+
+    let (token_id, tasks, current) = match auth_res {
+        Ok(Ok(tuple)) => tuple,
+        Ok(Err(resp)) => return resp,
+        Err(_) => return json_resp(500, &json!({"error": "service unavailable"})),
+    };
+
+    if wait_ms == 0 || current.status.is_terminal() || current.event_seq > since_event {
+        return exec_no_store_response(200, &current);
+    }
+
+    let waited_id = task_id.clone();
+    match tokio::task::spawn_blocking(move || {
+        tasks.wait_for_change(Some(&token_id), &waited_id, since_event, wait_ms)
+    })
+    .await
+    {
+        Ok(Ok(view)) => exec_no_store_response(200, &view),
+        Ok(Err(err)) => task_error_response(&state, &parts, Some(&task_id), err),
+        Err(_) => exec_no_store_response(200, &current),
+    }
+}
+
+async fn agent_task_result(
+    State(state): State<ApiState>,
+    AxumPath(task_id): AxumPath<String>,
+    request: Request,
+) -> Response {
+    let (parts, _) = request.into_parts();
+    blocking_response(state.inner.control_jobs.clone(), move || {
+        let _guard = state.access_guard();
+        if let Some(resp) = get_auth_failure(&state, &parts) {
+            return resp;
+        }
+        let Some(principal) = state.agent_principal(auth_header(&parts)) else {
+            return unauthorized_response(&state, &parts);
+        };
+        let Some(tasks) = state.inner.agent_tasks.get() else {
+            return task_error_response(&state, &parts, Some(&task_id), TaskError::Disabled);
+        };
+        match tasks.get_result_for(&principal.token_id, &task_id) {
+            Ok(result) => exec_no_store_response(200, &result),
+            Err(err) => task_error_response(&state, &parts, Some(&task_id), err),
+        }
+    })
+    .await
+}
+
+async fn agent_task_handoff_read(
+    State(state): State<ApiState>,
+    AxumPath(task_id): AxumPath<String>,
+    request: Request,
+) -> Response {
+    let (parts, _) = request.into_parts();
+    let q = query_map(parts.uri.query());
+    let rel_path = q.get("path").cloned().unwrap_or_default();
+    let raw_mode = q.get("raw").is_some_and(|v| v == "1" || v == "true");
+    blocking_response(state.inner.control_jobs.clone(), move || {
+        let _guard = state.access_guard();
+        if let Some(resp) = get_auth_failure(&state, &parts) {
+            return resp;
+        }
+        let Some(principal) = state.agent_principal(auth_header(&parts)) else {
+            return unauthorized_response(&state, &parts);
+        };
+        let Some(tasks) = state.inner.agent_tasks.get() else {
+            return task_error_response(&state, &parts, Some(&task_id), TaskError::Disabled);
+        };
+        match tasks.read_handoff_file_for(&principal.token_id, &task_id, &rel_path) {
+            Ok((bytes, sha256)) => {
+                if raw_mode {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/octet-stream")
+                        .header(header::CACHE_CONTROL, "no-store")
+                        .header("x-file-sha256", sha256)
+                        .body(Body::from(bytes))
+                        .unwrap()
+                } else {
+                    let (encoding, content) = match String::from_utf8(bytes.clone()) {
+                        Ok(text) => ("text", text),
+                        Err(_) => ("base64", B64.encode(&bytes)),
+                    };
+                    exec_no_store_response(
+                        200,
+                        &json!({
+                            "task_id": task_id,
+                            "path": rel_path,
+                            "size_bytes": bytes.len(),
+                            "sha256": sha256,
+                            "encoding": encoding,
+                            "content": content,
+                        }),
+                    )
+                }
+            }
+            Err(err) => task_error_response(&state, &parts, Some(&task_id), err),
+        }
+    })
+    .await
+}
+
+async fn agent_task_reply(
+    State(state): State<ApiState>,
+    AxumPath(task_id): AxumPath<String>,
+    request: Request,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    let body = match post_gate_limited(&state, &parts, body, 16 * 1024).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let Ok(req) = serde_json::from_value::<AgentTaskReplyRequest>(body) else {
+        return post_failure(&state, &parts, 400, "invalid agent task reply", true).await;
+    };
+    let Some(tasks) = state.inner.agent_tasks.get().cloned() else {
+        return post_failure(&state, &parts, 403, "agent_tasks_disabled", true).await;
+    };
+    blocking_response(state.inner.control_jobs.clone(), move || {
+        let _guard = state.access_guard();
+        let Some(principal) = state.agent_principal(auth_header(&parts)) else {
+            return unauthorized_response(&state, &parts);
+        };
+        let actor = format!("muse:{}", principal.display_label());
+        match tasks.reply_task(Some(&principal.token_id), &actor, &task_id, req) {
+            Ok(view) => exec_no_store_response(200, &view),
+            Err(err) => task_error_response(&state, &parts, Some(&task_id), err),
+        }
+    })
+    .await
+}
+
+async fn agent_task_cancel(
+    State(state): State<ApiState>,
+    AxumPath(task_id): AxumPath<String>,
+    request: Request,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    let body = match post_gate_limited(&state, &parts, body, 1024).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let reason = body
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let Some(tasks) = state.inner.agent_tasks.get().cloned() else {
+        return post_failure(&state, &parts, 403, "agent_tasks_disabled", true).await;
+    };
+    blocking_response(state.inner.control_jobs.clone(), move || {
+        let _guard = state.access_guard();
+        let Some(principal) = state.agent_principal(auth_header(&parts)) else {
+            return unauthorized_response(&state, &parts);
+        };
+        let actor = format!("muse:{}", principal.display_label());
+        match tasks.cancel_task(
+            Some(&principal.token_id),
+            &actor,
+            &task_id,
+            reason.as_deref(),
+        ) {
+            Ok(view) => exec_no_store_response(200, &view),
+            Err(err) => task_error_response(&state, &parts, Some(&task_id), err),
         }
     })
     .await
@@ -5159,8 +5451,10 @@ mod tests {
                         read: true,
                         write: false,
                         exec: false,
+                        agent_tasks: false,
                     },
                     roots: Some(["work".into()].into()),
+                    agent_task_inbox_mode: Default::default(),
                 },
                 false,
                 |s| e.state.audit().protect_secret(s),
@@ -5173,6 +5467,7 @@ mod tests {
                     note: "writer-all".into(),
                     scopes: AgentTokenScopes::default(),
                     roots: None,
+                    agent_task_inbox_mode: Default::default(),
                 },
                 false,
                 |s| e.state.audit().protect_secret(s),
@@ -5577,6 +5872,7 @@ mod tests {
                     note: "default-no-logs".into(),
                     scopes: AgentTokenScopes::default(),
                     roots: None,
+                    agent_task_inbox_mode: Default::default(),
                 },
                 false,
                 |s| {
@@ -5596,8 +5892,10 @@ mod tests {
                         read: true,
                         write: false,
                         exec: false,
+                        agent_tasks: false,
                     },
                     roots: None,
+                    agent_task_inbox_mode: Default::default(),
                 },
                 false,
                 |s| {
