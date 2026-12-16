@@ -4353,4 +4353,100 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(base);
     }
+
+    #[test]
+    fn upstream_requeue_and_completion_automatically_unblocks_dependents() {
+        let (base, _project, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let a = post(&rt, &p, "Upstream A", &[]);
+        let b = post(&rt, &p, "Downstream B", &[&a.task_id]);
+        let c = post(&rt, &p, "Downstream C", &[&b.task_id]);
+        assert_eq!(b.status, AgentTaskStatus::WaitingDependencies);
+        assert_eq!(c.status, AgentTaskStatus::WaitingDependencies);
+
+        let w1 = worker();
+        let _claim_a = rt.claim_task(&a.task_id, w1, None).unwrap();
+
+        // Force A to fail and reconcile so B and C cascade to BlockedByDependency.
+        {
+            let mut st = rt.state.lock().unwrap();
+            let rec = st.tasks.get_mut(&a.task_id).unwrap();
+            rec.status = AgentTaskStatus::Failed;
+            rec.terminal_reason = Some("worker crashed".into());
+            rt.push_event(
+                rec,
+                "failed",
+                "system:test",
+                Some(AgentTaskStatus::Failed),
+                None,
+            );
+            rt.reconcile_dependents_locked(&mut st);
+        }
+        assert_eq!(
+            rt.get_task_detail(&b.task_id).unwrap().status,
+            AgentTaskStatus::BlockedByDependency
+        );
+        assert_eq!(
+            rt.get_task_detail(&c.task_id).unwrap().status,
+            AgentTaskStatus::BlockedByDependency
+        );
+
+        // Requeue A for another agent -> B and C automatically recover to WaitingDependencies.
+        rt.reply_task(
+            None,
+            "desktop:local",
+            &a.task_id,
+            AgentTaskReplyRequest {
+                action: AgentTaskReplyAction::Requeue,
+                message: Some("retry with another agent".into()),
+                failed_criteria: vec![],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            rt.get_task_detail(&b.task_id).unwrap().status,
+            AgentTaskStatus::WaitingDependencies
+        );
+        assert_eq!(
+            rt.get_task_detail(&c.task_id).unwrap().status,
+            AgentTaskStatus::WaitingDependencies
+        );
+
+        // Second agent completes A and user accepts -> B automatically unlocks to Queued.
+        let mut w2 = worker();
+        w2.worker_id = "worker-2".into();
+        let _claim_a2 = rt.claim_task(&a.task_id, w2, None).unwrap();
+        rt.submit_result(
+            &a.task_id,
+            "worker-2",
+            ResultSubmitInput {
+                summary: "fixed".into(),
+                verification_runs: vec![],
+                checklist: vec![],
+                external_ref: None,
+                self_reported_usage: None,
+            },
+        )
+        .unwrap();
+        rt.reply_task(
+            None,
+            "desktop:local",
+            &a.task_id,
+            AgentTaskReplyRequest {
+                action: AgentTaskReplyAction::Accept,
+                message: None,
+                failed_criteria: vec![],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            rt.get_task_detail(&b.task_id).unwrap().status,
+            AgentTaskStatus::Queued
+        );
+        assert_eq!(
+            rt.get_task_detail(&c.task_id).unwrap().status,
+            AgentTaskStatus::WaitingDependencies
+        );
+
+        let _ = std::fs::remove_dir_all(base);
+    }
 }

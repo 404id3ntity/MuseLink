@@ -160,8 +160,10 @@ impl AgentTaskRuntime {
             .values()
             .filter(|t| {
                 t.pending_events.iter().any(|e| {
-                    e.status
-                        .is_some_and(|s| s.is_terminal() || s == BlockedByDependency)
+                    e.kind == "claim_requeued"
+                        || e.kind == "claim_released"
+                        || e.status
+                            .is_some_and(|s| s.is_terminal() || s == BlockedByDependency)
                 })
             })
             .map(|t| t.task_id.clone())
@@ -171,7 +173,8 @@ impl AgentTaskRuntime {
                 .tasks
                 .values()
                 .filter(|t| {
-                    matches!(t.status, WaitingDependencies | Queued)
+                    !t.dependency_override
+                        && matches!(t.status, WaitingDependencies | Queued | BlockedByDependency)
                         && t.spec.depends_on.contains(&parent)
                 })
                 .map(|t| t.task_id.clone())
@@ -179,7 +182,7 @@ impl AgentTaskRuntime {
             for id in children {
                 let t = &st.tasks[&id];
                 let (next, reason) = st.gate(&t.spec.depends_on, t.direction, &t.token_id);
-                if next == t.status || next == WaitingDependencies {
+                if next == t.status || (t.status == Queued && next == WaitingDependencies) {
                     continue;
                 }
                 let t = st.tasks.get_mut(&id).unwrap();
@@ -189,11 +192,16 @@ impl AgentTaskRuntime {
                 if let Some(result) = t.latest_result.as_mut() {
                     result.status = next;
                 }
-                let event = if next == BlockedByDependency {
-                    queue.push_back(id);
-                    "blocked_by_dependency"
-                } else {
-                    "dependencies_satisfied"
+                let event = match next {
+                    BlockedByDependency => {
+                        queue.push_back(id);
+                        "blocked_by_dependency"
+                    }
+                    WaitingDependencies => {
+                        queue.push_back(id);
+                        "waiting_dependencies"
+                    }
+                    _ => "dependencies_satisfied",
                 };
                 self.push_event(t, event, "system:dependencies", Some(next), reason);
             }
