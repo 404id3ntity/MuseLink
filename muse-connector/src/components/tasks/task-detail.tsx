@@ -4,6 +4,7 @@ import {
   Archive,
   ArchiveRestore,
   ArrowLeft,
+  ArrowRight,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -20,8 +21,8 @@ import {
   RotateCcw,
   Send,
   Settings2,
+  SkipForward,
   Trash2,
-  Unlock,
   X,
   XCircle,
 } from "lucide-react";
@@ -405,9 +406,69 @@ export function TaskDetail({
       task.status === "escalated_to_user");
   const isPlanFocus = Boolean(task.plan) && task.status === "awaiting_plan_review";
   const isClarificationFocus = task.clarifications.length > 0 && task.status === "needs_input";
+  const isDependencyBlockedFocus = task.status === "blocked_by_dependency";
   const isSpecFocus = task.status === "awaiting_approval";
   const criteriaCount =
     task.spec.acceptance_criteria.length + task.spec.out_of_scope.length;
+
+  const dependencyBlockedFocusSection = isDependencyBlockedFocus ? (
+    <div className="flex flex-col gap-2.5 rounded-lg border border-status-warning/40 bg-status-warning/[0.06] p-3.5 text-xs">
+      <div className="flex flex-col gap-1">
+        <span className="inline-flex items-center gap-1.5 font-medium text-status-warning">
+          <AlertTriangle className="size-4 shrink-0" />
+          <span>{t("前置任务未通过，当前任务已暂停")}</span>
+        </span>
+        <span className="text-muted-foreground">
+          {t("可先前往处理未通过的前置任务，完成后此任务会自动恢复；或直接跳过前置继续。")}
+        </span>
+      </div>
+      {upstreamDeps.length > 0 ? (
+        <div className="flex flex-col gap-1.5">
+          {upstreamDeps.map(({ id, record }) => {
+            const depMeta = record ? statusMeta(t, record.status) : null;
+            return record && onSelectDependencyTask ? (
+              <div
+                key={id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/80 bg-background/75 px-3 py-2"
+              >
+                <div className="flex min-w-0 flex-1 items-center gap-2">
+                  <span className="truncate font-medium text-foreground">
+                    {record.spec.title}
+                  </span>
+                  {depMeta ? (
+                    <Badge
+                      variant={depMeta.variant}
+                      className="shrink-0 px-1.5 py-0 text-[10px] leading-4"
+                    >
+                      {depMeta.label}
+                    </Badge>
+                  ) : null}
+                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-7 shrink-0 gap-1 px-2.5 text-xs"
+                  onClick={() => onSelectDependencyTask(record.task_id, record.space_id)}
+                >
+                  <span>{t("查看并处理")}</span>
+                  <ArrowRight className="size-3.5" />
+                </Button>
+              </div>
+            ) : (
+              <div
+                key={id}
+                className="flex items-center justify-between gap-2 rounded-md border border-border/80 bg-background/75 px-3 py-2"
+              >
+                <code className="truncate font-mono text-[11px] text-muted-foreground">
+                  {id}
+                </code>
+              </div>
+            );
+          })}
+        </div>
+      ) : null}
+    </div>
+  ) : null;
 
   // --- 可复用区块片段 ---
   const resultSummary = task.latest_result?.summary ?? "";
@@ -971,10 +1032,12 @@ export function TaskDetail({
     if (task.status === "blocked_by_dependency") {
       return (
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="text-xs text-status-warning">{t("前置任务未完成，此任务已暂停")}</span>
+          <span className="text-xs text-status-warning">
+            {t("确认后可以跳过前置任务并继续执行当前任务")}
+          </span>
           <Button size="sm" variant="warning" disabled={busy} onClick={() => onUnblock(task)}>
-            <Unlock data-icon="inline-start" className="size-3.5" />
-            {t("忽略并继续")}
+            <SkipForward data-icon="inline-start" className="size-3.5" />
+            {t("确认继续")}
           </Button>
         </div>
       );
@@ -1147,6 +1210,7 @@ export function TaskDetail({
       ) : null}
 
       {/* 2. 焦点区置顶：当前最需要决策或审阅的内容永远在首屏第一眼 */}
+      {dependencyBlockedFocusSection}
       {isPlanFocus ? planSection : null}
       {clarificationFocusSection}
       {isResultFocus ? resultSection : null}
@@ -1154,26 +1218,36 @@ export function TaskDetail({
       {/* 3. 目标与验收标准：待确认时展开；进入执行/验收/完成后折叠收纳，仅留精简摘要 */}
       {isSpecFocus ? (
         <div className="flex flex-col gap-2.5">
-          <MarkdownView
-            content={task.spec.goal}
-            className={isCanvas ? "text-xs leading-[18px]" : "text-[13px] leading-[19px]"}
-          />
+          <div className="flex flex-col gap-1">
+            <span className="text-[11px] font-medium text-muted-foreground">
+              {t("任务目标")}
+            </span>
+            <MarkdownView
+              content={task.spec.goal}
+              className={isCanvas ? "text-xs leading-[18px]" : "text-[13px] leading-[19px]"}
+            />
+          </div>
           {!reverse ? specCriteriaBody : null}
         </div>
       ) : (
-        <div className="flex flex-col gap-2">
-          <p className="line-clamp-2 text-[13px] leading-[20px] text-foreground/90">
-            {task.spec.goal}
-          </p>
+        <div className="flex flex-col gap-2.5">
+          <div className="flex flex-col gap-1">
+            <span className="text-[11px] font-medium text-muted-foreground">
+              {t("任务目标")}
+            </span>
+            <p className="line-clamp-2 text-[13px] leading-[20px] text-foreground/90">
+              {task.spec.goal}
+            </p>
+          </div>
           {!reverse && criteriaCount > 0 ? (
             <details className="group min-w-0 rounded-lg border border-border/80 bg-card/40 px-3 py-2">
               <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-xs font-medium text-muted-foreground select-none hover:text-foreground">
                 <span className="inline-flex items-center gap-1.5">
                   <ChevronRight className="size-3.5 transition-transform group-open:rotate-90" />
-                  {t("任务要求与边界")}
+                  {t("验收标准")}
                 </span>
                 <span className="text-[11px] tabular-nums opacity-75">
-                  {t("{0} 项标准", task.spec.acceptance_criteria.length)}
+                  {task.spec.acceptance_criteria.length}
                 </span>
               </summary>
               <div className="mt-2.5 flex min-w-0 flex-col gap-2.5 border-t border-border/60 pt-2.5">
@@ -1283,23 +1357,20 @@ export function TaskDetail({
         </details>
       ) : null}
 
-      {/* 7. 前置依赖与继承关系（紧凑折叠行，熔断时默认展开） */}
-      {upstreamDeps.length > 0 || task.inherited_from_task_id ? (
-        <details
-          open={task.status === "blocked_by_dependency"}
-          className="group rounded-lg border border-border/80 bg-card/40 px-3 py-2"
-        >
+      {/* 7. 前置依赖与继承关系（非阻断焦点态下折叠收纳） */}
+      {(!isDependencyBlockedFocus && upstreamDeps.length > 0) || task.inherited_from_task_id ? (
+        <details className="group rounded-lg border border-border/80 bg-card/40 px-3 py-2">
           <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-xs font-medium text-muted-foreground select-none hover:text-foreground">
             <span className="inline-flex items-center gap-1.5">
               <ChevronRight className="size-3.5 transition-transform group-open:rotate-90" />
               {t("前置任务")}
             </span>
             <span className="text-[11px] tabular-nums opacity-75">
-              {upstreamDeps.length || 1}
+              {(!isDependencyBlockedFocus ? upstreamDeps.length : 0) || 1}
             </span>
           </summary>
           <div className="mt-2 flex flex-col gap-2 border-t border-border/60 pt-2 text-xs">
-            {upstreamDeps.length > 0 ? (
+            {!isDependencyBlockedFocus && upstreamDeps.length > 0 ? (
               <div className="flex flex-wrap items-center gap-1.5">
                 {upstreamDeps.map(({ id, record }) => {
                   const depMeta = record ? statusMeta(t, record.status) : null;
@@ -1316,6 +1387,7 @@ export function TaskDetail({
                           {depMeta.label}
                         </Badge>
                       ) : null}
+                      <ArrowRight className="size-3 shrink-0 text-muted-foreground" />
                     </button>
                   ) : (
                     <code key={id} className="rounded border border-border bg-background px-2 py-0.5 font-mono text-[11px] text-muted-foreground">

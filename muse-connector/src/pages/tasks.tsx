@@ -375,9 +375,11 @@ export default function TasksPage({
 
   const handleUnblock = (task: TaskDetailView) => {
     confirm({
-      title: t("忽略前置异常并继续？"),
-      description: t("前置任务尚未完成。继续后将跳过等待，此任务会进入待接取状态，可由本机 Agent 直接处理。"),
-      action: t("继续任务"),
+      title: t("不等前置任务，直接开始当前任务？"),
+      description: t(
+        "失败的前置任务不会被修改或删除。确认后，将解除当前任务的暂停状态，你可以立刻把它交给本机 Agent 执行。",
+      ),
+      action: t("确认继续"),
       variant: "warning",
       execute: async () => {
         const res = await bridge.run(
