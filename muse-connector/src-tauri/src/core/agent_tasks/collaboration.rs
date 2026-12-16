@@ -294,8 +294,13 @@ impl AgentTaskRuntime {
                 t.status,
                 Planning | AwaitingPlanReview | Running | NeedsInput | AwaitingReview
             );
+            let recoverable_terminal = worker_id.is_none()
+                && matches!(t.status, TimedOut | Failed | EscalatedToUser)
+                && !t.managed_worktree.as_ref().is_some_and(|w| w.merged);
             if t.direction == TaskDirection::AgentToMuse
-                || !(executing || (worker_id.is_none() && t.status == Claimed))
+                || !(executing
+                    || (worker_id.is_none() && t.status == Claimed)
+                    || recoverable_terminal)
             {
                 return Err(TaskError::Conflict("task has no releasable claim".into()));
             }
@@ -347,6 +352,7 @@ impl AgentTaskRuntime {
         });
         t.to = Some(TaskEndpoint::agent(None));
         t.host_restarted_stale = false;
+        t.terminal_reason = None;
         t.status = Queued;
         t.updated_at = now;
         let event = if worker_id.is_some() {
@@ -396,6 +402,7 @@ impl AgentTaskRuntime {
     }
 
     pub fn get_task_for_mcp(&self, id: &str) -> Result<TaskDetailView, TaskError> {
+        const MAX_MCP_DETAIL_EVENTS: usize = 20;
         let st = self.current_state();
         let task = st
             .tasks
@@ -404,7 +411,12 @@ impl AgentTaskRuntime {
             .ok_or(TaskError::NotFound)?
             .clone();
         drop(st);
-        Ok(self.detail_view_of(&task))
+        let mut view = self.detail_view_of(&task);
+        let len = view.events.len();
+        if len > MAX_MCP_DETAIL_EVENTS {
+            view.events.drain(..len - MAX_MCP_DETAIL_EVENTS);
+        }
+        Ok(view)
     }
 
     pub fn ack_task(

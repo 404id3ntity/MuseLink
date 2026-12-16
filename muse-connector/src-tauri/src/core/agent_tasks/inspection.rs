@@ -42,7 +42,16 @@ struct AgentTaskListItem<'a> {
 impl TaskRecord {
     fn list_item(&self, st: &RuntimeState) -> AgentTaskListItem<'_> {
         let mut available_actions = self.status.available_actions();
-        if self.host_restarted_stale && self.status.is_active() {
+        if (self.host_restarted_stale && self.status.is_active())
+            || (self.direction != TaskDirection::AgentToMuse
+                && matches!(
+                    self.status,
+                    AgentTaskStatus::TimedOut
+                        | AgentTaskStatus::Failed
+                        | AgentTaskStatus::EscalatedToUser
+                )
+                && !self.managed_worktree.as_ref().is_some_and(|w| w.merged))
+        {
             available_actions.push("requeue");
         }
         AgentTaskListItem {

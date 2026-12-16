@@ -454,7 +454,7 @@ async fn handle_mcp_post(State(state): State<LocalMcpState>, req: Request) -> Re
             .unwrap_or_else(|_| Err("internal worker thread failure".to_owned()));
             match call_res {
                 Ok(value) => {
-                    let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into());
+                    let text = serde_json::to_string(&value).unwrap_or_else(|_| "{}".into());
                     json_resp(
                         StatusCode::OK,
                         json!({

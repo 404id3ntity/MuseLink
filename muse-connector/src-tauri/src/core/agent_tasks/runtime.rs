@@ -906,19 +906,21 @@ impl AgentTaskRuntime {
                 return Err(TaskError::NotFound);
             }
             if record.event_seq > since_event || record.status.is_terminal() || capped == 0 {
-                return Ok(status_view_of(
-                    record,
-                    &st.tasks,
-                    chrono::Utc::now().timestamp_millis(),
-                ));
+                let mut view =
+                    status_view_of(record, &st.tasks, chrono::Utc::now().timestamp_millis());
+                if since_event > 0 {
+                    view.messages.retain(|m| m.seq > since_event);
+                }
+                return Ok(view);
             }
             let now = Instant::now();
             if now >= deadline {
-                return Ok(status_view_of(
-                    record,
-                    &st.tasks,
-                    chrono::Utc::now().timestamp_millis(),
-                ));
+                let mut view =
+                    status_view_of(record, &st.tasks, chrono::Utc::now().timestamp_millis());
+                if since_event > 0 {
+                    view.messages.retain(|m| m.seq > since_event);
+                }
+                return Ok(view);
             }
             let remaining = deadline - now;
             st = self.wait_state(st, remaining);
@@ -951,7 +953,15 @@ impl AgentTaskRuntime {
         {
             return Err(TaskError::NotFound);
         }
-        if record.status.is_terminal() {
+        if record.status.is_terminal()
+            && !(req.action == AgentTaskReplyAction::Requeue
+                && matches!(
+                    record.status,
+                    AgentTaskStatus::TimedOut
+                        | AgentTaskStatus::Failed
+                        | AgentTaskStatus::EscalatedToUser
+                ))
+        {
             return Err(TaskError::Conflict(
                 "task is already in a terminal state".to_owned(),
             ));
@@ -1329,25 +1339,33 @@ impl AgentTaskRuntime {
                 Some(s) => t.status == s,
                 None => t.status.is_active(),
             })
-            .map(|t| McpTaskSummary {
-                task_id: t.task_id.clone(),
-                space_id: t.space_id.clone(),
-                title: t.spec.title.clone(),
-                goal: t.spec.goal.clone(),
-                root: t.spec.root.clone(),
-                cwd: t.spec.cwd.clone(),
-                status: t.status,
-                workspace_mode: t.workspace_mode,
-                require_plan_review: t.spec.require_plan_review,
-                revision: t.revision,
-                max_revisions: t.spec.max_revisions,
-                claimed_by: t.worker.as_ref().map(|w| {
-                    w.worker_name
-                        .clone()
-                        .unwrap_or_else(|| w.worker_kind.clone())
-                }),
-                created_at: t.created_at.clone(),
-                updated_at: t.updated_at.clone(),
+            .map(|t| {
+                let goal = if t.spec.goal.chars().count() > 240 {
+                    let prefix: String = t.spec.goal.chars().take(240).collect();
+                    format!("{prefix}…")
+                } else {
+                    t.spec.goal.clone()
+                };
+                McpTaskSummary {
+                    task_id: t.task_id.clone(),
+                    space_id: t.space_id.clone(),
+                    title: t.spec.title.clone(),
+                    goal,
+                    root: t.spec.root.clone(),
+                    cwd: t.spec.cwd.clone(),
+                    status: t.status,
+                    workspace_mode: t.workspace_mode,
+                    require_plan_review: t.spec.require_plan_review,
+                    revision: t.revision,
+                    max_revisions: t.spec.max_revisions,
+                    claimed_by: t.worker.as_ref().map(|w| {
+                        w.worker_name
+                            .clone()
+                            .unwrap_or_else(|| w.worker_kind.clone())
+                    }),
+                    created_at: t.created_at.clone(),
+                    updated_at: t.updated_at.clone(),
+                }
             })
             .collect();
         list.sort_by(|a, b| b.created_at.cmp(&a.created_at));
@@ -4281,6 +4299,57 @@ mod tests {
         assert_eq!(snap_ok.mcp_last_client.as_deref(), Some("Codex CLI"));
         assert!(snap_ok.mcp_last_seen_at.is_some());
         assert!(snap_ok.mcp_last_auth_error_at.is_none());
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn timed_out_task_can_requeue_and_poll_filters_messages() {
+        let (base, _project, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let a = post(&rt, &p, "Timed out recovery", &[]);
+        let w1 = worker();
+        let w1_id = w1.worker_id.clone();
+        let first = rt.claim_task(&a.task_id, w1, None).unwrap();
+        rt.post_worker_update(&a.task_id, &w1_id, "msg-one", TaskMessageKind::Progress)
+            .unwrap();
+        let after_first = rt.get_status_for(&p.token_id, &a.task_id).unwrap();
+        let first_seq = after_first.event_seq;
+        rt.post_worker_update(&a.task_id, &w1_id, "msg-two", TaskMessageKind::Progress)
+            .unwrap();
+
+        // Incremental poll with since_event only returns newer messages.
+        let delta = rt
+            .wait_for_change(Some(&p.token_id), &a.task_id, first_seq, 0)
+            .unwrap();
+        assert_eq!(delta.messages.len(), 1);
+        assert_eq!(delta.messages[0].body, "msg-two");
+
+        // Force timeout, then verify requeue recovers the task cleanly.
+        {
+            let mut st = rt.state.lock().unwrap();
+            let rec = st.tasks.get_mut(&a.task_id).unwrap();
+            rec.status = AgentTaskStatus::TimedOut;
+            rec.terminal_reason = Some("task timed out without worker activity".into());
+        }
+        let requeued = rt
+            .reply_task(
+                None,
+                "desktop:local",
+                &a.task_id,
+                AgentTaskReplyRequest {
+                    action: AgentTaskReplyAction::Requeue,
+                    message: Some("previous agent hit quota limit".into()),
+                    failed_criteria: vec![],
+                },
+            )
+            .unwrap();
+        assert_eq!(requeued.status, AgentTaskStatus::Queued);
+        assert!(requeued.terminal_reason.is_none());
+        let mut second = worker();
+        second.worker_id = "w2".into();
+        let resumed = rt.claim_task(&a.task_id, second, None).unwrap();
+        assert_eq!(resumed.effective_cwd, first.effective_cwd);
+        assert_eq!(resumed.messages.len(), 2);
 
         let _ = std::fs::remove_dir_all(base);
     }
