@@ -392,11 +392,12 @@ async fn post_agent_task_message(
 async fn requeue_agent_task(
     task_id: String,
     reason: Option<String>,
+    progress_summary: Option<String>,
     state: tauri::State<'_, Services>,
 ) -> Result<core::agent_tasks::TaskDetailView, String> {
     let controller = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        controller.requeue_agent_task(&task_id, reason.as_deref())
+        controller.requeue_agent_task(&task_id, reason.as_deref(), progress_summary.as_deref())
     })
     .await
     .map_err(|_| "failed to requeue task".to_owned())?
@@ -423,6 +424,47 @@ async fn cancel_agent_task(
     })
     .await
     .map_err(|_| "failed to cancel agent task".to_owned())?
+}
+#[tauri::command]
+async fn set_agent_task_cli_settings(
+    auto_run_enabled: bool,
+    auto_run_tool: Option<core::cli_runner::LocalCliTool>,
+    permission_mode: core::cli_runner::CliPermissionMode,
+    state: tauri::State<'_, Services>,
+) -> Result<(), String> {
+    state
+        .set_agent_task_cli_settings(auto_run_enabled, auto_run_tool, permission_mode)
+        .await
+}
+#[tauri::command]
+async fn refresh_local_cli_tools(
+    state: tauri::State<'_, Services>,
+) -> Result<Vec<core::cli_runner::DetectedCliTool>, String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || controller.refresh_local_cli_tools())
+        .await
+        .map_err(|_| "failed to detect local CLI tools".to_owned())
+}
+#[tauri::command]
+async fn run_agent_task_with_cli(
+    task_id: String,
+    tool: Option<core::cli_runner::LocalCliTool>,
+    state: tauri::State<'_, Services>,
+) -> Result<core::cli_runner::CliRunView, String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || controller.run_agent_task_with_cli(&task_id, tool))
+        .await
+        .map_err(|_| "failed to run task with local CLI".to_owned())?
+}
+#[tauri::command]
+async fn stop_agent_task_cli_run(
+    task_id: String,
+    state: tauri::State<'_, Services>,
+) -> Result<bool, String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || controller.stop_agent_task_cli_run(&task_id))
+        .await
+        .map_err(|_| "failed to stop local CLI run".to_owned())
 }
 #[tauri::command]
 async fn create_task_space(
@@ -3021,6 +3063,10 @@ pub fn run() {
             requeue_agent_task,
             unblock_agent_task,
             cancel_agent_task,
+            set_agent_task_cli_settings,
+            refresh_local_cli_tools,
+            run_agent_task_with_cli,
+            stop_agent_task_cli_run,
             create_task_space,
             rename_task_space,
             update_task_space,

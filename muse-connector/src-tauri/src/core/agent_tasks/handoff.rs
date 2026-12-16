@@ -17,7 +17,10 @@ pub struct MuseTarget {
 #[serde(deny_unknown_fields)]
 struct Artifact {
     rel_path: String,
-    content: String,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    source_path: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -38,11 +41,17 @@ pub struct HandoffRequest {
     idempotency_key: Option<String>,
 }
 
-fn clean_artifacts(artifacts: Vec<Artifact>) -> Result<Vec<(String, String)>, TaskError> {
+const MAX_BINARY_ARTIFACT_BYTES: usize = 10 * 1024 * 1024;
+
+fn clean_artifacts(
+    access: &crate::core::access_runtime::AccessRuntime,
+    artifacts: Vec<Artifact>,
+) -> Result<Vec<(String, Vec<u8>)>, TaskError> {
+    use std::io::Read as _;
     if artifacts.len() > 8 {
         return Err(TaskError::Invalid("at most 8 artifacts".into()));
     }
-    let mut files: Vec<(String, String)> = Vec::new();
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     for item in artifacts {
         let path = item.rel_path.replace('\\', "/");
         if path.trim() != path
@@ -50,13 +59,67 @@ fn clean_artifacts(artifacts: Vec<Artifact>) -> Result<Vec<(String, String)>, Ta
                 .split('/')
                 .any(|p| p.is_empty() || p.ends_with([' ', '.']))
             || path.chars().any(char::is_control)
-            || item.content.len() > 64 * 1024
-            || item.content.contains('\0')
         {
-            return Err(TaskError::Invalid(
-                "invalid artifact path or text (64 KiB maximum)".into(),
-            ));
+            return Err(TaskError::Invalid("invalid artifact rel_path".into()));
         }
+        let bytes = match (item.content, item.source_path) {
+            (Some(text), None) => {
+                if text.len() > 64 * 1024 || text.contains('\0') {
+                    return Err(TaskError::Invalid(
+                        "invalid artifact path or text (64 KiB maximum)".into(),
+                    ));
+                }
+                text.into_bytes()
+            }
+            (None, Some(src)) => {
+                let resolved =
+                    access
+                        .resolve_local_handoff_source(&src)
+                        .map_err(|err| match err {
+                            crate::core::access::ERR_NOT_AUTHORIZED
+                            | crate::core::access::ERR_PROTECTED
+                            | crate::core::access::ERR_REPARSE => {
+                                TaskError::Forbidden(err.to_owned())
+                            }
+                            _ => TaskError::Invalid(format!("invalid source_path: {err}")),
+                        })?;
+                let file = crate::core::handle::read(&resolved).map_err(|e| match e {
+                    crate::core::handle::Error::Changed => {
+                        TaskError::Conflict("path changed; retry".into())
+                    }
+                    _ => TaskError::Invalid("source_path file not readable".into()),
+                })?;
+                let meta = file
+                    .metadata()
+                    .map_err(|_| TaskError::Invalid("source_path metadata unavailable".into()))?;
+                if !meta.is_file() {
+                    return Err(TaskError::Invalid(
+                        "source_path must be a regular file".into(),
+                    ));
+                }
+                if meta.len() > MAX_BINARY_ARTIFACT_BYTES as u64 {
+                    return Err(TaskError::Invalid(
+                        "source_path exceeds 10 MiB handoff limit".into(),
+                    ));
+                }
+                let mut buf =
+                    Vec::with_capacity(meta.len().min(MAX_BINARY_ARTIFACT_BYTES as u64) as usize);
+                file.take((MAX_BINARY_ARTIFACT_BYTES as u64) + 1)
+                    .read_to_end(&mut buf)
+                    .map_err(|_| TaskError::Invalid("failed to read source_path".into()))?;
+                if buf.len() > MAX_BINARY_ARTIFACT_BYTES {
+                    return Err(TaskError::Invalid(
+                        "source_path exceeds 10 MiB handoff limit".into(),
+                    ));
+                }
+                buf
+            }
+            _ => {
+                return Err(TaskError::Invalid(
+                    "each artifact must specify exactly one of content or source_path".into(),
+                ));
+            }
+        };
         let path = model::clean_relative_paths(vec![path], 1, "artifacts")
             .map_err(TaskError::Invalid)?
             .pop()
@@ -70,7 +133,7 @@ fn clean_artifacts(artifacts: Vec<Artifact>) -> Result<Vec<(String, String)>, Ta
         }) {
             return Err(TaskError::Invalid("conflicting artifact paths".into()));
         }
-        files.push((path, item.content));
+        files.push((path, bytes));
     }
     Ok(files)
 }
@@ -124,7 +187,7 @@ impl AgentTaskRuntime {
                 "title (1..120 characters) and summary (1..16 KiB) required".into(),
             ));
         }
-        let files = clean_artifacts(req.artifacts)?;
+        let files = clean_artifacts(&self.access, req.artifacts)?;
         let deps = model::clean_dependencies(req.depends_on).map_err(TaskError::Invalid)?;
         let key = req
             .idempotency_key

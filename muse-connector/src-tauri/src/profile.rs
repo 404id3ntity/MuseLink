@@ -472,6 +472,12 @@ pub struct DesktopState {
     pub agent_task_workspace_mode: crate::core::agent_tasks::WorkspaceMode,
     #[serde(default)]
     pub agent_task_inbox_mode: crate::core::agent_tokens::AgentTaskInboxMode,
+    #[serde(default)]
+    pub agent_task_auto_run_enabled: bool,
+    #[serde(default)]
+    pub agent_task_auto_run_tool: Option<crate::core::cli_runner::LocalCliTool>,
+    #[serde(default)]
+    pub agent_task_cli_permission_mode: crate::core::cli_runner::CliPermissionMode,
     pub remote_approval_enabled: bool,
     pub remote_approval_mode: crate::core::remote_approval::RemoteApprovalMode,
     pub legacy_api_enabled: bool,
@@ -498,6 +504,9 @@ impl Default for DesktopState {
             agent_tasks_enabled: true,
             agent_task_workspace_mode: crate::core::agent_tasks::WorkspaceMode::default(),
             agent_task_inbox_mode: crate::core::agent_tokens::AgentTaskInboxMode::default(),
+            agent_task_auto_run_enabled: false,
+            agent_task_auto_run_tool: None,
+            agent_task_cli_permission_mode: crate::core::cli_runner::CliPermissionMode::default(),
             remote_approval_enabled: false,
             remote_approval_mode: crate::core::remote_approval::RemoteApprovalMode::default(),
             legacy_api_enabled: false,

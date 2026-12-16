@@ -283,6 +283,16 @@ impl AgentTaskRuntime {
         )
     }
 
+    pub fn requeue_task_with_progress(
+        &self,
+        id: &str,
+        actor: &str,
+        reason: &str,
+        progress: Option<&str>,
+    ) -> Result<AgentTaskStatusView, TaskError> {
+        self.release_to_queue(id, self.current_state(), None, actor, reason, progress)
+    }
+
     pub(super) fn release_to_queue(
         &self,
         id: &str,
@@ -348,6 +358,14 @@ impl AgentTaskRuntime {
             ));
         }
         let now = now_iso();
+        if t.status == EscalatedToUser && t.revision >= t.spec.max_revisions {
+            t.spec.max_revisions = t.revision.saturating_add(1);
+        }
+        for q in t.clarifications.iter_mut().filter(|q| q.answer.is_none()) {
+            q.answer = Some(format!("closed on agent handoff: {reason}"));
+            q.answered_by = Some("system:handoff".to_owned());
+            q.answered_at = Some(now.clone());
+        }
         t.previous_attempt = Some(PreviousAttempt {
             worker: t.worker.take(),
             reason: reason.clone(),

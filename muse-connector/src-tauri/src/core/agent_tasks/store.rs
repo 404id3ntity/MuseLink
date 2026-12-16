@@ -99,7 +99,7 @@ impl TaskStore {
     pub(crate) fn write_artifacts(
         &self,
         id: &str,
-        files: &[(String, String)],
+        files: &[(String, Vec<u8>)],
     ) -> Result<Vec<HandoffFileEntry>, String> {
         self.ensure_base_dirs()?;
         reject_reparse_ancestors(&self.task_dir(id)).map_err(|_| "unsafe handoff path")?;
@@ -110,7 +110,7 @@ impl TaskStore {
             if target.path.exists() {
                 return Err("duplicate artifact path".into());
             }
-            handle::write(&target, body.as_bytes()).map_err(|e| match e {
+            handle::write(&target, body).map_err(|e| match e {
                 handle::Error::Changed => "path changed; retry",
                 _ => "cannot write handoff file",
             })?;
@@ -119,8 +119,7 @@ impl TaskStore {
         if entries.len() != files.len()
             || !files.iter().all(|(path, body)| {
                 entries.iter().any(|f| {
-                    &f.rel_path == path
-                        && f.sha256 == format!("sha256-{:x}", Sha256::digest(body.as_bytes()))
+                    &f.rel_path == path && f.sha256 == format!("sha256-{:x}", Sha256::digest(body))
                 })
             })
         {

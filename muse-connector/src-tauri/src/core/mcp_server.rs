@@ -728,13 +728,13 @@ fn tool_definitions() -> Value {
             "inputSchema":{"type":"object","properties":{}}
         },
         {
-            "name":"muselink_handoff_to_muse","description":"Send a summary and up to eight text artifacts to a Muse for acknowledgement. Specify target_token_id unless exactly one recipient is eligible.",
+            "name":"muselink_handoff_to_muse","description":"Send a summary and up to eight artifacts (inline text <= 64 KiB or local source_path <= 10 MiB copied into handoff dir for images/PDFs/files) to a Muse for acknowledgement. Specify target_token_id unless exactly one recipient is eligible.",
             "inputSchema":{"type":"object","required":["worker_kind","worker_id","title","summary"],"properties":{
                 "worker_kind":{"type":"string"},"worker_id":{"type":"string"},"worker_name":{"type":"string"},
                 "target_token_id":{"type":"string"},"title":{"type":"string","maxLength":120},"summary":{"type":"string","description":"Up to 16 KiB"},
                 "space":{"type":"string"},"parent_task_id":{"type":"string"},"depends_on":{"type":"array","maxItems":16,"items":{"type":"string"}},
-                "idempotency_key":{"type":"string"},"artifacts":{"type":"array","maxItems":8,"items":{"type":"object","required":["rel_path","content"],
-                    "properties":{"rel_path":{"type":"string"},"content":{"type":"string","description":"Up to 64 KiB of text"}}}}
+                "idempotency_key":{"type":"string"},"artifacts":{"type":"array","maxItems":8,"items":{"type":"object","required":["rel_path"],
+                    "properties":{"rel_path":{"type":"string"},"content":{"type":"string","description":"Inline UTF-8 text up to 64 KiB (mutually exclusive with source_path)"},"source_path":{"type":"string","description":"Absolute local path (authorized root or temp dir, up to 10 MiB) copied into the task handoff folder (images, PDFs, binaries)"}}}}
             }}
         },
         {

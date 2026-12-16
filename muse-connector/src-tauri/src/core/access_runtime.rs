@@ -1474,6 +1474,71 @@ impl AccessRuntime {
         self.resolve_agent_file(op, alias, relative)
     }
 
+    /// 校验本机 Agent 反向交接引用的本地源文件路径：
+    /// 仅允许位于当前已授权可读根目录或系统临时目录内，严禁网络路径、重解析点/符号链接与受保护目录。
+    pub(crate) fn resolve_local_handoff_source(
+        &self,
+        raw_path: &str,
+    ) -> Result<super::path_guard::Resolved, &'static str> {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('\0')
+            || trimmed.chars().any(char::is_control)
+            || trimmed.len() > super::path_guard::MAX_RELATIVE_PATH_BYTES
+        {
+            return Err(super::path_guard::ERR_INVALID);
+        }
+        let candidate = PathBuf::from(trimmed);
+        if !candidate.is_absolute() {
+            return Err(super::path_guard::ERR_INVALID);
+        }
+        if super::access::is_network_path(&candidate) {
+            return Err(ERR_NOT_AUTHORIZED);
+        }
+        reject_reparse_ancestors(&candidate).map_err(|_| super::access::ERR_REPARSE)?;
+        let canonical =
+            std::fs::canonicalize(&candidate).map_err(|_| super::path_guard::ERR_INVALID)?;
+        if super::access::is_network_path(&canonical) {
+            return Err(ERR_NOT_AUTHORIZED);
+        }
+        if protected_path(&canonical, &self.protected) {
+            return Err(super::access::ERR_PROTECTED);
+        }
+
+        let mut allowed_bases: Vec<PathBuf> = {
+            let active = self.active.read().unwrap();
+            if let Some(policy) = active.policy.as_ref() {
+                self.operation_roots(policy, Operation::Read)
+                    .into_values()
+                    .filter(|p| !super::access::is_network_path(p))
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
+        allowed_bases.push(std::env::temp_dir());
+
+        for base in allowed_bases {
+            let Ok(canon_base) = std::fs::canonicalize(&base) else {
+                continue;
+            };
+            if let Ok(rel) = canonical.strip_prefix(&canon_base) {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if rel_str.is_empty() {
+                    return Err(super::path_guard::ERR_INVALID);
+                }
+                let mut resolved = super::path_guard::resolve(
+                    &BTreeMap::from([("src".to_owned(), canon_base)]),
+                    "src",
+                    &rel_str,
+                )?;
+                resolved.reject_reparse = true;
+                return Ok(resolved);
+            }
+        }
+        Err(ERR_NOT_AUTHORIZED)
+    }
+
     fn all_global_authorized_roots(&self) -> BTreeMap<String, PathBuf> {
         let mut combined = BTreeMap::new();
         for op in [Operation::Read, Operation::Search, Operation::Write] {

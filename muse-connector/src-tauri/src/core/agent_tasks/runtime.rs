@@ -130,6 +130,10 @@ pub struct McpClaimPayload {
     pub plan: Option<super::model::TaskPlan>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clarifications: Vec<super::model::ClarificationQuestion>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub existing_handoff_files: Vec<super::model::HandoffFileEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_result_summary: Option<String>,
 }
 
 #[derive(Default)]
@@ -1640,7 +1644,11 @@ impl AgentTaskRuntime {
             ));
         }
 
-        let next_status = if require_plan {
+        let plan_already_approved = record
+            .plan
+            .as_ref()
+            .is_some_and(|p| p.approved == Some(true));
+        let next_status = if require_plan && !plan_already_approved {
             AgentTaskStatus::Planning
         } else {
             AgentTaskStatus::Running
@@ -1678,6 +1686,12 @@ impl AgentTaskRuntime {
         let record_messages = record.messages.clone();
         let record_plan = record.plan.clone();
         let record_clarifications = record.clarifications.clone();
+        let record_prev_result_summary = record
+            .latest_result
+            .as_ref()
+            .map(|r| r.summary.clone())
+            .filter(|s| !s.trim().is_empty());
+        let existing_handoff_files = self.store.scan_handoff_files(&record_task_id);
 
         let space_context = st
             .spaces
@@ -1740,6 +1754,8 @@ impl AgentTaskRuntime {
             messages: record_messages,
             plan: record_plan,
             clarifications: record_clarifications,
+            existing_handoff_files,
+            previous_result_summary: record_prev_result_summary,
         };
 
         st.baselines.insert(task_id.to_owned(), baseline);
@@ -4445,6 +4461,300 @@ mod tests {
         assert_eq!(
             rt.get_task_detail(&c.task_id).unwrap().status,
             AgentTaskStatus::WaitingDependencies
+        );
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn requeued_approved_plan_resumes_running_escalated_grants_revision_and_closes_pending_question()
+     {
+        let (base, _project, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let req = AgentTaskSubmitRequest {
+            title: "Plan and revision handoff".into(),
+            goal: "Verify handoff preserves approved plan, clears stale questions, and grants revision on escalation recovery".into(),
+            root: "work".into(),
+            cwd: ".".into(),
+            acceptance_criteria: vec!["passes".into()],
+            out_of_scope: vec!["do not touch unrelated files".into()],
+            scope_paths: vec![],
+            context_refs: vec![],
+            instructions: None,
+            require_plan_review: true,
+            workspace_mode: Some(WorkspaceMode::Inplace),
+            space: None,
+            parent_task_id: None,
+            depends_on: vec![],
+            timeout_sec: Some(600),
+            max_revisions: Some(1),
+            idempotency_key: "plan-handoff-1".into(),
+        };
+        let (_, submitted) = rt.submit_task(&p, req, "127.0.0.1").unwrap();
+        let tid = submitted.task_id.clone();
+
+        // 1. Worker 1 claims -> Planning, submits plan, user approves -> Running.
+        let mut w1 = worker();
+        w1.worker_id = "worker-1".into();
+        let c1 = rt.claim_task(&tid, w1, None).unwrap();
+        assert_eq!(c1.status, AgentTaskStatus::Planning);
+        rt.submit_plan(
+            &tid,
+            "worker-1",
+            PlanSubmitInput {
+                summary: "Implement cleanly".into(),
+                files_to_touch: vec![],
+                risks: vec![],
+            },
+        )
+        .unwrap();
+        rt.reply_task(
+            None,
+            "desktop:local",
+            &tid,
+            AgentTaskReplyRequest {
+                action: AgentTaskReplyAction::ApprovePlan,
+                message: None,
+                failed_criteria: vec![],
+            },
+        )
+        .unwrap();
+
+        // 2. Worker 1 asks a clarification question -> NeedsInput, then user hands off via Requeue.
+        rt.ask_clarification(&tid, "worker-1", "Which port should we bind?", vec![])
+            .unwrap();
+        let feed_before = rt
+            .inspect_tasks(&p.token_id, &TaskQuery::default(), false)
+            .unwrap();
+        assert!(feed_before["tasks"][0]["pending_question"].is_object());
+
+        rt.reply_task(
+            None,
+            "desktop:local",
+            &tid,
+            AgentTaskReplyRequest {
+                action: AgentTaskReplyAction::Requeue,
+                message: Some("worker-1 ran out of quota".into()),
+                failed_criteria: vec![],
+            },
+        )
+        .unwrap();
+
+        // Stale pending_question is no longer exposed and unanswered clarification was closed.
+        let feed_after = rt
+            .inspect_tasks(&p.token_id, &TaskQuery::default(), false)
+            .unwrap();
+        assert!(feed_after["tasks"][0]["pending_question"].is_null());
+        let detail_after_requeue = rt.get_task_detail(&tid).unwrap();
+        assert_eq!(
+            detail_after_requeue.clarifications[0]
+                .answered_by
+                .as_deref(),
+            Some("system:handoff")
+        );
+
+        // 3. Worker 2 claims -> directly enters Running because plan was already approved.
+        let mut w2 = worker();
+        w2.worker_id = "worker-2".into();
+        let c2 = rt.claim_task(&tid, w2, None).unwrap();
+        assert_eq!(c2.status, AgentTaskStatus::Running);
+
+        // 4. Worker 2 submits result -> user requests revision -> hits max_revisions (1) -> EscalatedToUser.
+        rt.submit_result(
+            &tid,
+            "worker-2",
+            ResultSubmitInput {
+                summary: "first attempt".into(),
+                verification_runs: vec![],
+                checklist: vec![],
+                external_ref: None,
+                self_reported_usage: None,
+            },
+        )
+        .unwrap();
+        let esc = rt
+            .reply_task(
+                None,
+                "desktop:local",
+                &tid,
+                AgentTaskReplyRequest {
+                    action: AgentTaskReplyAction::RequestRevision,
+                    message: Some("needs polish".into()),
+                    failed_criteria: vec![],
+                },
+            )
+            .unwrap();
+        assert_eq!(esc.status, AgentTaskStatus::EscalatedToUser);
+
+        // 5. User requeues from EscalatedToUser -> grants +1 revision allowance so Worker 3 gets a real revision round.
+        rt.reply_task(
+            None,
+            "desktop:local",
+            &tid,
+            AgentTaskReplyRequest {
+                action: AgentTaskReplyAction::Requeue,
+                message: Some("try another agent after escalation".into()),
+                failed_criteria: vec![],
+            },
+        )
+        .unwrap();
+        let mut w3 = worker();
+        w3.worker_id = "worker-3".into();
+        let c3 = rt.claim_task(&tid, w3, None).unwrap();
+        assert_eq!(c3.status, AgentTaskStatus::Running);
+        assert_eq!(c3.max_revisions, 2);
+
+        rt.submit_result(
+            &tid,
+            "worker-3",
+            ResultSubmitInput {
+                summary: "second attempt".into(),
+                verification_runs: vec![],
+                checklist: vec![],
+                external_ref: None,
+                self_reported_usage: None,
+            },
+        )
+        .unwrap();
+        let rev = rt
+            .reply_task(
+                None,
+                "desktop:local",
+                &tid,
+                AgentTaskReplyRequest {
+                    action: AgentTaskReplyAction::RequestRevision,
+                    message: Some("one more tweak".into()),
+                    failed_criteria: vec![],
+                },
+            )
+            .unwrap();
+        assert_eq!(rev.status, AgentTaskStatus::Running);
+        assert_eq!(rev.revision, 2);
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn handoff_to_muse_copies_binary_source_path_and_claim_bundles_previous_context() {
+        use super::handoff::HandoffRequest;
+        use crate::core::agent_tokens::AgentTokenDraft;
+        let (base, project, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let issued = rt
+            .access
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "Landou".into(),
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: true,
+                        write: true,
+                        exec: false,
+                        agent_tasks: true,
+                    },
+                    agent_task_inbox_mode: AgentTaskInboxMode::NotifyDirect,
+                    roots: None,
+                },
+                false,
+                |_| {},
+            )
+            .unwrap();
+        let target_id = issued.token.id.clone();
+
+        // 1. Reverse handoff with a binary PNG file via `source_path` inside the authorized project dir.
+        let png_bytes: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01];
+        let src_png = project.join("screenshot.png");
+        std::fs::write(&src_png, &png_bytes).unwrap();
+
+        let req: HandoffRequest = serde_json::from_value(serde_json::json!({
+            "worker_kind": "codex",
+            "worker_id": "w-img",
+            "target_token_id": target_id,
+            "title": "Share screenshot with Muse",
+            "summary": "Attached preview PNG via local source_path",
+            "artifacts": [
+                { "rel_path": "preview.png", "source_path": src_png.to_string_lossy() }
+            ]
+        }))
+        .unwrap();
+        let receipt = rt.handoff_to_muse(req).unwrap();
+        let hid = receipt["task_id"].as_str().unwrap().to_owned();
+        let (read_bytes, _) = rt
+            .read_handoff_file_for(&target_id, &hid, "preview.png")
+            .unwrap();
+        assert_eq!(read_bytes, png_bytes);
+
+        // Reject relative source_path and conflicting content+source_path.
+        let bad_req: HandoffRequest = serde_json::from_value(serde_json::json!({
+            "worker_kind": "codex",
+            "worker_id": "w-img",
+            "target_token_id": target_id,
+            "title": "Bad source path",
+            "summary": "Should reject relative path",
+            "artifacts": [
+                { "rel_path": "a.png", "source_path": "relative/a.png" }
+            ]
+        }))
+        .unwrap();
+        assert!(rt.handoff_to_muse(bad_req).is_err());
+
+        let conflict_req: HandoffRequest = serde_json::from_value(serde_json::json!({
+            "worker_kind": "codex",
+            "worker_id": "w-img",
+            "target_token_id": target_id,
+            "title": "Conflicting artifact fields",
+            "summary": "Should reject both content and source_path",
+            "artifacts": [
+                { "rel_path": "a.txt", "content": "hi", "source_path": src_png.to_string_lossy() }
+            ]
+        }))
+        .unwrap();
+        assert!(rt.handoff_to_muse(conflict_req).is_err());
+
+        // 2. Claim payload after requeue includes existing_handoff_files and previous_result_summary.
+        let task = post(&rt, &p, "Carry handoff files across agents", &[]);
+        let mut w1 = worker();
+        w1.worker_id = "w-first".into();
+        let c1 = rt.claim_task(&task.task_id, w1, None).unwrap();
+        std::fs::write(
+            PathBuf::from(&c1.handoff_dir).join("notes.md"),
+            "prior notes",
+        )
+        .unwrap();
+        rt.submit_result(
+            &task.task_id,
+            "w-first",
+            ResultSubmitInput {
+                summary: "Completed phase 1, tests still pending".into(),
+                verification_runs: vec![],
+                checklist: vec![],
+                external_ref: None,
+                self_reported_usage: None,
+            },
+        )
+        .unwrap();
+        rt.requeue_task_with_progress(
+            &task.task_id,
+            "desktop:local",
+            "switching to second agent",
+            Some("UI done, please finish unit tests"),
+        )
+        .unwrap();
+        let mut w2 = worker();
+        w2.worker_id = "w-second".into();
+        let c2 = rt.claim_task(&task.task_id, w2, None).unwrap();
+        assert_eq!(
+            c2.previous_attempt
+                .as_ref()
+                .and_then(|pa| pa.progress_summary.as_deref()),
+            Some("UI done, please finish unit tests")
+        );
+        assert_eq!(
+            c2.previous_result_summary.as_deref(),
+            Some("Completed phase 1, tests still pending")
+        );
+        assert!(
+            c2.existing_handoff_files
+                .iter()
+                .any(|f| f.rel_path == "notes.md")
         );
 
         let _ = std::fs::remove_dir_all(base);

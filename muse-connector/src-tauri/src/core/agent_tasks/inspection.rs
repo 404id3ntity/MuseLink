@@ -69,11 +69,14 @@ impl TaskRecord {
             last_change_seq: self.last_change_seq,
             needs_attention: self.needs_attention(),
             available_actions,
-            pending_question: self
-                .clarifications
-                .iter()
-                .rev()
-                .find(|q| q.answer.is_none()),
+            pending_question: (self.status == AgentTaskStatus::NeedsInput)
+                .then(|| {
+                    self.clarifications
+                        .iter()
+                        .rev()
+                        .find(|q| q.answer.is_none())
+                })
+                .flatten(),
             latest_message: self.messages.last(),
             handoff_files_count: self
                 .latest_result

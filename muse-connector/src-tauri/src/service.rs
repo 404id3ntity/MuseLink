@@ -12,6 +12,9 @@ use crate::core::{
     },
     api::{self, ApiOptions, ApiState, BridgePaths},
     audit::{Audit, AuditEntry, RuntimeLogCategory, now_iso},
+    cli_runner::{
+        CliPermissionMode, CliRunView, CliRunner, CliRunnerSnapshot, DetectedCliTool, LocalCliTool,
+    },
     config::BridgeConfig,
     exec_runtime::{
         ApprovalActor, ApprovalDecision, ApprovalEvent, ApprovalView, AuditSink, ExecRuntime,
@@ -119,6 +122,7 @@ pub struct Snapshot {
     pub timed_grants: Vec<TimedGrantView>,
     pub recent_execs: Vec<RecentExecView>,
     pub agent_tasks: AgentTasksSnapshot,
+    pub cli_runner: CliRunnerSnapshot,
     pub remote_approval: RemoteApprovalSnapshot,
     pub fresh_setup: bool,
     pub setup_error: Option<String>,
@@ -189,6 +193,7 @@ pub struct ServiceController {
     access: Arc<AccessRuntime>,
     exec: Arc<ExecRuntime>,
     agent_tasks: Arc<AgentTaskRuntime>,
+    cli_runner: Arc<CliRunner>,
     local_mcp: LocalMcpState,
     mcp_runtime: Mutex<Option<McpRuntimeHandle>>,
     remote_approval: Arc<RemoteApprovalRuntime>,
@@ -352,10 +357,6 @@ impl ServiceController {
             access.clone(),
         );
         agent_tasks.set_audit_sink(Arc::new(ApiAuditSink(api.clone())));
-        let exec_for_tasks = exec.clone();
-        agent_tasks.set_on_change(Arc::new(move || {
-            exec_for_tasks.bump_external_event();
-        }));
         api.attach_agent_tasks(agent_tasks.clone());
         let local_mcp = LocalMcpState::open(&profile.home, agent_tasks.clone());
         let mcp_secret = local_mcp.token_secret();
@@ -435,6 +436,10 @@ impl ServiceController {
             ),
             ..Default::default()
         });
+        let status_for_cli = status.clone();
+        let cli_runner = Arc::new(CliRunner::new(Arc::new(move || {
+            status_for_cli.send_modify(|_| {});
+        })));
         let controller = Arc::new(Self {
             profile,
             api,
@@ -443,6 +448,7 @@ impl ServiceController {
             access,
             exec,
             agent_tasks,
+            cli_runner,
             local_mcp,
             mcp_runtime: Mutex::new(None),
             remote_approval,
@@ -474,6 +480,15 @@ impl ServiceController {
         controller
             .api
             .attach_device_names(Arc::downgrade(&controller));
+        {
+            let weak_tasks = Arc::downgrade(&controller);
+            controller.agent_tasks.set_on_change(Arc::new(move || {
+                if let Some(ctrl) = weak_tasks.upgrade() {
+                    ctrl.exec.bump_external_event();
+                    ctrl.schedule_auto_cli_dispatch();
+                }
+            }));
+        }
         {
             let weak = Arc::downgrade(&controller);
             controller
@@ -640,6 +655,11 @@ impl ServiceController {
             timed_grants: views.timed_grants,
             recent_execs: views.recent_execs,
             agent_tasks: self.agent_tasks.snapshot(),
+            cli_runner: self.cli_runner.snapshot(
+                desktop.agent_task_auto_run_enabled,
+                desktop.agent_task_auto_run_tool,
+                desktop.agent_task_cli_permission_mode,
+            ),
             remote_approval,
             setup_error,
             file_access_warnings,
@@ -2704,6 +2724,7 @@ impl ServiceController {
     }
 
     pub async fn stop_local_mcp(&self) {
+        self.cli_runner.stop_all();
         let handle = self.mcp_runtime.lock().await.take();
         if let Some(handle) = handle {
             let _ = handle.shutdown.send(true);
@@ -2750,6 +2771,182 @@ impl ServiceController {
         self.agent_tasks.set_inbox_mode(mode);
         self.status.send_modify(|_| {});
         Ok(())
+    }
+
+    pub async fn set_agent_task_cli_settings(
+        &self,
+        auto_run_enabled: bool,
+        auto_run_tool: Option<LocalCliTool>,
+        permission_mode: CliPermissionMode,
+    ) -> Result<(), String> {
+        let mut next = self.desktop_state();
+        let resolved_tool = auto_run_tool.or_else(|| {
+            self.cli_runner
+                .detected_tools()
+                .into_iter()
+                .find(|t| t.available)
+                .map(|t| t.tool)
+        });
+        if auto_run_enabled && resolved_tool.is_none() {
+            return Err(msg(
+                "未检测到已安装的 Claude Code 或 Codex 命令行工具",
+                "Neither Claude Code nor Codex CLI was detected on this computer",
+                "Claude Code または Codex CLI が見つかりませんでした",
+                "이 컴퓨터에서 Claude Code 또는 Codex CLI를 찾지 못했습니다",
+            ));
+        }
+        next.agent_task_auto_run_enabled = auto_run_enabled;
+        next.agent_task_auto_run_tool = resolved_tool;
+        next.agent_task_cli_permission_mode = permission_mode;
+        self.profile.save_desktop(&next)?;
+        *self.desktop.write().unwrap() = next;
+        self.status.send_modify(|_| {});
+        if auto_run_enabled {
+            self.schedule_auto_cli_dispatch();
+        }
+        Ok(())
+    }
+
+    pub fn refresh_local_cli_tools(&self) -> Vec<DetectedCliTool> {
+        self.cli_runner.refresh_detected_tools()
+    }
+
+    fn build_cli_pickup_prompt(task: &TaskDetailView) -> String {
+        let is_resume = task.previous_attempt.is_some();
+        let cwd = if !task.effective_cwd.is_empty() {
+            task.effective_cwd.as_str()
+        } else {
+            task.source_cwd.as_str()
+        };
+        let mut lines = vec![
+            format!(
+                "Claim and complete MuseLink task `{}` (\"{}\") via the `muselink` MCP server.",
+                task.task_id, task.spec.title
+            ),
+            format!("- Working directory: {cwd}"),
+        ];
+        if is_resume {
+            lines.push(
+                "- This task was handed off from a previous attempt with its isolated worktree preserved. Call `muselink_claim_task` with this `task_id`, inspect `previous_attempt`, `existing_handoff_files`, `plan`, and existing git changes before continuing."
+                    .into(),
+            );
+        } else {
+            lines.push(
+                "- Call `muselink_claim_task` directly with this `task_id`, respect `require_plan_review` and `out_of_scope` boundaries, and finish via `muselink_submit_result`."
+                    .into(),
+            );
+        }
+        lines.join("\n")
+    }
+
+    fn launch_cli_for_task(
+        &self,
+        task: &TaskDetailView,
+        tool: LocalCliTool,
+        permission_mode: CliPermissionMode,
+    ) -> Result<CliRunView, String> {
+        if task.direction == crate::core::agent_tasks::model::TaskDirection::AgentToMuse {
+            return Err("reverse handoff tasks cannot be executed by a local CLI".into());
+        }
+        if task.status != crate::core::agent_tasks::AgentTaskStatus::Queued {
+            return Err("task is not waiting to be claimed".into());
+        }
+        let snap = self.agent_tasks.snapshot();
+        if !snap.enabled || !snap.mcp_running {
+            return Err("local Agent collaboration service is not running".into());
+        }
+        let cwd_raw = if !task.effective_cwd.is_empty() {
+            &task.effective_cwd
+        } else {
+            &task.source_cwd
+        };
+        let cwd = std::path::PathBuf::from(cwd_raw);
+        let prompt = Self::build_cli_pickup_prompt(task);
+        let view =
+            self.cli_runner
+                .start_run(task.task_id.clone(), tool, cwd, prompt, permission_mode)?;
+        self.logs.runtime_event(
+            RuntimeLogCategory::Service,
+            "info",
+            &format!(
+                "Started managed {} CLI run for task {}",
+                tool.label(),
+                task.task_id
+            ),
+        );
+        Ok(view)
+    }
+
+    pub fn run_agent_task_with_cli(
+        &self,
+        task_id: &str,
+        tool: Option<LocalCliTool>,
+    ) -> Result<CliRunView, String> {
+        let task = self
+            .agent_tasks
+            .get_task_detail(task_id)
+            .ok_or_else(|| "task not found".to_owned())?;
+        let desktop = self.desktop_state();
+        let chosen = tool
+            .or(desktop.agent_task_auto_run_tool)
+            .or_else(|| {
+                self.cli_runner
+                    .detected_tools()
+                    .into_iter()
+                    .find(|t| t.available)
+                    .map(|t| t.tool)
+            })
+            .ok_or_else(|| {
+                msg(
+                    "未检测到已安装的 Claude Code 或 Codex 命令行工具",
+                    "Neither Claude Code nor Codex CLI was detected on this computer",
+                    "Claude Code または Codex CLI が見つかりませんでした",
+                    "이 컴퓨터에서 Claude Code 또는 Codex CLI를 찾지 못했습니다",
+                )
+            })?;
+        self.launch_cli_for_task(&task, chosen, desktop.agent_task_cli_permission_mode)
+    }
+
+    pub fn stop_agent_task_cli_run(&self, task_id: &str) -> bool {
+        let stopped = self.cli_runner.stop_run(task_id);
+        if stopped {
+            self.status.send_modify(|_| {});
+        }
+        stopped
+    }
+
+    fn schedule_auto_cli_dispatch(&self) {
+        if self.exiting.load(Ordering::Relaxed) || self.maintenance.load(Ordering::Relaxed) {
+            return;
+        }
+        let desktop = self.desktop_state();
+        if !desktop.agent_tasks_enabled || !desktop.agent_task_auto_run_enabled {
+            return;
+        }
+        let Some(tool) = desktop.agent_task_auto_run_tool else {
+            return;
+        };
+        let snap = self.agent_tasks.snapshot();
+        if !snap.enabled || !snap.mcp_running {
+            return;
+        }
+        let tasks = self.agent_tasks.list_space_tasks(None);
+        for task in tasks {
+            if task.archived
+                || task.direction == crate::core::agent_tasks::model::TaskDirection::AgentToMuse
+                || task.status != crate::core::agent_tasks::AgentTaskStatus::Queued
+                || task.previous_attempt.is_some()
+            {
+                continue;
+            }
+            if !self
+                .cli_runner
+                .mark_auto_dispatch_once(&task.task_id, task.last_change_seq)
+            {
+                continue;
+            }
+            let _ = self.launch_cli_for_task(&task, tool, desktop.agent_task_cli_permission_mode);
+        }
     }
 
     pub async fn get_local_mcp_config(&self) -> LocalMcpConfigView {
@@ -2835,15 +3032,21 @@ impl ServiceController {
         &self,
         task_id: &str,
         reason: Option<&str>,
+        progress_summary: Option<&str>,
     ) -> Result<TaskDetailView, String> {
-        self.reply_agent_task(
-            task_id,
-            AgentTaskReplyRequest {
-                action: crate::core::agent_tasks::model::AgentTaskReplyAction::Requeue,
-                message: reason.map(str::to_owned),
-                failed_criteria: Vec::new(),
-            },
-        )?;
+        self.cli_runner.stop_run(task_id);
+        self.agent_tasks
+            .requeue_task_with_progress(
+                task_id,
+                "desktop:local",
+                reason
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("handed off by user to another agent"),
+                progress_summary.map(str::trim).filter(|s| !s.is_empty()),
+            )
+            .map_err(|e| e.message().to_owned())?;
+        self.status.send_modify(|_| {});
         self.get_agent_task(task_id)
             .ok_or_else(|| "task not found".to_owned())
     }
@@ -2862,6 +3065,7 @@ impl ServiceController {
         task_id: &str,
         reason: Option<&str>,
     ) -> Result<AgentTaskStatusView, String> {
+        self.cli_runner.stop_run(task_id);
         let view = self
             .agent_tasks
             .cancel_task(None, "desktop:local", task_id, reason)

@@ -2689,9 +2689,10 @@ async fn agent_task_handoff_read(
         match tasks.read_handoff_file_for(&principal.token_id, &task_id, &rel_path) {
             Ok((bytes, sha256)) => {
                 if raw_mode {
+                    let mime = handoff_mime_for_path(&rel_path);
                     Response::builder()
                         .status(StatusCode::OK)
-                        .header(header::CONTENT_TYPE, "application/octet-stream")
+                        .header(header::CONTENT_TYPE, mime)
                         .header(header::CACHE_CONTROL, "no-store")
                         .header("x-file-sha256", sha256)
                         .body(Body::from(bytes))
@@ -2718,6 +2719,25 @@ async fn agent_task_handoff_read(
         }
     })
     .await
+}
+
+fn handoff_mime_for_path(rel_path: &str) -> &'static str {
+    let ext = std::path::Path::new(rel_path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("svg") => "image/svg+xml",
+        Some("pdf") => "application/pdf",
+        Some("md" | "markdown") => "text/markdown; charset=utf-8",
+        Some("json") => "application/json; charset=utf-8",
+        Some("txt" | "log" | "csv" | "patch" | "diff") => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
 }
 
 async fn agent_task_reply(
