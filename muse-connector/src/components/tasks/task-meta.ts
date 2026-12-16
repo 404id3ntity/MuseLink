@@ -490,6 +490,63 @@ export function buildRejectionFeedbackPrompt(
     .join("\n");
 }
 
+/** 合并独立副本回主目录失败（脏工作区或 Git 冲突）时，生成可直接粘贴给本机 Agent 的排障/合入指令 */
+export function buildMergeConflictPrompt(
+  language: Language,
+  task: TaskDetailView,
+  spaceLabel: string,
+  errorDetail: string,
+): string {
+  const sourceDir = task.source_cwd || task.effective_cwd;
+  const branch = task.worktree_branch ?? "";
+  if (language === "en") {
+    return [
+      `Merging MuseLink task \`${task.task_id}\` ("${task.spec.title}") back into the main project directory failed.`,
+      `- Space: ${spaceLabel}`,
+      sourceDir ? `- Main project directory: ${sourceDir}` : null,
+      branch ? `- Isolated worktree branch: \`${branch}\`` : null,
+      errorDetail ? `- Git error: ${errorDetail}` : null,
+      "- Please inspect the working tree status and branch diff safely without discarding unrelated local edits, resolve the conflict cleanly, verify tests pass, and report back.",
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+  if (language === "ja") {
+    return [
+      `MuseLink タスク \`${task.task_id}\`（「${task.spec.title}」）の独立コピーをメインディレクトリへ統合しようとして失敗しました。`,
+      `- スペース: ${spaceLabel}`,
+      sourceDir ? `- メインプロジェクト: ${sourceDir}` : null,
+      branch ? `- 独立コピーのブランチ: \`${branch}\`` : null,
+      errorDetail ? `- Git エラー: ${errorDetail}` : null,
+      "- 既存の未コミット変更を失わないよう作業ツリーと差分を確認し、競合を安全に解消してテスト通過を確認してください。",
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+  if (language === "ko") {
+    return [
+      `MuseLink 작업 \`${task.task_id}\`("${task.spec.title}")의 독립 복사본을 메인 디렉터리에 병합하는 중 실패했습니다.`,
+      `- 스페이스: ${spaceLabel}`,
+      sourceDir ? `- 메인 프로젝트 디렉터리: ${sourceDir}` : null,
+      branch ? `- 독립 복사본 브랜치: \`${branch}\`` : null,
+      errorDetail ? `- Git 오류: ${errorDetail}` : null,
+      "- 관련 없는 로컬 수정 사항을 유실하지 않도록 작업 트리 상태와 차이를 확인한 뒤 충돌을 안전하게 해결하고 테스트를 검증해 주세요.",
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+  return [
+    `将 MuseLink 任务 \`${task.task_id}\`（「${task.spec.title}」）的独立副本合并回原项目主目录时遇到冲突或未提交改动，合并未完成。`,
+    `- 所属空间：${spaceLabel}`,
+    sourceDir ? `- 原项目主目录：${sourceDir}` : null,
+    branch ? `- 独立副本分支：\`${branch}\`` : null,
+    errorDetail ? `- 实际报错：${errorDetail}` : null,
+    "- 请在不丢失我原有本地修改的前提下，先检查主目录 git 状态与分支差异，安全解决合并冲突并验证通过。",
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
 /** 平台感知的回收站 / 废纸篓称谓（macOS 使用废纸篓，Windows/Linux 使用回收站） */
 export function trashCopy(t: Translate, platform?: string | null) {
   const isMac = platform === "macos";

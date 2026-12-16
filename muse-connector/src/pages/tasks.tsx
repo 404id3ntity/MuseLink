@@ -1,14 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { ArrowRight, Info, KeyRound, Settings2, Trash2 } from "lucide-react";
+import { ArrowRight, Copy, Info, KeyRound, Settings2, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { useLanguage } from "@/lib/i18n";
 import { isCollabBriefSynced, markCollabBriefSynced } from "@/lib/agent-setup";
 import type { Confirmation } from "@/components/feedback";
 import { TaskCanvas } from "@/components/tasks/task-canvas";
 import { TaskDetail } from "@/components/tasks/task-detail";
-import { isReverseHandoff, trashCopy } from "@/components/tasks/task-meta";
+import { TaskTopToolbar } from "@/components/tasks/space-switcher-bar";
+import {
+  buildMergeConflictPrompt,
+  isReverseHandoff,
+  isTerminal,
+  trashCopy,
+} from "@/components/tasks/task-meta";
 import { TaskSidebar } from "@/components/tasks/task-sidebar";
 import { Button } from "@/components/ui/button";
 import {
@@ -25,6 +31,7 @@ import { Switch } from "@/components/ui/switch";
 import {
   formatBytes,
   type BridgeModel,
+  type LocalCliTool,
   type TaskDeleteOutcome,
   type TaskDetailView,
   type TaskSpaceSummary,
@@ -45,7 +52,7 @@ export default function TasksPage({
   onManageTokens?: () => void;
   onOpenMcpModal?: () => void;
 }) {
-  const { t, diagnostic } = useLanguage();
+  const { language, t, diagnostic } = useLanguage();
   const snap = bridge.snapshot;
   const tasksSnap = snap?.agent_tasks;
   const enabled = Boolean(tasksSnap?.enabled);
@@ -61,6 +68,11 @@ export default function TasksPage({
 
   const [selectedSpaceId, setSelectedSpaceId] = useState<string>("default");
   const [viewMode, setViewMode] = useState<"list" | "canvas">("list");
+  const [taskSidebarOpen, setTaskSidebarOpen] = useState(true);
+  const [canvasFocusRequest, setCanvasFocusRequest] = useState<{
+    taskId: string;
+    nonce: number;
+  } | null>(null);
   const [allTasks, setAllTasks] = useState<TaskDetailView[]>([]);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [mobileShowDetail, setMobileShowDetail] = useState(false);
@@ -83,7 +95,17 @@ export default function TasksPage({
   const [messageText, setMessageText] = useState("");
   const [trashTarget, setTrashTarget] = useState<TaskDetailView | null>(null);
   const [trashIncludeWorktree, setTrashIncludeWorktree] = useState(true);
+  const [requeueDialog, setRequeueDialog] = useState<{
+    task: TaskDetailView;
+    note: string;
+  } | null>(null);
+  const [mergeConflictDialog, setMergeConflictDialog] = useState<{
+    task: TaskDetailView;
+    error: string;
+    isDirtyMain: boolean;
+  } | null>(null);
   const loadSeqRef = useRef(0);
+  const hasInitializedSelectionRef = useRef(false);
 
   useEffect(() => {
     setReplyText("");
@@ -144,6 +166,14 @@ export default function TasksPage({
     };
   }, [loadTasks]);
 
+  const activeSpaceIdSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const item of allTasks) {
+      if (!isTerminal(item.status)) set.add(item.space_id);
+    }
+    return set;
+  }, [allTasks]);
+
   const visibleActiveTasks = useMemo(
     () =>
       allTasks.filter(
@@ -168,13 +198,25 @@ export default function TasksPage({
       setSelectedTaskId(null);
       return;
     }
-    if (!selectedTaskId || !visibleActiveTasks.some((item) => item.task_id === selectedTaskId)) {
-      const inCurrentSpace = visibleActiveTasks.find((item) => item.space_id === selectedSpaceId);
-      const nextTask = inCurrentSpace ?? visibleActiveTasks[0];
+    if (selectedTaskId && visibleActiveTasks.some((item) => item.task_id === selectedTaskId)) {
+      hasInitializedSelectionRef.current = true;
+      return;
+    }
+    const inCurrentSpace = visibleActiveTasks.find((item) => item.space_id === selectedSpaceId);
+    if (inCurrentSpace) {
+      setSelectedTaskId(inCurrentSpace.task_id);
+      hasInitializedSelectionRef.current = true;
+      return;
+    }
+    if (!hasInitializedSelectionRef.current) {
+      const nextTask = visibleActiveTasks[0];
       setSelectedTaskId(nextTask.task_id);
       if (nextTask.space_id !== selectedSpaceId) {
         setSelectedSpaceId(nextTask.space_id);
       }
+      hasInitializedSelectionRef.current = true;
+    } else {
+      setSelectedTaskId(null);
     }
   }, [visibleActiveTasks, canvasTasks, selectedTaskId, selectedSpaceId, viewMode]);
 
@@ -204,7 +246,7 @@ export default function TasksPage({
   if (!snap) return null;
 
   const currentSpace =
-    visibleSpaces.find((s) => s.space_id === (selectedTask?.space_id ?? selectedSpaceId)) ??
+    visibleSpaces.find((s) => s.space_id === selectedSpaceId) ??
     visibleSpaces[0] ??
     null;
   const currentSpaceLabel = currentSpace
@@ -214,19 +256,47 @@ export default function TasksPage({
     : t("默认空间");
 
   const handleSelectSpace = (spaceId: string) => {
+    hasInitializedSelectionRef.current = true;
     setSelectedSpaceId(spaceId);
+    setCanvasFocusRequest(null);
     if (viewMode === "list") {
       const firstInSpace = visibleActiveTasks.find((item) => item.space_id === spaceId);
-      if (firstInSpace) setSelectedTaskId(firstInSpace.task_id);
+      setSelectedTaskId(firstInSpace ? firstInSpace.task_id : null);
     } else {
       setSelectedTaskId(null);
     }
   };
 
   const handleSelectTaskFromTree = (taskId: string, spaceId: string) => {
+    hasInitializedSelectionRef.current = true;
     setSelectedSpaceId(spaceId);
     setSelectedTaskId(taskId);
     setMobileShowDetail(true);
+    if (viewMode === "canvas") {
+      setCanvasFocusRequest({ taskId, nonce: Date.now() });
+    }
+  };
+
+  const handleSwitchToCanvas = () => {
+    const targetSpaceId = selectedTask?.space_id ?? currentSpace?.space_id ?? selectedSpaceId;
+    if (targetSpaceId !== selectedSpaceId) {
+      setSelectedSpaceId(targetSpaceId);
+    }
+    if (selectedTask) {
+      setSelectedTaskId(selectedTask.task_id);
+      setCanvasFocusRequest({ taskId: selectedTask.task_id, nonce: Date.now() });
+    } else {
+      setCanvasFocusRequest(null);
+    }
+    // 从列表模式切换到画布模式时，默认折叠任务空间侧栏
+    setTaskSidebarOpen(false);
+    setViewMode("canvas");
+  };
+
+  const handleSwitchToList = () => {
+    setCanvasFocusRequest(null);
+    setTaskSidebarOpen(true);
+    setViewMode("list");
   };
 
   const openCreateSpace = () => {
@@ -264,7 +334,12 @@ export default function TasksPage({
       if (res.ok) {
         setSpaceDialog(null);
         const created = res.data as { space_id?: string };
-        if (created?.space_id) setSelectedSpaceId(created.space_id);
+        if (created?.space_id) {
+          hasInitializedSelectionRef.current = true;
+          setSelectedSpaceId(created.space_id);
+          setSelectedTaskId(null);
+          setCanvasFocusRequest(null);
+        }
       }
       return;
     }
@@ -395,21 +470,27 @@ export default function TasksPage({
   };
 
   const handleRequeue = (task: TaskDetailView) => {
-    confirm({
-      title: t("更换执行此任务的 Agent？"),
-      description: t("会断开当前 Agent 的连接并重新开放接取；已有代码改动、方案与沟通记录会完整保留，方便新 Agent 接着做。"),
-      action: t("确认更换"),
-      execute: async () => {
-        const res = await bridge.run(
-          t("正在准备更换 Agent"),
-          "requeue_agent_task",
-          { taskId: task.task_id, reason: "handed off by user to another agent" },
-          t("已开放接手，可复制任务指令给新 Agent"),
-        );
-        await loadTasks();
-        return res.ok;
+    setRequeueDialog({ task, note: "" });
+  };
+
+  const confirmRequeueDialog = async () => {
+    if (!requeueDialog) return;
+    const { task, note } = requeueDialog;
+    const trimmed = note.trim();
+    const res = await bridge.run(
+      t("正在准备更换 Agent"),
+      "requeue_agent_task",
+      {
+        taskId: task.task_id,
+        reason: trimmed || t("由用户切换给其他 Agent 继续处理"),
+        progressSummary: trimmed || null,
       },
-    });
+      t("已开放接手，可复制任务指令给新 Agent"),
+    );
+    if (res.ok) {
+      setRequeueDialog(null);
+      await loadTasks();
+    }
   };
 
   const handleReply = (
@@ -538,9 +619,40 @@ export default function TasksPage({
           t("改动已合并到主目录"),
         );
         await loadTasks();
+        if (!res.ok) {
+          const rawErr = res.error ?? "";
+          const lower = rawErr.toLowerCase();
+          const isDirtyMain =
+            lower.includes("uncommitted") ||
+            lower.includes("dirty") ||
+            lower.includes("local changes") ||
+            lower.includes("未提交");
+          setMergeConflictDialog({
+            task,
+            error: diagnostic(rawErr),
+            isDirtyMain,
+          });
+        }
         return res.ok;
       },
     });
+  };
+
+  const copyMergeConflictPrompt = async () => {
+    if (!mergeConflictDialog) return;
+    try {
+      const prompt = buildMergeConflictPrompt(
+        language,
+        mergeConflictDialog.task,
+        currentSpaceLabel,
+        mergeConflictDialog.error,
+      );
+      await navigator.clipboard.writeText(prompt);
+      toast.success(t("冲突处理指令已复制，可粘贴给本机 Agent 协助解决"));
+      setMergeConflictDialog(null);
+    } catch {
+      toast.error(t("复制失败，请手动选中复制。"));
+    }
   };
 
   const handleDiscardWorktree = (task: TaskDetailView) => {
@@ -567,6 +679,75 @@ export default function TasksPage({
 
   const showLegacyBriefNotice = enabled && hasPreviouslyConnectedMuse && !briefNoticeDismissed;
   const busy = Boolean(bridge.busy);
+  const cliRunner = snap.cli_runner;
+  const availableCliTools = (cliRunner?.detected_tools ?? []).filter((item) => item.available);
+  const defaultCliTool = cliRunner?.auto_run_tool ?? availableCliTools[0]?.tool ?? null;
+  const selectedCliRun = selectedTask
+    ? (cliRunner?.runs ?? []).find((r) => r.task_id === selectedTask.task_id) ?? null
+    : null;
+
+  const handleRunWithCli = (task: TaskDetailView, tool: LocalCliTool) => {
+    const label = tool === "claude" ? "Claude Code" : "Codex";
+    void bridge
+      .run(
+        t("正在启动 {0} 接手任务", label),
+        "run_agent_task_with_cli",
+        { taskId: task.task_id, tool },
+        t("已启动 {0} 执行任务", label),
+      )
+      .then(() => void loadTasks());
+  };
+
+  const handleStopCliRun = (task: TaskDetailView) => {
+    void bridge
+      .run(
+        t("正在停止本机执行进程"),
+        "stop_agent_task_cli_run",
+        { taskId: task.task_id },
+        t("已停止本机执行进程"),
+      )
+      .then(() => void loadTasks());
+  };
+
+  const topToolbarNode = (
+    <TaskTopToolbar
+      viewMode={viewMode}
+      spaces={visibleSpaces}
+      allTasks={visibleActiveTasks}
+      activeSpaceIds={activeSpaceIdSet}
+      selectedSpaceId={currentSpace?.space_id ?? selectedSpaceId}
+      currentSpaceLabel={currentSpaceLabel}
+      sidebarOpen={taskSidebarOpen}
+      onToggleSidebar={() => setTaskSidebarOpen((prev) => !prev)}
+      onSelectSpace={handleSelectSpace}
+      onCreateSpace={openCreateSpace}
+      onEditSpaceContext={openEditSpaceContext}
+      onArchiveSpace={handleArchiveSpace}
+      onDeleteSpace={(spaceId) => handleDeleteSpace(spaceId)}
+      onSwitchViewMode={viewMode === "list" ? handleSwitchToCanvas : handleSwitchToList}
+      onRefresh={() => void loadTasks()}
+      refreshing={loading}
+      onBackToList={viewMode === "list" ? () => setMobileShowDetail(false) : undefined}
+    />
+  );
+
+  const canvasSidebarNode = (
+    <TaskSidebar
+      spaces={visibleSpaces}
+      allTasks={visibleActiveTasks}
+      activeSpaceIds={activeSpaceIdSet}
+      selectedSpaceId={selectedSpaceId}
+      selectedTaskId={selectedTask?.task_id ?? null}
+      selectSpaceOnExpand={false}
+      onSelectSpace={handleSelectSpace}
+      onSelectTask={handleSelectTaskFromTree}
+      onCreateSpace={openCreateSpace}
+      onEditSpaceContext={openEditSpaceContext}
+      onArchiveSpace={handleArchiveSpace}
+      onDeleteSpace={(spaceId) => handleDeleteSpace(spaceId)}
+      className="w-full"
+    />
+  );
 
   const canvasInspectorNode = (
     <TaskDetail
@@ -592,6 +773,11 @@ export default function TasksPage({
       onMergeWorktree={handleMergeWorktree}
       onDiscardWorktree={handleDiscardWorktree}
       onSelectDependencyTask={handleSelectTaskFromTree}
+      availableCliTools={availableCliTools}
+      defaultCliTool={defaultCliTool}
+      cliRun={selectedCliRun}
+      onRunWithCli={handleRunWithCli}
+      onStopCliRun={handleStopCliRun}
       onOpenMcpModal={openMcp}
       onClose={() => setSelectedTaskId(null)}
     />
@@ -666,41 +852,44 @@ export default function TasksPage({
       {/* 主工作区：边到边无冗余外框（>= sm 左右无缝分栏；< sm 列表/详情单栏切换） */}
       {viewMode === "canvas" ? (
         <TaskCanvas
-          spaces={visibleSpaces}
           selectedSpaceId={selectedSpaceId}
-          onSelectSpace={handleSelectSpace}
-          onCreateSpace={openCreateSpace}
           tasks={canvasTasks}
           selectedTaskId={selectedTaskId}
           onSelectTask={setSelectedTaskId}
-          onSwitchToList={() => setViewMode("list")}
-          onRefresh={() => void loadTasks()}
-          refreshing={loading}
+          focusTaskRequest={canvasFocusRequest}
+          topBar={topToolbarNode}
+          sidebar={canvasSidebarNode}
+          sidebarOpen={taskSidebarOpen}
+          onCloseSidebar={() => setTaskSidebarOpen(false)}
           inspector={canvasInspectorNode}
         />
       ) : (
         <div className="flex min-h-0 flex-1 overflow-hidden">
-          <TaskSidebar
-            spaces={visibleSpaces}
-            allTasks={visibleActiveTasks}
-            selectedSpaceId={selectedSpaceId}
-            selectedTaskId={selectedTask?.task_id ?? null}
-            onSelectSpace={handleSelectSpace}
-            onSelectTask={handleSelectTaskFromTree}
-            onCreateSpace={openCreateSpace}
-            onEditSpaceContext={openEditSpaceContext}
-            onArchiveSpace={handleArchiveSpace}
-            onDeleteSpace={(spaceId) => handleDeleteSpace(spaceId)}
-            className={
-              mobileShowDetail && selectedTask
-                ? "hidden shrink-0 sm:flex sm:w-[232px] lg:w-[260px]"
-                : "w-full shrink-0 sm:w-[232px] lg:w-[260px]"
-            }
-          />
+          {taskSidebarOpen ? (
+            <TaskSidebar
+              spaces={visibleSpaces}
+              allTasks={visibleActiveTasks}
+              activeSpaceIds={activeSpaceIdSet}
+              selectedSpaceId={selectedSpaceId}
+              selectedTaskId={selectedTask?.task_id ?? null}
+              onSelectSpace={handleSelectSpace}
+              onSelectTask={handleSelectTaskFromTree}
+              onCreateSpace={openCreateSpace}
+              onEditSpaceContext={openEditSpaceContext}
+              onArchiveSpace={handleArchiveSpace}
+              onDeleteSpace={(spaceId) => handleDeleteSpace(spaceId)}
+              className={
+                mobileShowDetail && selectedTask
+                  ? "hidden shrink-0 sm:flex sm:w-[232px] lg:w-[260px]"
+                  : "w-full shrink-0 sm:w-[232px] lg:w-[260px]"
+              }
+            />
+          ) : null}
           <TaskDetail
             task={selectedTask}
             allTasks={allTasks}
             mode="list"
+            topBar={topToolbarNode}
             spaceLabel={currentSpaceLabel}
             spaceDescription={currentSpace?.description}
             platform={snap.platform}
@@ -722,24 +911,22 @@ export default function TasksPage({
             onMergeWorktree={handleMergeWorktree}
             onDiscardWorktree={handleDiscardWorktree}
             onSelectDependencyTask={handleSelectTaskFromTree}
+            availableCliTools={availableCliTools}
+            defaultCliTool={defaultCliTool}
+            cliRun={selectedCliRun}
+            onRunWithCli={handleRunWithCli}
+            onStopCliRun={handleStopCliRun}
             onEditSpaceContext={currentSpace ? () => openEditSpaceContext(currentSpace) : undefined}
-            onSwitchToCanvas={() => {
-              const targetSpaceId = selectedTask?.space_id ?? currentSpace?.space_id ?? selectedSpaceId;
-              if (targetSpaceId !== selectedSpaceId) {
-                setSelectedSpaceId(targetSpaceId);
-              }
-              if (selectedTask) {
-                setSelectedTaskId(selectedTask.task_id);
-              }
-              setViewMode("canvas");
-            }}
+            onSwitchToCanvas={handleSwitchToCanvas}
             onRefresh={() => void loadTasks()}
             onOpenMcpModal={openMcp}
             onBackToList={() => setMobileShowDetail(false)}
             className={
-              mobileShowDetail && selectedTask
-                ? "min-h-0 flex-1"
-                : "hidden min-h-0 flex-1 sm:flex"
+              taskSidebarOpen
+                ? mobileShowDetail && selectedTask
+                  ? "min-h-0 flex-1"
+                  : "hidden min-h-0 flex-1 sm:flex"
+                : "min-h-0 flex-1"
             }
           />
         </div>
@@ -810,6 +997,87 @@ export default function TasksPage({
               onClick={() => void handleSaveSpaceDialog()}
             >
               {spaceDialog?.mode === "edit" ? t("保存设置") : t("创建空间")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* 更换 Agent 接手弹窗（支持选填交接备注写入 progress_summary） */}
+      <Dialog
+        open={requeueDialog !== null}
+        onOpenChange={(open) => {
+          if (!open) setRequeueDialog(null);
+        }}
+      >
+        <DialogContent className="max-w-lg rounded-xl">
+          <DialogHeader>
+            <DialogTitle>{t("更换执行此任务的 Agent？")}</DialogTitle>
+            <DialogDescription>
+              {t("会断开当前 Agent 的连接并重新开放接取；已有代码改动、方案与沟通记录会完整保留，方便新 Agent 接着做。")}
+            </DialogDescription>
+          </DialogHeader>
+          {requeueDialog ? (
+            <Field className="gap-1.5">
+              <FieldLabel htmlFor="requeue-handoff-note">{t("交接备注（选填）")}</FieldLabel>
+              <textarea
+                id="requeue-handoff-note"
+                rows={3}
+                maxLength={1000}
+                value={requeueDialog.note}
+                placeholder={t("例如：前任工具额度耗尽；界面已改完，剩单测报错需要继续排查…")}
+                onChange={(e) =>
+                  setRequeueDialog((prev) => (prev ? { ...prev, note: e.target.value } : null))
+                }
+                className="w-full resize-y rounded-md border border-input bg-transparent px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline focus-visible:outline-ring"
+              />
+              <FieldDescription>
+                {t("新 Agent 领单时会自动收到这段备注、已有代码改动和历史对话，不用重新解释。")}
+              </FieldDescription>
+            </Field>
+          ) : null}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setRequeueDialog(null)}>
+              {t("取消")}
+            </Button>
+            <Button disabled={busy} onClick={() => void confirmRequeueDialog()}>
+              {t("确认更换")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* 合并回主目录失败 / 冲突兜底引导弹窗 */}
+      <Dialog
+        open={mergeConflictDialog !== null}
+        onOpenChange={(open) => {
+          if (!open) setMergeConflictDialog(null);
+        }}
+      >
+        <DialogContent className="max-w-lg rounded-xl">
+          <DialogHeader>
+            <DialogTitle>
+              {mergeConflictDialog?.isDirtyMain
+                ? t("原项目存在未提交改动，暂未合并")
+                : t("合并到主目录时遇到冲突")}
+            </DialogTitle>
+            <DialogDescription>
+              {mergeConflictDialog?.isDirtyMain
+                ? t("为保护你尚未提交的本地修改，本次合并已中止。请先在原项目提交或暂存本地改动，再点击重试；也可复制指令交给本机 Agent 安全处理。")
+                : t("独立副本与主目录当前分支修改了同一处代码，已停止自动合并以避免覆盖原文件。建议复制指令交给本机 Agent 协助解决冲突。")}
+            </DialogDescription>
+          </DialogHeader>
+          {mergeConflictDialog?.error ? (
+            <pre className="max-h-36 overflow-auto rounded-md border border-border bg-muted/40 p-2.5 font-mono text-[11px] whitespace-pre-wrap break-words text-muted-foreground">
+              {mergeConflictDialog.error}
+            </pre>
+          ) : null}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setMergeConflictDialog(null)}>
+              {t("稍后处理")}
+            </Button>
+            <Button onClick={() => void copyMergeConflictPrompt()}>
+              <Copy data-icon="inline-start" className="size-3.5" />
+              {t("复制冲突处理指令")}
             </Button>
           </DialogFooter>
         </DialogContent>

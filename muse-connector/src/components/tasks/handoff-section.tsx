@@ -1,9 +1,8 @@
 import { useEffect, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import { Eye, FileText, FolderOpen, Image as ImageIcon } from "lucide-react";
+import { ChevronRight, Eye, FileText, FolderOpen, Image as ImageIcon } from "lucide-react";
 import { toast } from "sonner";
 import { useLanguage } from "@/lib/i18n";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -56,54 +55,58 @@ export function HandoffSection({
 
   return (
     <>
-      <div className="flex flex-col gap-2 rounded-lg border p-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
-            <FileText className="size-4 text-muted-foreground" />
+      <details className="group min-w-0 rounded-[10px] border border-border/80 bg-card/40 px-3 py-2">
+        <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-xs font-medium text-muted-foreground select-none hover:text-foreground">
+          <span className="inline-flex items-center gap-1.5">
+            <ChevronRight className="size-3.5 transition-transform group-open:rotate-90" />
             {t("交接文件")}
-            {files.length > 0 ? <Badge variant="secondary">{files.length}</Badge> : null}
           </span>
+          {files.length > 0 ? (
+            <span className="text-[11px] tabular-nums opacity-75">{files.length}</span>
+          ) : null}
+        </summary>
+        <div className="mt-2 flex flex-col gap-2 border-t border-border/60 pt-2">
+          {files.length === 0 ? (
+            <span className="text-caption text-muted-foreground">
+              {t("报告、截图、日志等非代码交付件会自动存放在此任务的独立交接目录中，不污染代码仓库。")}
+            </span>
+          ) : (
+            <div className="flex flex-col gap-1">
+              {files.map((file) => (
+                <button
+                  key={file.rel_path}
+                  type="button"
+                  disabled={loadingPath === file.rel_path}
+                  onClick={() => void openPreview(file.rel_path)}
+                  className="group/file flex w-full cursor-pointer items-center justify-between gap-2 rounded bg-muted/40 px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-muted/70"
+                >
+                  <span className="inline-flex min-w-0 flex-1 items-center gap-1.5">
+                    {isImagePath(file.rel_path) ? (
+                      <ImageIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                    ) : (
+                      <FileText className="size-3.5 shrink-0 text-muted-foreground" />
+                    )}
+                    <code className="truncate font-mono text-foreground">{file.rel_path}</code>
+                  </span>
+                  <span className="inline-flex shrink-0 items-center gap-2 text-muted-foreground">
+                    <span className="tabular-nums">{formatBytes(file.size_bytes)}</span>
+                    <Eye className="size-3.5 opacity-60 transition-opacity group-hover/file:opacity-100" />
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
           <Button
             size="sm"
             variant="outline"
-            className="h-7 px-2 text-xs"
+            className="h-7 w-fit px-2 text-xs"
             onClick={() => onOpenFolder(taskId)}
           >
             <FolderOpen data-icon="inline-start" />
             {t("打开交接文件夹")}
           </Button>
         </div>
-        {files.length === 0 ? (
-          <span className="text-caption text-muted-foreground">
-            {t("报告、截图、日志等非代码交付件会自动存放在此任务的独立交接目录中，不污染代码仓库。")}
-          </span>
-        ) : (
-          <div className="flex flex-col gap-1">
-            {files.map((file) => (
-              <button
-                key={file.rel_path}
-                type="button"
-                disabled={loadingPath === file.rel_path}
-                onClick={() => void openPreview(file.rel_path)}
-                className="group flex w-full cursor-pointer items-center justify-between gap-2 rounded bg-muted/40 px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-muted/70"
-              >
-                <span className="inline-flex min-w-0 flex-1 items-center gap-1.5">
-                  {isImagePath(file.rel_path) ? (
-                    <ImageIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                  ) : (
-                    <FileText className="size-3.5 shrink-0 text-muted-foreground" />
-                  )}
-                  <code className="truncate font-mono text-foreground">{file.rel_path}</code>
-                </span>
-                <span className="inline-flex shrink-0 items-center gap-2 text-muted-foreground">
-                  <span className="tabular-nums">{formatBytes(file.size_bytes)}</span>
-                  <Eye className="size-3.5 opacity-60 transition-opacity group-hover:opacity-100" />
-                </span>
-              </button>
-            ))}
-          </div>
-        )}
-      </div>
+      </details>
 
       <Dialog open={preview !== null} onOpenChange={(open) => { if (!open) setPreview(null); }}>
         <DialogContent className="flex max-h-[86vh] max-w-3xl flex-col rounded-xl">

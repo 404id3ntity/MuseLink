@@ -6,22 +6,13 @@ import {
   GitBranch,
   Inbox,
   LayoutGrid,
-  List,
   LocateFixed,
   Minus,
   Plus,
-  RefreshCw,
 } from "lucide-react";
 import { useLanguage } from "@/lib/i18n";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { AgentBrandLogo, MuseLogo } from "@/components/tasks/brand-logos";
 import {
@@ -30,7 +21,7 @@ import {
   isReverseHandoff,
   statusMeta,
 } from "@/components/tasks/task-meta";
-import type { TaskDetailView, TaskSpaceSummary } from "@/lib/use-bridge";
+import type { TaskDetailView } from "@/lib/use-bridge";
 import { cn } from "@/lib/utils";
 
 const NODE_W = 204;
@@ -195,28 +186,26 @@ function computeDagLayout(tasks: TaskDetailView[]): {
 }
 
 export function TaskCanvas({
-  spaces,
   selectedSpaceId,
-  onSelectSpace,
-  onCreateSpace,
   tasks,
   selectedTaskId,
   onSelectTask,
-  onSwitchToList,
-  onRefresh,
-  refreshing = false,
+  focusTaskRequest,
+  topBar,
+  sidebar,
+  sidebarOpen = false,
+  onCloseSidebar,
   inspector,
 }: {
-  spaces: TaskSpaceSummary[];
   selectedSpaceId: string;
-  onSelectSpace: (spaceId: string) => void;
-  onCreateSpace: () => void;
   tasks: TaskDetailView[];
   selectedTaskId: string | null;
   onSelectTask: (taskId: string | null) => void;
-  onSwitchToList: () => void;
-  onRefresh: () => void;
-  refreshing?: boolean;
+  focusTaskRequest?: { taskId: string; nonce: number } | null;
+  topBar: React.ReactNode;
+  sidebar?: React.ReactNode;
+  sidebarOpen?: boolean;
+  onCloseSidebar?: () => void;
   inspector: React.ReactNode;
 }) {
   const { t } = useLanguage();
@@ -234,6 +223,8 @@ export function TaskCanvas({
     return () => mq.removeEventListener?.("change", onChange);
   }, []);
   const [zoom, setZoom] = useState(1);
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [manualPositions, setManualPositions] = useState<Record<string, NodePoint>>(() =>
     loadManualPositions(selectedSpaceId),
@@ -267,6 +258,7 @@ export function TaskCanvas({
     connectedEdgeIndices: number[];
   } | null>(null);
   const suppressClickTaskIdRef = useRef<string | null>(null);
+  const lastFocusedNonceRef = useRef<number>(0);
 
   useEffect(() => {
     setZoom(1);
@@ -537,6 +529,36 @@ export function TaskCanvas({
     fitNodesInView(layout.nodes);
   };
 
+  useEffect(() => {
+    if (!focusTaskRequest) return;
+    if (focusTaskRequest.nonce === lastFocusedNonceRef.current) return;
+    const targetNode = nodeMap.get(focusTaskRequest.taskId);
+    if (!targetNode) return;
+    lastFocusedNonceRef.current = focusTaskRequest.nonce;
+    let raf2: number | null = null;
+    const raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => {
+        const viewport = canvasViewportRef.current;
+        if (!viewport || viewport.clientWidth <= 0 || viewport.clientHeight <= 0) return;
+        const h =
+          nodeElMapRef.current.get(targetNode.task.task_id)?.offsetHeight ||
+          nodeHeights[targetNode.task.task_id] ||
+          DEFAULT_MEASURED_NODE_H;
+        const activeZoom = zoomRef.current;
+        const cx = targetNode.x + NODE_W / 2;
+        const cy = targetNode.y + h / 2;
+        setPan({
+          x: Math.round(viewport.clientWidth / 2 - cx * activeZoom),
+          y: Math.round(viewport.clientHeight / 2 - cy * activeZoom),
+        });
+      });
+    });
+    return () => {
+      cancelAnimationFrame(raf1);
+      if (raf2 != null) cancelAnimationFrame(raf2);
+    };
+  }, [focusTaskRequest, nodeMap, nodeHeights]);
+
   const highlightedIds = useMemo(() => {
     const set = new Set<string>();
     if (!selectedTaskId) return set;
@@ -619,63 +641,27 @@ export function TaskCanvas({
 
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-background">
-      {/* 边到边超纤薄顶栏：空间切换 + 新建空间 + 列表视图 + 刷新 */}
-      <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border bg-surface-rail px-3">
-        <div className="flex min-w-0 items-center gap-1.5">
-          <Select value={selectedSpaceId} onValueChange={onSelectSpace}>
-            <SelectTrigger className="h-7 w-auto gap-1.5 border-0 bg-transparent px-2 text-xs font-medium text-foreground shadow-none hover:bg-muted/60 focus:ring-0">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {spaces.map((space) => (
-                <SelectItem key={space.space_id} value={space.space_id}>
-                  {space.space_id === "default" ? t("默认空间") : space.name}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+      {/* 边到边超纤薄顶栏：侧栏展开/收起 + 空间切换面板 + 列表视图 + 刷新 */}
+      {topBar}
 
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button
-                size="sm"
-                variant="ghost"
-                aria-label={t("新建任务空间")}
-                className="size-7 rounded-md p-0 text-muted-foreground hover:text-foreground"
-                onClick={onCreateSpace}
-              >
-                <Plus className="size-3.5" />
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent side="bottom">{t("新建任务空间")}</TooltipContent>
-          </Tooltip>
-        </div>
-
-        <div className="flex shrink-0 items-center gap-1">
-          <Button
-            size="sm"
-            variant="ghost"
-            className="h-7 gap-1.5 rounded-md px-2 text-xs font-normal text-foreground hover:bg-muted/60"
-            onClick={onSwitchToList}
-          >
-            <List className="size-3.5 shrink-0" />
-            {t("列表视图")}
-          </Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            className="h-7 gap-1.5 rounded-md px-2 text-xs font-normal text-foreground hover:bg-muted/60"
-            disabled={refreshing}
-            onClick={onRefresh}
-          >
-            <RefreshCw className={cn("size-3.5 shrink-0", refreshing && "animate-spin")} />
-            {t("刷新")}
-          </Button>
-        </div>
-      </div>
-
-      {/* 主体：全幅 DAG 画布 + 宽屏右侧常驻/窄屏覆盖抽屉检视栏 */}
+      {/* 主体：可选任务空间侧栏 + 全幅 DAG 画布 + 右侧详情抽屉 */}
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
+        {sidebarOpen && sidebar ? (
+          <>
+            {onCloseSidebar ? (
+              <button
+                type="button"
+                aria-label={t("收起任务空间")}
+                onClick={onCloseSidebar}
+                className="absolute inset-0 z-10 bg-black/45 md:hidden"
+              />
+            ) : null}
+            <aside className="absolute inset-y-0 left-0 z-20 flex h-full min-h-0 w-[260px] shrink-0 flex-col overflow-hidden shadow-2xl md:static md:z-auto md:shadow-none">
+              {sidebar}
+            </aside>
+          </>
+        ) : null}
+
         <div
           ref={canvasViewportRef}
           className="relative flex min-w-0 flex-1 flex-col overflow-hidden bg-background"

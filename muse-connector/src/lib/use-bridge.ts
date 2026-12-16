@@ -243,6 +243,31 @@ export interface ConnectedMcpClient {
   last_seen_at: string;
   request_count: number;
 }
+export type LocalCliTool = "claude" | "codex";
+export type CliPermissionMode = "workspace_auto" | "tool_default";
+export interface DetectedCliTool {
+  tool: LocalCliTool;
+  label: string;
+  available: boolean;
+  executable?: string | null;
+}
+export interface CliRunView {
+  task_id: string;
+  tool: LocalCliTool;
+  state: "starting" | "running" | "exited" | "failed" | "stopped" | string;
+  started_at: string;
+  finished_at?: string | null;
+  exit_code?: number | null;
+  output_tail?: string | null;
+  error?: string | null;
+}
+export interface CliRunnerSnapshot {
+  detected_tools: DetectedCliTool[];
+  auto_run_enabled: boolean;
+  auto_run_tool?: LocalCliTool | null;
+  permission_mode: CliPermissionMode;
+  runs: CliRunView[];
+}
 export interface AgentTasksSnapshot {
   enabled: boolean;
   mcp_running: boolean;
@@ -576,9 +601,10 @@ export interface Snapshot {
   timed_grants: TimedGrantView[];
   recent_execs: RecentExecView[];
   agent_tasks?: AgentTasksSnapshot;
+  cli_runner?: CliRunnerSnapshot;
   remote_approval: RemoteApprovalSnapshot;
   home: string; config: BridgeConfig;
-  desktop: { desired_enabled: boolean; provider: ProviderSettings; saved_cloudflare?: SavedCloudflareSettings | null; start_minimized: boolean; close_to_tray: boolean; update_notifications_enabled?: boolean; permission_mode: string; language: Language; device_name: string; device_name_update?: DeviceNameUpdate | null; exec_enabled?: boolean; agent_tasks_enabled?: boolean; agent_task_workspace_mode?: WorkspaceMode; agent_task_inbox_mode?: AgentTaskInboxMode; remote_approval_enabled?: boolean; remote_approval_mode?: RemoteApprovalMode; legacy_api_enabled?: boolean; search_backend?: SearchBackendSettings };
+  desktop: { desired_enabled: boolean; provider: ProviderSettings; saved_cloudflare?: SavedCloudflareSettings | null; start_minimized: boolean; close_to_tray: boolean; update_notifications_enabled?: boolean; permission_mode: string; language: Language; device_name: string; device_name_update?: DeviceNameUpdate | null; exec_enabled?: boolean; agent_tasks_enabled?: boolean; agent_task_workspace_mode?: WorkspaceMode; agent_task_inbox_mode?: AgentTaskInboxMode; agent_task_auto_run_enabled?: boolean; agent_task_auto_run_tool?: LocalCliTool | null; agent_task_cli_permission_mode?: CliPermissionMode; remote_approval_enabled?: boolean; remote_approval_mode?: RemoteApprovalMode; legacy_api_enabled?: boolean; search_backend?: SearchBackendSettings };
   suggested_device_name: string | null;
   status: TunnelStatus;
   stats: ActivityStats & { file_activity: ActivityStats };

@@ -41,6 +41,8 @@ import {
   formatTime,
   type AgentTaskInboxMode,
   type BridgeModel,
+  type CliPermissionMode,
+  type LocalCliTool,
   type LocalMcpConfigView,
   type Snapshot,
   type WorkspaceMode,
@@ -285,6 +287,13 @@ export function LocalMcpPage({
   const endpoint = tasksSnap?.mcp_endpoint ?? "http://127.0.0.1:18796/mcp";
   const defaultMode: WorkspaceMode = tasksSnap?.default_workspace_mode ?? "managed_worktree";
   const inboxMode: AgentTaskInboxMode = tasksSnap?.inbox_mode ?? "strict_approval";
+  const cliRunner = snapshot.cli_runner;
+  const detectedCliTools = cliRunner?.detected_tools ?? [];
+  const availableCliTools = detectedCliTools.filter((item) => item.available);
+  const autoRunEnabled = Boolean(cliRunner?.auto_run_enabled);
+  const autoRunTool: LocalCliTool | null =
+    cliRunner?.auto_run_tool ?? availableCliTools[0]?.tool ?? null;
+  const cliPermissionMode: CliPermissionMode = cliRunner?.permission_mode ?? "workspace_auto";
   const busy = Boolean(bridge.busy);
 
   const eligibleMuseCount = (snapshot.agent_tokens ?? []).filter(
@@ -334,6 +343,32 @@ export function LocalMcpPage({
       "set_agent_task_inbox_mode",
       { mode },
       t("任务确认方式已保存"),
+    );
+  };
+
+  const updateCliSettings = (
+    nextEnabled: boolean,
+    nextTool: LocalCliTool | null,
+    nextPermission: CliPermissionMode,
+  ) => {
+    void bridge.run(
+      t("正在保存自动执行设置"),
+      "set_agent_task_cli_settings",
+      {
+        autoRunEnabled: nextEnabled,
+        autoRunTool: nextTool,
+        permissionMode: nextPermission,
+      },
+      t("自动执行设置已保存"),
+    );
+  };
+
+  const refreshCliTools = () => {
+    void bridge.run(
+      t("正在检测本机工具"),
+      "refresh_local_cli_tools",
+      undefined,
+      t("已完成本机工具检测"),
     );
   };
 
@@ -704,6 +739,135 @@ export function LocalMcpPage({
                       </SelectGroup>
                     </SelectContent>
                   </Select>
+                </div>
+
+                <Separator />
+
+                {/* 任务确认后自动开始执行（Claude Code / Codex 命令行工具） */}
+                <div className="flex flex-col gap-3">
+                  <div className="flex items-start justify-between gap-4">
+                    <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                      <label htmlFor="agent-task-auto-run" className="text-[13px] font-medium text-foreground">
+                        {t("任务确认后自动开始执行")}
+                      </label>
+                      <p className="text-xs leading-[18px] text-muted-foreground">
+                        {t("开启后，任务一经确认就会自动启动选定的本机工具接手，无需手动复制指令。")}
+                      </p>
+                    </div>
+                    <Switch
+                      id="agent-task-auto-run"
+                      aria-label={t("任务确认后自动开始执行")}
+                      checked={autoRunEnabled}
+                      disabled={busy || (!autoRunEnabled && availableCliTools.length === 0)}
+                      onCheckedChange={(checked) =>
+                        updateCliSettings(checked, autoRunTool, cliPermissionMode)
+                      }
+                    />
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/80 bg-muted/20 px-3 py-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-3">
+                      {detectedCliTools.length > 0 ? (
+                        detectedCliTools.map((item) => (
+                          <span
+                            key={item.tool}
+                            title={item.executable ?? undefined}
+                            className="inline-flex items-center gap-1.5 text-muted-foreground"
+                          >
+                            <span
+                              className={`size-1.5 rounded-full ${item.available ? "bg-status-success" : "bg-muted-foreground/45"}`}
+                              aria-hidden="true"
+                            />
+                            <span className={item.available ? "text-foreground" : "text-muted-foreground"}>
+                              {item.label}
+                            </span>
+                            <span className="text-[11px] opacity-75">
+                              {item.available ? t("可用") : t("未安装")}
+                            </span>
+                          </span>
+                        ))
+                      ) : (
+                        <span className="text-muted-foreground">
+                          {t("需先在本机安装 Claude Code 或 Codex 命令行工具，才支持自动拉起执行。")}
+                        </span>
+                      )}
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+                      disabled={busy}
+                      onClick={refreshCliTools}
+                    >
+                      <RefreshCw data-icon="inline-start" className="size-3" />
+                      {t("重新检测")}
+                    </Button>
+                  </div>
+
+                  {availableCliTools.length > 0 ? (
+                    <div className="flex flex-col gap-3 pt-0.5">
+                      <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+                        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                          <label htmlFor="agent-task-cli-tool" className="text-[13px] font-medium text-foreground">
+                            {t("默认执行工具")}
+                          </label>
+                          <p className="text-xs leading-[18px] text-muted-foreground">
+                            {t("自动执行或点击「立即执行」时优先使用的本机命令行工具；Cursor 与 Antigravity 仍可通过复制任务指令接手。")}
+                          </p>
+                        </div>
+                        <Select
+                          value={autoRunTool ?? availableCliTools[0].tool}
+                          disabled={busy}
+                          onValueChange={(v) =>
+                            updateCliSettings(autoRunEnabled, v as LocalCliTool, cliPermissionMode)
+                          }
+                        >
+                          <SelectTrigger id="agent-task-cli-tool" className="w-full shrink-0 sm:w-[160px]">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectGroup>
+                              {detectedCliTools.map((item) => (
+                                <SelectItem key={item.tool} value={item.tool} disabled={!item.available}>
+                                  {item.label}
+                                </SelectItem>
+                              ))}
+                            </SelectGroup>
+                          </SelectContent>
+                        </Select>
+                      </div>
+
+                      <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+                        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                          <label htmlFor="agent-task-cli-permission" className="text-[13px] font-medium text-foreground">
+                            {t("运行权限")}
+                          </label>
+                          <p className="text-xs leading-[18px] text-muted-foreground">
+                            {cliPermissionMode === "workspace_auto"
+                              ? t("允许工具在本次任务的独立副本内直接改代码与跑验证，不会触碰原项目主分支。")
+                              : t("沿用工具自身默认确认策略，后台无交互时可能因等待确认而停住。")}
+                          </p>
+                        </div>
+                        <Select
+                          value={cliPermissionMode}
+                          disabled={busy}
+                          onValueChange={(v) =>
+                            updateCliSettings(autoRunEnabled, autoRunTool, v as CliPermissionMode)
+                          }
+                        >
+                          <SelectTrigger id="agent-task-cli-permission" className="w-full shrink-0 sm:w-[210px]">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectGroup>
+                              <SelectItem value="workspace_auto">{t("仅在独立副本内自动编辑")}</SelectItem>
+                              <SelectItem value="tool_default">{t("按工具默认权限运行")}</SelectItem>
+                            </SelectGroup>
+                          </SelectContent>
+                        </Select>
+                      </div>
+                    </div>
+                  ) : null}
                 </div>
               </div>
 

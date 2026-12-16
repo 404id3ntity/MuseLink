@@ -29,6 +29,7 @@ import {
   hasPendingWorktreeMerge,
   isArchivable,
   isReverseHandoff,
+  isTerminal,
   sortActiveTasks,
   statusMeta,
 } from "@/components/tasks/task-meta";
@@ -155,24 +156,32 @@ function TaskTreeItem({
   );
 }
 
-function SpaceActionMenu({
+export function SpaceActionMenu({
   space,
   spaceLabel,
-  hasInFlightTasks,
+  hasArchiveBlockingTasks,
+  hasActiveTasks,
   open,
   onOpenChange,
   onEditSpaceContext,
   onArchiveSpace,
   onDeleteSpace,
+  alwaysVisible = false,
+  compact = false,
+  popoverSide = "right",
 }: {
   space: TaskSpaceSummary;
   spaceLabel: string;
-  hasInFlightTasks: boolean;
+  hasArchiveBlockingTasks: boolean;
+  hasActiveTasks: boolean;
   open: boolean;
   onOpenChange: (next: boolean) => void;
   onEditSpaceContext: (space: TaskSpaceSummary) => void;
   onArchiveSpace: (space: TaskSpaceSummary, spaceLabel: string) => void;
   onDeleteSpace: (spaceId: string, spaceLabel: string) => void;
+  alwaysVisible?: boolean;
+  compact?: boolean;
+  popoverSide?: "right" | "bottom";
 }) {
   const { language, t } = useLanguage();
   const isDefault = space.space_id === "default";
@@ -194,8 +203,9 @@ function SpaceActionMenu({
           aria-label={t("空间操作")}
           onClick={(e) => e.stopPropagation()}
           className={cn(
-            "inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-opacity hover:bg-accent hover:text-foreground focus-visible:opacity-100 focus-visible:outline focus-visible:outline-ring",
-            open
+            "inline-flex shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-opacity hover:bg-accent hover:text-foreground focus-visible:opacity-100 focus-visible:outline focus-visible:outline-ring",
+            compact ? "size-5" : "size-6",
+            alwaysVisible || open
               ? "opacity-100"
               : "opacity-0 group-hover/space:opacity-100 group-focus-within/space:opacity-100",
           )}
@@ -203,7 +213,7 @@ function SpaceActionMenu({
           <MoreHorizontal className="size-3.5" />
         </button>
       </PopoverTrigger>
-      <PopoverContent align="end" side="right" sideOffset={6} className="w-[210px] rounded-lg border-border bg-popover p-1.5">
+      <PopoverContent align="end" side={popoverSide} sideOffset={6} className="w-[210px] rounded-lg border-border bg-popover p-1.5">
         <div className="flex flex-col gap-0.5 text-xs">
           <button
             type="button"
@@ -235,8 +245,8 @@ function SpaceActionMenu({
             <>
               <button
                 type="button"
-                disabled={hasInFlightTasks}
-                title={hasInFlightTasks ? t("此空间仍有进行中的任务，请等待完成后再归档。") : undefined}
+                disabled={hasArchiveBlockingTasks}
+                title={hasArchiveBlockingTasks ? t("此空间仍有进行中的任务，请等待完成后再归档。") : undefined}
                 onClick={(e) => {
                   e.stopPropagation();
                   onOpenChange(false);
@@ -252,8 +262,8 @@ function SpaceActionMenu({
 
               <button
                 type="button"
-                disabled={hasInFlightTasks}
-                title={hasInFlightTasks ? t("此空间仍有进行中的任务，请等待完成后再删除。") : undefined}
+                disabled={hasActiveTasks}
+                title={hasActiveTasks ? t("此空间仍有进行中的任务，请等待完成后再删除。") : undefined}
                 onClick={(e) => {
                   e.stopPropagation();
                   onOpenChange(false);
@@ -275,8 +285,10 @@ function SpaceActionMenu({
 export function TaskSidebar({
   spaces,
   allTasks,
+  activeSpaceIds,
   selectedSpaceId,
   selectedTaskId,
+  selectSpaceOnExpand = true,
   onSelectSpace,
   onSelectTask,
   onCreateSpace,
@@ -287,8 +299,10 @@ export function TaskSidebar({
 }: {
   spaces: TaskSpaceSummary[];
   allTasks: TaskDetailView[];
+  activeSpaceIds?: ReadonlySet<string>;
   selectedSpaceId: string;
   selectedTaskId: string | null;
+  selectSpaceOnExpand?: boolean;
   onSelectSpace: (spaceId: string) => void;
   onSelectTask: (taskId: string, spaceId: string) => void;
   onCreateSpace: () => void;
@@ -305,7 +319,7 @@ export function TaskSidebar({
   const tasksBySpace = useMemo(() => {
     const map = new Map<string, TaskDetailView[]>();
     for (const item of allTasks) {
-      if (onlyActive && isArchivable(item.status) && !hasPendingWorktreeMerge(item)) {
+      if (onlyActive && isTerminal(item.status) && !hasPendingWorktreeMerge(item)) {
         continue;
       }
       const list = map.get(item.space_id);
@@ -317,6 +331,20 @@ export function TaskSidebar({
     }
     return map;
   }, [allTasks, onlyActive]);
+
+  const unfilteredSpaceFlags = useMemo(() => {
+    const archiveBlocked = new Set<string>();
+    const active = new Set<string>();
+    for (const item of allTasks) {
+      if (!isArchivable(item.status)) {
+        archiveBlocked.add(item.space_id);
+      }
+      if (!isTerminal(item.status)) {
+        active.add(item.space_id);
+      }
+    }
+    return { archiveBlocked, active };
+  }, [allTasks]);
 
   // 选中某个空间（如通知跳转或点击依赖任务）时自动展开该文件夹
   useEffect(() => {
@@ -334,7 +362,7 @@ export function TaskSidebar({
 
   const toggleSpaceCollapsed = (spaceId: string, currentlyCollapsed: boolean) => {
     setCollapsedSpaces((prev) => ({ ...prev, [spaceId]: !currentlyCollapsed }));
-    if (currentlyCollapsed) {
+    if (currentlyCollapsed && selectSpaceOnExpand) {
       onSelectSpace(spaceId);
     }
   };
@@ -433,7 +461,11 @@ export function TaskSidebar({
           const isSelectedSpace = space.space_id === selectedSpaceId;
           const spaceLabel = space.space_id === "default" ? t("默认空间") : space.name;
           const spaceTasks = tasksBySpace.get(space.space_id) ?? [];
-          const hasInFlightTasks = spaceTasks.some((item) => !isArchivable(item.status));
+          const hasArchiveBlockingTasks = unfilteredSpaceFlags.archiveBlocked.has(space.space_id);
+          const hasActiveTasks =
+            unfilteredSpaceFlags.active.has(space.space_id) ||
+            Boolean(activeSpaceIds?.has(space.space_id)) ||
+            (space.active_tasks ?? 0) > 0;
           const collapsed = isSpaceCollapsed(space.space_id, spaceTasks.length);
           const attentionCount = space.needs_attention ?? 0;
 
@@ -480,7 +512,8 @@ export function TaskSidebar({
                 <SpaceActionMenu
                   space={space}
                   spaceLabel={spaceLabel}
-                  hasInFlightTasks={hasInFlightTasks}
+                  hasArchiveBlockingTasks={hasArchiveBlockingTasks}
+                  hasActiveTasks={hasActiveTasks}
                   open={openMenuSpaceId === space.space_id}
                   onOpenChange={(next) => setOpenMenuSpaceId(next ? space.space_id : null)}
                   onEditSpaceContext={onEditSpaceContext}

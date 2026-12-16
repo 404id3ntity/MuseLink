@@ -233,7 +233,7 @@ export function DiffViewer({
 
   return (
     <>
-      <div className="overflow-hidden rounded-lg border border-border/80 bg-background/50">
+      <div className="overflow-hidden rounded-[10px] border border-border/80 bg-background/50">
         {/* 顶栏：Codex 风格紧凑文件数 + 总增删行数 + 「查看变更」弹窗入口 */}
         <div className="flex items-center justify-between gap-3 border-b border-border/70 px-3 py-2.5">
           <div className="flex min-w-0 items-center gap-2.5">
@@ -419,7 +419,7 @@ export function DiffViewer({
             </div>
           </DialogHeader>
 
-          <ScrollArea className="min-h-0 flex-1 [&>[data-slot=scroll-area-viewport]>div]:!block">
+          <ScrollArea className="min-h-0 flex-1 bg-surface-rail [&>[data-slot=scroll-area-viewport]>div]:!block">
             <div className="flex min-w-0 flex-col gap-2.5 p-4">
               {error ? (
                 <p className="text-xs text-status-error">{error}</p>
