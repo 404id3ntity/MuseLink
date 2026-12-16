@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   AlertTriangle,
   Archive,
@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Copy,
   FileText,
   GitBranch,
@@ -131,6 +132,12 @@ export function TaskDetail({
   const [troubleshootOpen, setTroubleshootOpen] = useState(false);
   const [troubleshootCopied, setTroubleshootCopied] = useState(false);
   const [rejectionCopied, setRejectionCopied] = useState(false);
+  const [summaryExpanded, setSummaryExpanded] = useState(false);
+  const taskIdForReset = task?.task_id ?? "";
+
+  useEffect(() => {
+    setSummaryExpanded(false);
+  }, [taskIdForReset, task?.latest_result?.revision]);
 
   if (!task) {
     return (
@@ -220,6 +227,12 @@ export function TaskDetail({
     task.worker?.worker_name ??
     task.worker?.worker_kind ??
     (reverse ? t("本机 Agent") : t("等待接取"));
+  const questionSenderLabel =
+    task.worker?.worker_name ??
+    task.worker?.worker_kind ??
+    task.previous_attempt?.worker?.worker_name ??
+    task.previous_attempt?.worker?.worker_kind ??
+    t("本机 Agent");
   const isCanvas = mode === "canvas";
   const canArchive = isArchivable(task.status);
   const canRequeue = canRequeueTask(task);
@@ -397,14 +410,22 @@ export function TaskDetail({
     task.spec.acceptance_criteria.length + task.spec.out_of_scope.length;
 
   // --- 可复用区块片段 ---
+  const resultSummary = task.latest_result?.summary ?? "";
+  const summaryMayClamp =
+    resultSummary.trim().length > 260 || resultSummary.split("\n").length > 6;
+  const resultGitHeader =
+    task.latest_result?.git_evidence.git_available
+      ? `${task.latest_result.git_evidence.branch ?? "HEAD"} · ${task.latest_result.git_evidence.base_commit ?? "?"} → ${task.latest_result.git_evidence.head_commit ?? "?"} · R${task.latest_result.revision}`
+      : `R${task.latest_result?.revision ?? 1}`;
+
   const resultSection = task.latest_result ? (
-    <div className="flex flex-col gap-2.5 rounded-lg border border-border bg-card/50 p-3">
-      <div className="flex items-center justify-between gap-2">
+    <div className="flex flex-col gap-3 rounded-lg border border-border bg-card/45 p-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="text-xs font-medium text-foreground">
-          {t("实际代码改动与检查结果")}
+          {t("交付结果")}
         </span>
-        <span className="font-mono text-[11px] text-muted-foreground">
-          R{task.latest_result.revision}
+        <span className="truncate font-mono text-[11px] text-muted-foreground">
+          {resultGitHeader}
         </span>
       </div>
 
@@ -417,13 +438,107 @@ export function TaskDetail({
         </div>
       ) : null}
 
-      {task.latest_result.git_evidence.git_available ? (
-        <div className="flex flex-col gap-2 text-xs">
-          <span className="font-mono text-[11px] text-muted-foreground">
-            {task.latest_result.git_evidence.branch ?? "HEAD"} ·{" "}
-            {task.latest_result.git_evidence.base_commit ?? "?"} →{" "}
-            {task.latest_result.git_evidence.head_commit ?? "?"}
+      {/* 1. 交付说明置顶（支持完整 Markdown，长文默认限高可一键展开） */}
+      {resultSummary.trim() ? (
+        <div className="flex flex-col gap-1.5">
+          <div className="relative">
+            <div
+              className={cn(
+                summaryMayClamp && !summaryExpanded && "max-h-36 overflow-hidden",
+              )}
+            >
+              <MarkdownView
+                content={resultSummary}
+                className="text-[13px] leading-[20px] text-foreground/95"
+              />
+            </div>
+            {summaryMayClamp && !summaryExpanded ? (
+              <div className="pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-card via-card/85 to-transparent" />
+            ) : null}
+          </div>
+          {summaryMayClamp ? (
+            <button
+              type="button"
+              onClick={() => setSummaryExpanded((prev) => !prev)}
+              className="inline-flex w-fit cursor-pointer items-center gap-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+            >
+              <span>{summaryExpanded ? t("收起") : t("展开全文")}</span>
+              {summaryExpanded ? (
+                <ChevronUp className="size-3.5" />
+              ) : (
+                <ChevronDown className="size-3.5" />
+              )}
+            </button>
+          ) : null}
+          {task.latest_result.summary_truncated ? (
+            <span className="text-[11px] text-muted-foreground">
+              {t("完整输出已保存至交接文件")}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* 2. 验收自检清单（仅当 Agent 提交了结构化自检项时展示） */}
+      {task.latest_result.checklist.length > 0 ? (
+        <div className="flex flex-col gap-1 border-t border-border/60 pt-2.5">
+          <span className="text-[11px] font-medium text-muted-foreground">
+            {t("验收自检")}
           </span>
+          <div className="flex flex-col gap-1">
+            {task.latest_result.checklist.map((item, idx) => (
+              <div
+                key={idx}
+                className="flex items-start gap-1.5 text-xs leading-[18px]"
+              >
+                {item.status === "passed" ? (
+                  <CheckCircle2 className="mt-0.5 size-3.5 shrink-0 text-status-success" />
+                ) : item.status === "failed" ? (
+                  <XCircle className="mt-0.5 size-3.5 shrink-0 text-status-error" />
+                ) : (
+                  <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-status-warning" />
+                )}
+                <div className="min-w-0 flex-1">
+                  <span className="text-foreground/90">{item.criterion}</span>
+                  {item.evidence ? (
+                    <span className="ml-1.5 text-muted-foreground">— {item.evidence}</span>
+                  ) : null}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
+
+      {/* 3. 验证命令结果（紧凑单行状态条） */}
+      {task.latest_result.verification_runs.length > 0 ? (
+        <div className="flex flex-col gap-1.5 border-t border-border/60 pt-2.5">
+          <span className="text-[11px] font-medium text-muted-foreground">
+            {t("验证命令结果")}
+          </span>
+          <div className="flex flex-col gap-1">
+            {task.latest_result.verification_runs.map((run, idx) => (
+              <div
+                key={idx}
+                className="flex items-center justify-between gap-2 rounded-md border border-border/60 bg-background/50 px-2.5 py-1.5 text-xs"
+              >
+                <code className="truncate font-mono text-[11px] text-foreground/90">
+                  {run.command}
+                </code>
+                <Badge
+                  variant={run.exit_code === 0 ? "secondary" : "danger"}
+                  className="shrink-0 px-1.5 py-0 font-mono text-[10px] leading-4"
+                >
+                  exit {run.exit_code}
+                </Badge>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
+
+      {/* 4. 代码变更紧凑卡片（Codex 风格，点击任意文件或「查看变更」弹大窗审阅） */}
+      {task.latest_result.git_evidence.git_available ? (
+        <div className="border-t border-border/60 pt-2.5">
           <DiffViewer
             taskId={task.task_id}
             revision={task.latest_result.revision}
@@ -432,6 +547,9 @@ export function TaskDetail({
             outOfScopePaths={task.latest_result.git_evidence.out_of_scope_paths_touched}
             diffStat={task.latest_result.git_evidence.diff_stat}
             worktreeCleaned={task.worktree_cleaned}
+            branch={task.latest_result.git_evidence.branch}
+            baseCommit={task.latest_result.git_evidence.base_commit}
+            headCommit={task.latest_result.git_evidence.head_commit}
           />
         </div>
       ) : !reverse ? (
@@ -439,29 +557,6 @@ export function TaskDetail({
           {t("目标目录非 Git 仓库，跳过 Git 变更比对。")}
         </span>
       ) : null}
-
-      {task.latest_result.verification_runs.length > 0 ? (
-        <div className="flex flex-col gap-1">
-          <span className="text-caption font-medium text-muted-foreground">
-            {t("验证命令结果")}
-          </span>
-          {task.latest_result.verification_runs.map((run, idx) => (
-            <div
-              key={idx}
-              className="flex items-center justify-between gap-2 rounded bg-muted/40 px-2 py-1 text-xs"
-            >
-              <code className="truncate font-mono">{run.command}</code>
-              <Badge variant={run.exit_code === 0 ? "secondary" : "danger"}>
-                exit {run.exit_code}
-              </Badge>
-            </div>
-          ))}
-        </div>
-      ) : null}
-
-      <div className="rounded bg-muted/30 p-2.5">
-        <MarkdownView content={task.latest_result.summary} />
-      </div>
     </div>
   ) : null;
 
@@ -516,74 +611,59 @@ export function TaskDetail({
     )
   ) : null;
 
-  const clarificationsSection =
-    task.clarifications.length > 0 ? (
-      isClarificationFocus ? (
-        <div className="flex flex-col gap-2 rounded-lg border border-status-warning/40 bg-card/60 p-3">
-          <span className="text-xs font-medium text-foreground">
-            {t("{0} 需要你确认", workerLabel)}
+  const clarificationFocusSection = isClarificationFocus ? (
+    <div className="flex flex-col gap-2 rounded-lg border border-status-warning/40 bg-card/60 p-3">
+      <span className="text-xs font-medium text-foreground">
+        {t("{0} 需要你确认", questionSenderLabel)}
+      </span>
+      {task.clarifications.map((q) => (
+        <div key={q.id} className="flex flex-col gap-1.5 rounded bg-muted/40 p-2.5 text-xs">
+          <span className="font-medium text-foreground">
+            {t("{0} 提问：", questionSenderLabel)}
+            {q.question}
           </span>
-          {task.clarifications.map((q) => (
-            <div key={q.id} className="flex flex-col gap-1.5 rounded bg-muted/40 p-2.5 text-xs">
-              <span className="font-medium text-foreground">
-                {t("{0} 提问：", workerLabel)}
-                {q.question}
-              </span>
-              {!q.answer && q.options && q.options.length > 0 ? (
-                <div className="flex flex-wrap gap-1.5 pt-0.5">
-                  {q.options.map((opt, idx) => (
-                    <Button
-                      key={idx}
-                      size="sm"
-                      variant="outline"
-                      disabled={busy}
-                      className="h-7 px-2.5 text-xs"
-                      onClick={() => onReply(task.task_id, "answer", opt)}
-                    >
-                      {opt}
-                    </Button>
-                  ))}
-                </div>
-              ) : null}
-              {q.answer ? (
-                <span className="text-muted-foreground">
-                  {formatAnswerPrefix(q.answered_by)}
-                  {q.answer}
-                </span>
-              ) : null}
+          {!q.answer && q.options && q.options.length > 0 ? (
+            <div className="flex flex-wrap gap-1.5 pt-0.5">
+              {q.options.map((opt, idx) => (
+                <Button
+                  key={idx}
+                  size="sm"
+                  variant="outline"
+                  disabled={busy}
+                  className="h-7 px-2.5 text-xs"
+                  onClick={() => onReply(task.task_id, "answer", opt)}
+                >
+                  {opt}
+                </Button>
+              ))}
             </div>
-          ))}
+          ) : null}
+          {q.answer ? (
+            <span className="text-muted-foreground">
+              {formatAnswerPrefix(q.answered_by)}
+              {q.answer}
+            </span>
+          ) : null}
         </div>
-      ) : (
-        <details className="group rounded-lg border border-border/80 bg-card/40 px-3 py-2">
-          <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-xs font-medium text-muted-foreground select-none hover:text-foreground">
-            <span className="inline-flex items-center gap-1.5">
-              <ChevronRight className="size-3.5 transition-transform group-open:rotate-90" />
-              {t("{0} 提问记录", workerLabel)}
-            </span>
-            <span className="text-[11px] tabular-nums opacity-75">
-              {task.clarifications.length}
-            </span>
-          </summary>
-          <div className="mt-2 flex flex-col gap-1.5 border-t border-border/60 pt-2">
-            {task.clarifications.map((q) => (
-              <div key={q.id} className="flex flex-col gap-1 rounded bg-muted/40 p-2 text-xs">
-                <span className="font-medium text-foreground">
-                  {t("{0} 提问：", workerLabel)}
-                  {q.question}
-                </span>
-                {q.answer ? (
-                  <span className="text-muted-foreground">
-                    {formatAnswerPrefix(q.answered_by)}
-                    {q.answer}
-                  </span>
-                ) : null}
-              </div>
-            ))}
-          </div>
-        </details>
-      )
-    ) : null;
+      ))}
+    </div>
+  ) : null;
+
+  const historicalClarifications = isClarificationFocus ? [] : task.clarifications;
+  const handoffDialogItems = [
+    ...historicalClarifications.map((q, index) => ({
+      kind: "clarification" as const,
+      sortTime: Date.parse(q.asked_at) || 0,
+      order: index,
+      q,
+    })),
+    ...messages.map((msg, index) => ({
+      kind: "message" as const,
+      sortTime: Date.parse(msg.created_at) || 0,
+      order: historicalClarifications.length + index,
+      msg,
+    })),
+  ].sort((a, b) => a.sortTime - b.sortTime || a.order - b.order);
 
   const specCriteriaBody = (
     <div className={cn("grid gap-2.5", !isCanvas && "md:grid-cols-2")}>
@@ -774,8 +854,8 @@ export function TaskDetail({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="text-xs text-muted-foreground">
             {task.previous_attempt
-              ? t("已保留上次改动与记录，等待新 Agent 接手")
-              : t("已就绪，复制带任务编号的指令给本机 Agent")}
+              ? t("复制后发给新 Agent，即可接续上次进度")
+              : t("复制后发给本机 Agent，即可开始执行任务")}
           </span>
           <Button size="sm" onClick={() => void copyPickupPrompt()}>
             {pickupCopied ? (
@@ -830,7 +910,7 @@ export function TaskDetail({
                 onReply(task.task_id, "answer", replyText);
               }
             }}
-            placeholder={t("回复 {0}，发送后它将继续执行…", workerLabel)}
+            placeholder={t("回复 {0}，发送后它将继续执行…", questionSenderLabel)}
             className="h-8 flex-1 text-xs"
           />
           <Button
@@ -910,8 +990,50 @@ export function TaskDetail({
         </div>
       );
     }
+    if (task.status === "running" && canRequeue) {
+      return (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs text-muted-foreground">
+            {t("{0} 执行中，如遇限额或中断可随时换人接手", workerLabel)}
+          </span>
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => onRequeue(task)}>
+            <RotateCcw data-icon="inline-start" className="size-3.5" />
+            {t("更换 Agent 接手")}
+          </Button>
+        </div>
+      );
+    }
+    if (
+      (task.status === "timed_out" ||
+        task.status === "failed" ||
+        task.status === "escalated_to_user") &&
+      canRequeue
+    ) {
+      const hasWorktree = Boolean(task.worktree_branch && !task.worktree_cleaned);
+      return (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs text-status-warning">
+            {hasWorktree
+              ? t("已保留独立副本改动，可交由新 Agent 接手继续")
+              : t("可重新交由其他 Agent 接手执行")}
+          </span>
+          <Button size="sm" variant="warning" disabled={busy} onClick={() => onRequeue(task)}>
+            <RotateCcw data-icon="inline-start" className="size-3.5" />
+            {t("更换 Agent 接手")}
+          </Button>
+        </div>
+      );
+    }
     return null;
   })();
+
+  const stickyHasRequeue =
+    canRequeue &&
+    ((task.host_restarted_stale && !isTerminal(task.status)) ||
+      task.status === "running" ||
+      task.status === "timed_out" ||
+      task.status === "failed" ||
+      task.status === "escalated_to_user");
 
   const escalatedReasonText = task.terminal_reason
     ? diagnostic(task.terminal_reason)
@@ -1026,7 +1148,7 @@ export function TaskDetail({
 
       {/* 2. 焦点区置顶：当前最需要决策或审阅的内容永远在首屏第一眼 */}
       {isPlanFocus ? planSection : null}
-      {isClarificationFocus ? clarificationsSection : null}
+      {clarificationFocusSection}
       {isResultFocus ? resultSection : null}
 
       {/* 3. 目标与验收标准：待确认时展开；进入执行/验收/完成后折叠收纳，仅留精简摘要 */}
@@ -1065,10 +1187,9 @@ export function TaskDetail({
         </div>
       )}
 
-      {/* 4. 非焦点态下的代码结果、历史方案与提问（自动折叠收纳） */}
+      {/* 4. 非焦点态下的代码结果与历史方案（自动折叠收纳） */}
       {!isResultFocus ? resultSection : null}
       {!isPlanFocus ? planSection : null}
-      {!isClarificationFocus ? clarificationsSection : null}
 
       {/* 5. 交接文件（仅在存在文件时展示） */}
       <HandoffSection
@@ -1077,35 +1198,59 @@ export function TaskDetail({
         onOpenFolder={onOpenHandoffFolder}
       />
 
-      {/* 6. 往来消息与追加指示：收纳为折叠面板（进行中且有消息时默认展开） */}
-      {messages.length > 0 || canPostMessage ? (
+      {/* 6. 交接对话：合并历史确认提问与往来消息 / 追加指示（进行中且有记录时默认展开） */}
+      {handoffDialogItems.length > 0 || canPostMessage ? (
         <details
-          open={messages.length > 0 && !isResultFocus && !isTerminal(task.status)}
-          className="group rounded-lg border border-border/80 bg-card/40 px-3 py-2"
+          open={handoffDialogItems.length > 0 && !isResultFocus && !isTerminal(task.status)}
+          className="group min-w-0 rounded-lg border border-border/80 bg-card/40 px-3 py-2"
         >
           <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-xs font-medium text-muted-foreground select-none hover:text-foreground">
             <span className="inline-flex items-center gap-1.5">
               <ChevronRight className="size-3.5 transition-transform group-open:rotate-90" />
-              {messages.length > 0 ? t("往来消息") : t("发送补充说明或追加指示")}
+              {t("交接对话")}
             </span>
-            {messages.length > 0 ? (
-              <span className="text-[11px] tabular-nums opacity-75">{messages.length}</span>
+            {handoffDialogItems.length > 0 ? (
+              <span className="text-[11px] tabular-nums opacity-75">
+                {handoffDialogItems.length}
+              </span>
             ) : null}
           </summary>
-          <div className="mt-2 flex flex-col gap-2 border-t border-border/60 pt-2">
-            {messages.length > 0 ? (
-              <div className="flex max-h-44 flex-col gap-1.5 overflow-y-auto">
-                {messages.map((msg) => (
-                  <div key={msg.id} className="flex flex-col gap-0.5 rounded bg-muted/40 p-2 text-xs">
-                    <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
-                      <span className="font-medium text-foreground">
-                        {formatMessageSender(msg.sender_role, msg.sender_label)}
-                      </span>
-                      <span className="font-mono">#{msg.seq}</span>
+          <div className="mt-2 flex min-w-0 flex-col gap-2 border-t border-border/60 pt-2">
+            {handoffDialogItems.length > 0 ? (
+              <div className="flex max-h-56 flex-col gap-1.5 overflow-y-auto">
+                {handoffDialogItems.map((item) =>
+                  item.kind === "clarification" ? (
+                    <div
+                      key={`clar-${item.q.id}`}
+                      className="flex flex-col gap-1 rounded bg-muted/40 p-2 text-xs"
+                    >
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                        <span className="font-medium text-foreground">{questionSenderLabel}</span>
+                        <span>{t("确认提问")}</span>
+                      </div>
+                      <span className="text-foreground/90">{item.q.question}</span>
+                      {item.q.answer ? (
+                        <span className="border-t border-border/50 pt-1 text-muted-foreground">
+                          {formatAnswerPrefix(item.q.answered_by)}
+                          {item.q.answer}
+                        </span>
+                      ) : null}
                     </div>
-                    <MarkdownView content={msg.body} className="text-xs" />
-                  </div>
-                ))}
+                  ) : (
+                    <div
+                      key={`msg-${item.msg.id}`}
+                      className="flex flex-col gap-0.5 rounded bg-muted/40 p-2 text-xs"
+                    >
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                        <span className="font-medium text-foreground">
+                          {formatMessageSender(item.msg.sender_role, item.msg.sender_label)}
+                        </span>
+                        <span className="font-mono">#{item.msg.seq}</span>
+                      </div>
+                      <MarkdownView content={item.msg.body} className="text-xs" />
+                    </div>
+                  ),
+                )}
               </div>
             ) : null}
             {canPostMessage ? (
@@ -1248,7 +1393,7 @@ export function TaskDetail({
             <span className="truncate text-xs font-medium text-foreground">{task.spec.title}</span>
           </div>
           <div className="flex shrink-0 items-center gap-1">
-            {canRequeue ? (
+            {canRequeue && !stickyHasRequeue ? (
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Button
@@ -1387,13 +1532,13 @@ export function TaskDetail({
             </p>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
-            {canRequeue ? (
+            {canRequeue && !stickyHasRequeue ? (
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Button
                     size="sm"
-                    variant="outline"
-                    className="h-7 gap-1.5 px-2.5 text-xs"
+                    variant="ghost"
+                    className="h-7 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground"
                     disabled={busy}
                     onClick={() => onRequeue(task)}
                   >

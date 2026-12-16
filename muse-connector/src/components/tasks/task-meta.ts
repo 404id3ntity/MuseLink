@@ -29,6 +29,9 @@ export const REQUEUEABLE_STATUSES: ReadonlySet<AgentTaskStatus> = new Set([
   "running",
   "needs_input",
   "awaiting_review",
+  "timed_out",
+  "failed",
+  "escalated_to_user",
 ]);
 
 export function isTerminal(status: AgentTaskStatus): boolean {
@@ -48,8 +51,14 @@ export function isReverseHandoff(task: Pick<TaskDetailView, "direction">): boole
   return task.direction === "agent_to_muse";
 }
 
-export function canRequeueTask(task: Pick<TaskDetailView, "direction" | "status">): boolean {
-  return !isReverseHandoff(task) && REQUEUEABLE_STATUSES.has(task.status);
+export function canRequeueTask(
+  task: Pick<TaskDetailView, "direction" | "status" | "worktree_merged">,
+): boolean {
+  return (
+    !isReverseHandoff(task) &&
+    !task.worktree_merged &&
+    REQUEUEABLE_STATUSES.has(task.status)
+  );
 }
 
 export function hasPendingWorktreeMerge(
