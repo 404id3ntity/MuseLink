@@ -29,8 +29,8 @@ use super::git_ops;
 use super::model::{
     AgentTaskReplyAction, AgentTaskReplyRequest, AgentTaskStatus, AgentTaskStatusView,
     AgentTaskSubmitRequest, AgentTasksSnapshot, ChecklistItem, ClarificationQuestion,
-    DEFAULT_APPROVAL_TTL_SECS, DEFAULT_MAX_ACTIVE_TASKS, DEFAULT_SPACE_ID, GitBaseline,
-    HandoffFilePreview, MAX_PLAN_FILES, MAX_QUESTION_OPTIONS, MAX_SUMMARY_BYTES,
+    ConnectedMcpClient, DEFAULT_APPROVAL_TTL_SECS, DEFAULT_MAX_ACTIVE_TASKS, DEFAULT_SPACE_ID,
+    GitBaseline, HandoffFilePreview, MAX_PLAN_FILES, MAX_QUESTION_OPTIONS, MAX_SUMMARY_BYTES,
     PurgeArchivedOutcome, RevisionFeedback, TaskApprovalHint, TaskApprovalView, TaskDeleteOutcome,
     TaskDetailView, TaskEvent, TaskFileDiff, TaskPlan, TaskRecord, TaskResult, TaskSpace,
     TaskSpaceSummary, VerificationRun, WorkerIdentity, WorkspaceMode, sanitize_multiline,
@@ -124,6 +124,12 @@ pub struct McpClaimPayload {
     pub spec: super::model::TaskSpec,
     pub boundary_notice: String,
     pub latest_revision_feedback: Option<RevisionFeedback>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<super::model::TaskMessage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<super::model::TaskPlan>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clarifications: Vec<super::model::ClarificationQuestion>,
 }
 
 #[derive(Default)]
@@ -144,6 +150,10 @@ struct RuntimeState {
     mcp_running: bool,
     mcp_port: Option<u16>,
     mcp_token_hint: Option<String>,
+    mcp_last_client: Option<String>,
+    mcp_last_seen_at: Option<String>,
+    mcp_last_auth_error_at: Option<String>,
+    mcp_clients: HashMap<String, ConnectedMcpClient>,
     spaces: Vec<TaskSpace>,
     tasks: HashMap<String, TaskRecord>,
     baselines: HashMap<String, GitBaseline>,
@@ -206,6 +216,10 @@ impl AgentTaskRuntime {
                 mcp_running: false,
                 mcp_port: None,
                 mcp_token_hint: None,
+                mcp_last_client: None,
+                mcp_last_seen_at: None,
+                mcp_last_auth_error_at: None,
+                mcp_clients: HashMap::new(),
                 spaces,
                 tasks,
                 baselines,
@@ -275,8 +289,113 @@ impl AgentTaskRuntime {
         let _ = self.finish(st);
     }
 
+    pub fn record_mcp_activity(&self, client_name: Option<&str>) {
+        self.record_mcp_client_activity(client_name, None, None);
+    }
+
+    pub fn record_mcp_client_activity(
+        &self,
+        client_name: Option<&str>,
+        client_version: Option<&str>,
+        worker_kind: Option<&str>,
+    ) {
+        const MAX_TRACKED_MCP_CLIENTS: usize = 16;
+        let now = now_iso();
+        let cleaned_name = client_name
+            .map(|c| sanitize_single_line(c, 64))
+            .filter(|c| !c.is_empty());
+        let cleaned_version = client_version
+            .map(|v| sanitize_single_line(v, 32))
+            .filter(|v| !v.is_empty());
+        let cleaned_kind = worker_kind
+            .map(|k| sanitize_single_line(k, 48))
+            .filter(|k| !k.is_empty());
+        let mut notify = false;
+        {
+            let mut st = self.state.lock().unwrap();
+            let prev_seen = st.mcp_last_seen_at.is_some();
+            let prev_err = st.mcp_last_auth_error_at.is_some();
+            let client_changed = cleaned_name.is_some() && st.mcp_last_client != cleaned_name;
+            if let Some(ref name) = cleaned_name {
+                st.mcp_last_client = Some(name.clone());
+                let key = name.to_ascii_lowercase();
+                if let Some(entry) = st.mcp_clients.get_mut(&key) {
+                    entry.last_seen_at = now.clone();
+                    entry.request_count = entry.request_count.saturating_add(1);
+                    if cleaned_version.is_some() && entry.version != cleaned_version {
+                        entry.version = cleaned_version.clone();
+                        notify = true;
+                    }
+                    if cleaned_kind.is_some() && entry.worker_kind != cleaned_kind {
+                        entry.worker_kind = cleaned_kind.clone();
+                        notify = true;
+                    }
+                    if entry.request_count <= 3 || entry.request_count % 5 == 0 {
+                        notify = true;
+                    }
+                } else {
+                    if st.mcp_clients.len() >= MAX_TRACKED_MCP_CLIENTS
+                        && let Some(oldest_key) = st
+                            .mcp_clients
+                            .iter()
+                            .min_by(|a, b| a.1.last_seen_at.cmp(&b.1.last_seen_at))
+                            .map(|(k, _)| k.clone())
+                    {
+                        st.mcp_clients.remove(&oldest_key);
+                    }
+                    st.mcp_clients.insert(
+                        key.clone(),
+                        ConnectedMcpClient {
+                            client_id: key,
+                            name: name.clone(),
+                            version: cleaned_version,
+                            worker_kind: cleaned_kind,
+                            first_seen_at: now.clone(),
+                            last_seen_at: now.clone(),
+                            request_count: 1,
+                        },
+                    );
+                    notify = true;
+                }
+            }
+            st.mcp_last_seen_at = Some(now);
+            st.mcp_last_auth_error_at = None;
+            if !prev_seen || prev_err || client_changed {
+                notify = true;
+            }
+        }
+        if notify && let Some(cb) = self.on_change.get() {
+            cb();
+        }
+    }
+
+    pub fn remove_mcp_client(&self, client_name: &str) {
+        let key = sanitize_single_line(client_name, 64).to_ascii_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        let removed = {
+            let mut st = self.state.lock().unwrap();
+            st.mcp_clients.remove(&key).is_some()
+        };
+        if removed && let Some(cb) = self.on_change.get() {
+            cb();
+        }
+    }
+
+    pub fn record_mcp_auth_failure(&self) {
+        let now = now_iso();
+        {
+            let mut st = self.state.lock().unwrap();
+            st.mcp_last_auth_error_at = Some(now);
+        }
+        if let Some(cb) = self.on_change.get() {
+            cb();
+        }
+    }
+
     pub(crate) fn available_for(&self, principal: &AgentPrincipal) -> bool {
-        if !self.state.lock().unwrap().enabled {
+        if !self.state.lock().unwrap().enabled || !principal.allows_agent_tasks() {
             return false;
         }
         let read_roots = self
@@ -316,7 +435,7 @@ impl AgentTaskRuntime {
                     if task.status == AgentTaskStatus::AwaitingApproval {
                         awaiting_approval += 1;
                     }
-                    if task.needs_attention() {
+                    if task.needs_local_attention() {
                         needs_attention += 1;
                     }
                 }
@@ -388,12 +507,23 @@ impl AgentTaskRuntime {
             .filter(|_| st.mcp_running)
             .map(|p| format!("http://127.0.0.1:{p}/mcp"));
 
+        let mut mcp_clients: Vec<ConnectedMcpClient> = st.mcp_clients.values().cloned().collect();
+        mcp_clients.sort_by(|a, b| {
+            b.last_seen_at
+                .cmp(&a.last_seen_at)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+
         let mut snapshot = AgentTasksSnapshot {
             enabled: st.enabled,
             mcp_running: st.mcp_running,
             mcp_port: st.mcp_port,
             mcp_endpoint,
             mcp_token_hint: st.mcp_token_hint.clone(),
+            mcp_last_client: st.mcp_last_client.clone(),
+            mcp_last_seen_at: st.mcp_last_seen_at.clone(),
+            mcp_last_auth_error_at: st.mcp_last_auth_error_at.clone(),
+            mcp_clients,
             default_workspace_mode: st.default_workspace_mode,
             inbox_mode: st.inbox_mode,
             spaces,
@@ -427,7 +557,7 @@ impl AgentTaskRuntime {
             if task.status == AgentTaskStatus::Queued {
                 queued += 1;
             }
-            if task.needs_attention() {
+            if task.needs_local_attention() {
                 needs_attention += 1;
             }
         }
@@ -1527,6 +1657,9 @@ impl AgentTaskRuntime {
         let record_wt_branch = record.managed_worktree.as_ref().map(|w| w.branch.clone());
         let record_spec = record.spec.clone();
         let record_latest_feedback = record.revisions.last().cloned();
+        let record_messages = record.messages.clone();
+        let record_plan = record.plan.clone();
+        let record_clarifications = record.clarifications.clone();
 
         let space_context = st
             .spaces
@@ -1566,6 +1699,10 @@ impl AgentTaskRuntime {
         if reused {
             notice.push_str("\nReusing the previous worker's managed worktree. Inspect existing changes before continuing.");
         }
+        if !record_messages.is_empty() || record_plan.is_some() || !record_clarifications.is_empty()
+        {
+            notice.push_str("\nReview bundled messages, prior plan, and answered clarifications in this claim payload before making changes.");
+        }
         let payload = McpClaimPayload {
             previous_attempt,
             upstream_contexts,
@@ -1582,6 +1719,9 @@ impl AgentTaskRuntime {
             spec: record_spec,
             boundary_notice: notice,
             latest_revision_feedback: record_latest_feedback,
+            messages: record_messages,
+            plan: record_plan,
+            clarifications: record_clarifications,
         };
 
         st.baselines.insert(task_id.to_owned(), baseline);
@@ -2727,9 +2867,9 @@ impl AgentTaskRuntime {
             spec_hash: record.spec_hash.clone(),
             status: record.status,
             workspace_mode: record.workspace_mode,
-            source_cwd: record.source_cwd.to_string_lossy().into_owned(),
-            effective_cwd: record.effective_cwd.to_string_lossy().into_owned(),
-            handoff_dir: handoff_dir.to_string_lossy().into_owned(),
+            source_cwd: clean_display_path(&record.source_cwd),
+            effective_cwd: clean_display_path(&record.effective_cwd),
+            handoff_dir: clean_display_path(&handoff_dir),
             handoff_files,
             worktree_branch: record.managed_worktree.as_ref().map(|w| w.branch.clone()),
             worktree_merged: record.managed_worktree.as_ref().is_some_and(|w| w.merged),
@@ -2927,6 +3067,17 @@ fn build_boundary_notice(
     lines.join("\n")
 }
 
+fn clean_display_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{unc}");
+    }
+    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        return stripped.to_owned();
+    }
+    raw.into_owned()
+}
+
 fn short_id() -> String {
     token::generate().chars().take(12).collect()
 }
@@ -3015,7 +3166,7 @@ mod tests {
                 read: true,
                 write: true,
                 exec: false,
-                agent_tasks: false,
+                agent_tasks: true,
             },
             agent_task_inbox_mode: inbox_mode,
             roots: None,
@@ -4088,10 +4239,49 @@ mod tests {
         second.worker_id = "second".into();
         let reclaimed = next.claim_task(&a.task_id, second, None).unwrap();
         assert_eq!(reclaimed.effective_cwd, claim.effective_cwd);
+        assert!(
+            reclaimed.messages.iter().any(|m| m.body == "connected"),
+            "reclaimed payload must carry prior task messages for context handoff"
+        );
+        assert!(
+            reclaimed
+                .boundary_notice
+                .contains("Review bundled messages")
+        );
         assert_eq!(
             reclaimed.previous_attempt.unwrap().released_by,
             "desktop:local"
         );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn scope_gate_display_path_and_mcp_telemetry_work() {
+        assert_eq!(
+            clean_display_path(Path::new(r"\\?\C:\Users\demo\repo")),
+            r"C:\Users\demo\repo"
+        );
+        assert_eq!(
+            clean_display_path(Path::new(r"\\?\UNC\server\share\proj")),
+            r"\\server\share\proj"
+        );
+
+        let (base, _, rt, mut principal) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        assert!(rt.available_for(&principal));
+        principal.scopes.agent_tasks = false;
+        assert!(!rt.available_for(&principal));
+
+        rt.record_mcp_auth_failure();
+        let snap_err = rt.snapshot();
+        assert!(snap_err.mcp_last_auth_error_at.is_some());
+        assert!(snap_err.mcp_last_seen_at.is_none());
+
+        rt.record_mcp_activity(Some("Codex CLI"));
+        let snap_ok = rt.snapshot();
+        assert_eq!(snap_ok.mcp_last_client.as_deref(), Some("Codex CLI"));
+        assert!(snap_ok.mcp_last_seen_at.is_some());
+        assert!(snap_ok.mcp_last_auth_error_at.is_none());
+
         let _ = std::fs::remove_dir_all(base);
     }
 }

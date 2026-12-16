@@ -23,6 +23,7 @@ type Services = Arc<ServiceController>;
 
 const APPROVAL_NOTIFICATION_ID: i32 = 2002;
 const SWITCH_NOTIFICATION_ID: i32 = 2003;
+const AGENT_TASK_NOTIFICATION_ID: i32 = 2004;
 
 #[cfg(target_os = "macos")]
 fn send_macos_prompt_notification(
@@ -2656,8 +2657,11 @@ pub fn run() {
         .setup(move |app| {
             app.manage(startup.clone());
             app.manage(updater::UpdaterRuntime::default());
+            let last_notified_task_id: Arc<std::sync::Mutex<Option<String>>> =
+                Arc::new(std::sync::Mutex::new(None));
             let _ = app.notification().on_action({
                 let handle = app.handle().clone();
+                let last_task_id = last_notified_task_id.clone();
                 move |performed| {
                     let notif_id = performed.notification().map(|n| n.id());
                     if matches!(
@@ -2670,6 +2674,17 @@ pub fn run() {
                         tray::show_main(&handle);
                         return;
                     }
+                    if notif_id == Some(AGENT_TASK_NOTIFICATION_ID) {
+                        #[cfg(target_os = "macos")]
+                        focus_main_from_notification(&handle);
+                        #[cfg(not(target_os = "macos"))]
+                        tray::show_main(&handle);
+                        let target_task = last_task_id.lock().ok().and_then(|g| g.clone());
+                        if let Some(window) = handle.get_webview_window("main") {
+                            let _ = window.emit("navigate-to-tasks", target_task);
+                        }
+                        return;
+                    }
                     if notif_id == Some(updater::UPDATE_NOTIFICATION_ID) {
                         updater::open_update_prompt(&handle);
                         return;
@@ -2678,11 +2693,24 @@ pub fn run() {
                         let has_prompt = handle.try_state::<Services>().is_some_and(|svc| {
                             svc.pending_approval_count() > 0 || svc.has_pending_connection_switch()
                         });
+                        let has_task_prompt = handle.try_state::<Services>().is_some_and(|svc| {
+                            !svc.agent_tasks().pending_approvals().is_empty()
+                                || svc.agent_tasks().attention_counts().1 > 0
+                        });
                         if has_prompt {
                             #[cfg(target_os = "macos")]
                             focus_main_from_notification(&handle);
                             #[cfg(not(target_os = "macos"))]
                             tray::show_main(&handle);
+                        } else if has_task_prompt {
+                            #[cfg(target_os = "macos")]
+                            focus_main_from_notification(&handle);
+                            #[cfg(not(target_os = "macos"))]
+                            tray::show_main(&handle);
+                            let target_task = last_task_id.lock().ok().and_then(|g| g.clone());
+                            if let Some(window) = handle.get_webview_window("main") {
+                                let _ = window.emit("navigate-to-tasks", target_task);
+                            }
                         } else {
                             updater::open_update_prompt(&handle);
                         }
@@ -2926,9 +2954,13 @@ pub fn run() {
                 });
                 let notify_handle = app.handle().clone();
                 let notify_ctrl = startup.clone();
+                let notify_task_id = last_notified_task_id.clone();
                 startup
                     .agent_tasks()
                     .set_approval_notifier(Arc::new(move |approval| {
+                        if let Ok(mut guard) = notify_task_id.lock() {
+                            *guard = Some(approval.task_id.clone());
+                        }
                         let lang = notify_ctrl.desktop_state().language;
                         let body = format!(
                             "{}: {}",
@@ -2943,6 +2975,7 @@ pub fn run() {
                         let _ = notify_handle
                             .notification()
                             .builder()
+                            .id(AGENT_TASK_NOTIFICATION_ID)
                             .title(lang.product_name())
                             .body(body)
                             .show();

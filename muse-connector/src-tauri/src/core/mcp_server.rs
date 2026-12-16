@@ -6,6 +6,7 @@
 //! - 校验 Host 与 Origin 防 DNS Rebinding / 浏览器跨站请求；
 //! - 绝不暴露未过审批（`awaiting_approval`）的任务或 MuseLink 凭证。
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -33,12 +34,21 @@ const LOCAL_MCP_TOKEN_FILE: &str = "local-mcp-token";
 // Allow eight 64 KiB text artifacts, including JSON escape expansion.
 const MAX_MCP_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+const MCP_SESSION_HEADER: &str = "mcp-session-id";
+const MAX_MCP_SESSIONS: usize = 64;
+
+#[derive(Clone)]
+struct McpSessionInfo {
+    name: String,
+    version: Option<String>,
+}
 
 #[derive(Clone)]
 pub struct LocalMcpState {
     tasks: Arc<AgentTaskRuntime>,
     token_secret: Arc<RwLock<String>>,
     token_path: PathBuf,
+    sessions: Arc<RwLock<HashMap<String, McpSessionInfo>>>,
 }
 
 impl LocalMcpState {
@@ -49,6 +59,52 @@ impl LocalMcpState {
             tasks,
             token_secret: Arc::new(RwLock::new(secret)),
             token_path,
+            sessions: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    fn register_session(&self, name: String, version: Option<String>) -> String {
+        let session_id = format!("mcps_{}", token::generate());
+        let mut map = self.sessions.write().unwrap();
+        if map.len() >= MAX_MCP_SESSIONS
+            && let Some(first_key) = map.keys().next().cloned()
+        {
+            map.remove(&first_key);
+        }
+        map.insert(session_id.clone(), McpSessionInfo { name, version });
+        session_id
+    }
+
+    fn session_from_headers(&self, headers: &HeaderMap) -> Option<McpSessionInfo> {
+        let sid = headers
+            .get(MCP_SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        self.sessions.read().unwrap().get(sid).cloned()
+    }
+
+    fn remove_session_from_headers(&self, headers: &HeaderMap) {
+        let Some(sid) = headers
+            .get(MCP_SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let removed_name = {
+            let mut map = self.sessions.write().unwrap();
+            let removed = map.remove(sid);
+            removed.and_then(|info| {
+                let still_active = map
+                    .values()
+                    .any(|other| other.name.eq_ignore_ascii_case(&info.name));
+                (!still_active).then_some(info.name)
+            })
+        };
+        if let Some(name) = removed_name {
+            self.tasks.remove_mcp_client(&name);
         }
     }
 
@@ -201,6 +257,7 @@ async fn handle_mcp_get(State(state): State<LocalMcpState>, req: Request) -> Res
     if !state.verify_bearer(req.headers()) {
         return unauthorized_resp();
     }
+    state.remove_session_from_headers(req.headers());
     Response::builder()
         .status(StatusCode::METHOD_NOT_ALLOWED)
         .header(header::ALLOW, "POST, DELETE")
@@ -216,6 +273,7 @@ async fn handle_mcp_delete(State(state): State<LocalMcpState>, req: Request) -> 
     if !state.verify_bearer(req.headers()) {
         return unauthorized_resp();
     }
+    state.remove_session_from_headers(req.headers());
     Response::builder()
         .status(StatusCode::NO_CONTENT)
         .header(header::CACHE_CONTROL, "no-store")
@@ -229,6 +287,7 @@ async fn handle_mcp_post(State(state): State<LocalMcpState>, req: Request) -> Re
         return resp;
     }
     if !state.verify_bearer(&parts.headers) {
+        state.tasks.record_mcp_auth_failure();
         return unauthorized_resp();
     }
     let Ok(bytes) = to_bytes(body, MAX_MCP_BODY_BYTES).await else {
@@ -262,8 +321,22 @@ async fn handle_mcp_post(State(state): State<LocalMcpState>, req: Request) -> Re
         .to_owned();
     let params = payload.get("params").cloned().unwrap_or_else(|| json!({}));
 
+    let session_info = state.session_from_headers(&parts.headers);
+    let ua_fallback = infer_client_from_user_agent(&parts.headers);
+
     // JSON-RPC notifications have no "id".
     if id.is_none() || method.starts_with("notifications/") {
+        if let Some(ref sess) = session_info {
+            state.tasks.record_mcp_client_activity(
+                Some(sess.name.as_str()),
+                sess.version.as_deref(),
+                None,
+            );
+        } else if let Some(ref ua) = ua_fallback {
+            state
+                .tasks
+                .record_mcp_client_activity(Some(ua.as_str()), None, None);
+        }
         return Response::builder()
             .status(StatusCode::ACCEPTED)
             .header(header::CACHE_CONTROL, "no-store")
@@ -273,38 +346,85 @@ async fn handle_mcp_post(State(state): State<LocalMcpState>, req: Request) -> Re
     let rpc_id = id.unwrap_or(Value::Null);
 
     match method.as_str() {
-        "initialize" => json_resp(
-            StatusCode::OK,
-            json!({
-                "jsonrpc": "2.0",
-                "id": rpc_id,
-                "result": {
-                    "protocolVersion": MCP_PROTOCOL_VERSION,
-                    "capabilities": {
-                        "tools": { "listChanged": false }
-                    },
-                    "serverInfo": {
-                        "name": "muselink-local-mcp",
-                        "version": env!("CARGO_PKG_VERSION")
-                    },
-                    "instructions": "MuseLink local agent task bridge. Use muselink_list_tasks to discover approved tasks, muselink_claim_task to lock one, follow require_plan_review when enabled, ask clarifications via muselink_ask_clarification instead of guessing, and finish with muselink_submit_result."
-                }
-            }),
-        ),
-        "ping" => json_resp(
-            StatusCode::OK,
-            json!({ "jsonrpc": "2.0", "id": rpc_id, "result": {} }),
-        ),
-        "tools/list" => json_resp(
-            StatusCode::OK,
-            json!({
-                "jsonrpc": "2.0",
-                "id": rpc_id,
-                "result": {
-                    "tools": tool_definitions()
-                }
-            }),
-        ),
+        "initialize" => {
+            let client_name = params
+                .get("clientInfo")
+                .and_then(|c| c.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| ua_fallback.clone());
+            let client_version = params
+                .get("clientInfo")
+                .and_then(|c| c.get("version"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            state.tasks.record_mcp_client_activity(
+                client_name.as_deref(),
+                client_version.as_deref(),
+                None,
+            );
+            let session_id = client_name
+                .as_ref()
+                .map(|name| state.register_session(name.clone(), client_version.clone()));
+            let mut resp = json_resp(
+                StatusCode::OK,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": {
+                        "protocolVersion": MCP_PROTOCOL_VERSION,
+                        "capabilities": {
+                            "tools": { "listChanged": false }
+                        },
+                        "serverInfo": {
+                            "name": "muselink-local-mcp",
+                            "version": env!("CARGO_PKG_VERSION")
+                        },
+                        "instructions": "MuseLink local agent task bridge. Use muselink_list_tasks to discover approved tasks, muselink_claim_task to lock one, follow require_plan_review when enabled, post progress with muselink_post_update, ask clarifications via muselink_ask_clarification instead of guessing, hand off smoothly on quota/interruptions with muselink_release_task, send reverse deliverables via muselink_list_muses + muselink_handoff_to_muse, and finish with muselink_submit_result."
+                    }
+                }),
+            );
+            if let Some(sid) = session_id
+                && let Ok(val) = axum::http::HeaderValue::from_str(&sid)
+            {
+                resp.headers_mut().insert(MCP_SESSION_HEADER, val);
+            }
+            resp
+        }
+        "ping" => {
+            let name = session_info
+                .as_ref()
+                .map(|s| s.name.as_str())
+                .or(ua_fallback.as_deref());
+            let version = session_info.as_ref().and_then(|s| s.version.as_deref());
+            state.tasks.record_mcp_client_activity(name, version, None);
+            json_resp(
+                StatusCode::OK,
+                json!({ "jsonrpc": "2.0", "id": rpc_id, "result": {} }),
+            )
+        }
+        "tools/list" => {
+            let name = session_info
+                .as_ref()
+                .map(|s| s.name.as_str())
+                .or(ua_fallback.as_deref());
+            let version = session_info.as_ref().and_then(|s| s.version.as_deref());
+            state.tasks.record_mcp_client_activity(name, version, None);
+            json_resp(
+                StatusCode::OK,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": {
+                        "tools": tool_definitions()
+                    }
+                }),
+            )
+        }
         "tools/call" => {
             let tool_name = params
                 .get("name")
@@ -315,6 +435,17 @@ async fn handle_mcp_post(State(state): State<LocalMcpState>, req: Request) -> Re
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
+            let worker_kind = args.get("worker_kind").and_then(Value::as_str);
+            let inferred_worker = args
+                .get("worker_name")
+                .and_then(Value::as_str)
+                .or(worker_kind)
+                .or_else(|| session_info.as_ref().map(|s| s.name.as_str()))
+                .or(ua_fallback.as_deref());
+            let version = session_info.as_ref().and_then(|s| s.version.as_deref());
+            state
+                .tasks
+                .record_mcp_client_activity(inferred_worker, version, worker_kind);
             let tasks = state.tasks.clone();
             let call_res = tauri::async_runtime::spawn_blocking(move || {
                 dispatch_tool(&tasks, &tool_name, args)
@@ -718,6 +849,40 @@ fn tool_definitions() -> Value {
     ])
 }
 
+fn infer_client_from_user_agent(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::USER_AGENT)?.to_str().ok()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    for (needle, label) in [
+        ("claude", "Claude"),
+        ("codex", "Codex"),
+        ("antigravity", "Antigravity"),
+        ("cursor", "Cursor"),
+        ("gemini", "Gemini CLI"),
+        ("opencode", "OpenCode"),
+        ("copilot", "Copilot"),
+        ("cline", "Cline"),
+    ] {
+        if lower.contains(needle) {
+            return Some(label.to_owned());
+        }
+    }
+    let first = raw.split_whitespace().next().unwrap_or("");
+    let product = first.split('/').next().unwrap_or("").trim();
+    if product.is_empty()
+        || product.eq_ignore_ascii_case("mozilla")
+        || product.eq_ignore_ascii_case("node")
+        || product.eq_ignore_ascii_case("undici")
+        || product.eq_ignore_ascii_case("python-httpx")
+        || product.eq_ignore_ascii_case("reqwest")
+    {
+        return None;
+    }
+    Some(product.chars().take(48).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -901,5 +1066,133 @@ mod tests {
             update["inputSchema"]["properties"]["kind"]["enum"],
             json!(["progress", "note"])
         );
+    }
+
+    #[tokio::test]
+    async fn mcp_tracks_multiple_connected_clients_and_session_disconnect() {
+        let base = std::env::temp_dir().join(format!("muselink-mcp-clients-{}", token::generate()));
+        let home = base.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+
+        let profile = RuntimeProfile {
+            kind: ProfileKind::Production,
+            onboarding_qa: false,
+            home: home.clone(),
+        };
+        let (access, _) = AccessRuntime::open(&profile);
+        let rt = AgentTaskRuntime::new(
+            &home,
+            true,
+            WorkspaceMode::Inplace,
+            AgentTaskInboxMode::StrictApproval,
+            access,
+        );
+        let mcp_state = LocalMcpState::open(&home, rt.clone());
+        let secret = mcp_state.token_secret();
+        let app = router(mcp_state);
+
+        // Client A: Claude Code initializes and gets Mcp-Session-Id
+        let init_a = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "clientInfo": { "name": "claude-code", "version": "1.2.0" } }
+        });
+        let resp_a = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::HOST, "127.0.0.1:18796")
+                    .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+                    .body(Body::from(serde_json::to_vec(&init_a).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_a.status(), StatusCode::OK);
+        let sid_a = resp_a
+            .headers()
+            .get(MCP_SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_owned();
+
+        // Client B: Codex initializes
+        let init_b = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "initialize",
+            "params": { "clientInfo": { "name": "codex-mcp-client", "version": "0.9.1" } }
+        });
+        let resp_b = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::HOST, "127.0.0.1:18796")
+                    .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+                    .body(Body::from(serde_json::to_vec(&init_b).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_b.status(), StatusCode::OK);
+
+        // Client A pings with its Mcp-Session-Id -> increments request_count
+        let ping_a = json!({ "jsonrpc": "2.0", "id": 3, "method": "ping" });
+        let resp_ping = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::HOST, "127.0.0.1:18796")
+                    .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+                    .header(MCP_SESSION_HEADER, &sid_a)
+                    .body(Body::from(serde_json::to_vec(&ping_a).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ping.status(), StatusCode::OK);
+
+        let snap = rt.snapshot();
+        assert_eq!(snap.mcp_clients.len(), 2);
+        let claude = snap
+            .mcp_clients
+            .iter()
+            .find(|c| c.name == "claude-code")
+            .unwrap();
+        assert_eq!(claude.version.as_deref(), Some("1.2.0"));
+        assert_eq!(claude.request_count, 2);
+        assert!(
+            snap.mcp_clients
+                .iter()
+                .any(|c| c.name == "codex-mcp-client")
+        );
+
+        // Client A disconnects via DELETE /mcp with Mcp-Session-Id -> removed
+        let resp_del = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/mcp")
+                    .header(header::HOST, "127.0.0.1:18796")
+                    .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+                    .header(MCP_SESSION_HEADER, &sid_a)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_del.status(), StatusCode::NO_CONTENT);
+        let snap_after = rt.snapshot();
+        assert_eq!(snap_after.mcp_clients.len(), 1);
+        assert_eq!(snap_after.mcp_clients[0].name, "codex-mcp-client");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

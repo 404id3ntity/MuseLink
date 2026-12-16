@@ -598,6 +598,10 @@ impl ServiceController {
         };
 
         let advertise_exec = exec_available && agent_tokens.iter().any(|t| t.effective_exec);
+        let advertise_agent_tasks = self.agent_tasks.is_enabled()
+            && agent_tokens
+                .iter()
+                .any(|t| t.enabled && t.effective_agent_tasks);
         let legacy_api_can_enable = setup_error.is_none()
             && (self.legacy_config_loaded.load(Ordering::Relaxed)
                 || file_access.as_ref().is_some_and(|policy| {
@@ -651,7 +655,11 @@ impl ServiceController {
             status,
             stats,
             dependencies,
-            capabilities: crate::capabilities::file_tools_boundary(agent_ready, advertise_exec),
+            capabilities: crate::capabilities::file_tools_boundary(
+                agent_ready,
+                advertise_exec,
+                advertise_agent_tasks,
+            ),
             version: env!("CARGO_PKG_VERSION"),
             log_bytes,
             log_errors,

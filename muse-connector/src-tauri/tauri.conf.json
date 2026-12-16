@@ -14,12 +14,14 @@
     "windows": [
       {
         "title": "MuseLink",
-        "width": 720,
-        "height": 680,
+        "width": 1160,
+        "height": 740,
+        "center": true,
         "resizable": true,
-        "minWidth": 480,
-        "minHeight": 400,
-        "theme": "Dark"
+        "minWidth": 680,
+        "minHeight": 500,
+        "theme": "Dark",
+        "backgroundColor": "#000000"
       }
     ],
     "security": {

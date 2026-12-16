@@ -683,6 +683,7 @@ impl AccessRuntime {
                 !super::access::is_network_path(path) && read_roots.get(alias) == Some(path)
             });
         let effective_agent_tasks = record.enabled
+            && principal.allows_agent_tasks()
             && write_roots.iter().any(|(alias, path)| {
                 !super::access::is_network_path(path) && read_roots.get(alias) == Some(path)
             });

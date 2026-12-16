@@ -692,6 +692,12 @@ impl TaskRecord {
         self.status.needs_attention() || (self.host_restarted_stale && self.status.is_active())
     }
 
+    /// 本地桌面/托盘待处理判定：不包含 `awaiting_muse_ack`（已放行送出、等待远端 Muse 签收，无需本机再次操作）。
+    pub fn needs_local_attention(&self) -> bool {
+        (self.status.needs_attention() && self.status != AgentTaskStatus::AwaitingMuseAck)
+            || (self.host_restarted_stale && self.status.is_active())
+    }
+
     pub(super) fn expires_at_ms(&self) -> Option<i64> {
         match self.status {
             AgentTaskStatus::AwaitingApproval => self.approval_expires_at_ms,
@@ -936,6 +942,19 @@ pub struct TaskSpaceSummary {
     pub needs_attention: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConnectedMcpClient {
+    pub client_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_kind: Option<String>,
+    pub first_seen_at: String,
+    pub last_seen_at: String,
+    pub request_count: u64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentTasksSnapshot {
     pub enabled: bool,
@@ -943,6 +962,14 @@ pub struct AgentTasksSnapshot {
     pub mcp_port: Option<u16>,
     pub mcp_endpoint: Option<String>,
     pub mcp_token_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_last_client: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_last_seen_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_last_auth_error_at: Option<String>,
+    #[serde(default)]
+    pub mcp_clients: Vec<ConnectedMcpClient>,
     pub default_workspace_mode: WorkspaceMode,
     pub inbox_mode: super::super::agent_tokens::AgentTaskInboxMode,
     pub spaces: Vec<TaskSpaceSummary>,

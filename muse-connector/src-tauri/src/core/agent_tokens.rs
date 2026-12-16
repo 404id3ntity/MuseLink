@@ -34,13 +34,17 @@ pub enum AgentTaskInboxMode {
     NotifyDirect,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentTokenScopes {
     pub search: bool,
     pub read: bool,
     pub write: bool,
     pub exec: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub agent_tasks: bool,
 }
 
@@ -51,7 +55,7 @@ impl Default for AgentTokenScopes {
             read: true,
             write: true,
             exec: true,
-            agent_tasks: false,
+            agent_tasks: true,
         }
     }
 }
@@ -141,6 +145,10 @@ impl AgentPrincipal {
 
     pub(crate) fn allows_exec(&self) -> bool {
         self.scopes.exec
+    }
+
+    pub(crate) fn allows_agent_tasks(&self) -> bool {
+        self.scopes.agent_tasks
     }
 
     pub(crate) fn allows_root(&self, alias: &str) -> bool {

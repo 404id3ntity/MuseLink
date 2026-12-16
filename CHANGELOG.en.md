@@ -6,6 +6,12 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 
 ## [Unreleased]
 
+### Added & Redesigned
+- **Left-rail developer workbench & Local Agent Collaboration (Beta) overhaul**: Redesigned the desktop shell into a collapsible left-navigation rail with a slim 48px utility bar (`1040×680` default window, auto-collapsing to an icon rail on narrow viewports), elevated collaboration pending counts and local MCP health onto **Overview**, and polished the end-to-end Muse ↔ Claude Code / Codex / Antigravity / Cursor workflow with isolated Git worktrees, DAG dependency inheritance, quota handoff, and reverse handoffs.
+  - Rebuilt `App.tsx`, `index.css`, `pages/overview.tsx`, `pages/tasks.tsx`, and `components/tasks/*` with edge-to-edge split panes, narrow-screen list/detail switching, a responsive slide-over canvas inspector without disabled placeholder buttons, and a persistent footer **Connect Agent** entry with live connection telemetry plus a non-occluding setup card.
+  - Added live local MCP client telemetry (`mcp_last_client`, `mcp_last_seen_at`, `mcp_last_auth_error_at`) in `core/mcp_server.rs`, enforced per-token `scopes.agent_tasks` gating in `core/access_runtime.rs` and `core/agent_tasks/runtime.rs`, stripped Windows `\\?\` verbatim prefixes from displayed paths, routed `AGENT_TASK_NOTIFICATION_ID` OS notification clicks directly to the target task, and surfaced terminal failure/timeout reasons, clickable upstream dependencies, quick-reply clarification options, one-click pickup prompts, merge guidance, and localized Git merge diagnostics.
+- **Independent cross-device remote approval for collaboration tasks**: Enabled `/approval` remote approval independently of remote command execution so users who keep remote shell commands off can still approve Muse collaboration tasks and reverse handoffs from a phone or another browser.
+
 ## [v0.6.6] - 2026-12-15
 
 ### Added

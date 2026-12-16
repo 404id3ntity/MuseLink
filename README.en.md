@@ -5,7 +5,7 @@
 <h1 align="center">MuseLink — Remote &amp; Multi-Device Connector for Muse</h1>
 
 <p align="center">
-  MuseLink connects Muse safely to your own Windows, Linux, and macOS computers so it can read and write files and run controlled commands strictly within the scope you authorize. It connects through Muse's official custom connector and never stores your Muse account, password, or login session, nor does it simulate logins or call unofficial APIs. It supports multiple devices, per-Muse tokens, Tailnet-only Serve or encrypted public HTTPS tunnels, native write-restricted command sandboxes, and out-of-band cross-device remote approval with an independent PIN.
+  MuseLink is a security-first collaboration workbench connecting Muse with your local coding Agents (Claude Code, Codex, Antigravity, Cursor, and more) across Windows, Linux, and macOS. It uses Muse's official custom connector and a loopback-only local MCP bridge without ever storing your Muse account, password, or login session. Features include isolated Git worktrees with objective diff review, per-Muse scoped tokens, Tailnet-only Serve or encrypted HTTPS tunnels, native write-restricted command sandboxes, and out-of-band cross-device remote approval with an independent PIN.
 </p>
 
 <p align="center">
