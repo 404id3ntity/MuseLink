@@ -4,24 +4,25 @@
 :root, .dark {
   color-scheme: dark;
   --background: #000000;
+  --surface-rail: #0a0a0a;
   --foreground: #fafafa;
-  --card: #181818;
+  --card: #0f0f10;
   --card-foreground: #fafafa;
-  --popover: #181818;
+  --popover: #141416;
   --popover-foreground: #fafafa;
   --primary: #ededed;
   --primary-foreground: #101010;
-  --secondary: #272727;
+  --secondary: #1d1d20;
   --secondary-foreground: #fafafa;
-  --muted: #222222;
-  --muted-foreground: #a3a3a3;
-  --accent: #313131;
+  --muted: #18181b;
+  --muted-foreground: #a1a1aa;
+  --accent: #26262a;
   --accent-foreground: #fafafa;
   --destructive: #ededed;
   --destructive-foreground: #101010;
-  --border: #343434;
-  --input: #404040;
-  --ring: #a3a3a3;
+  --border: #26262a;
+  --input: #34343a;
+  --ring: #a1a1aa;
   --status-success: #4ade80;
   --status-warning: #facc15;
   --status-error: #f87171;
@@ -50,6 +51,7 @@
 }
 @theme inline {
   --color-background: var(--background);
+  --color-surface-rail: var(--surface-rail);
   --color-foreground: var(--foreground);
   --color-card: var(--card);
   --color-card-foreground: var(--card-foreground);
@@ -106,6 +108,8 @@
   * { @apply border-border; }
   html, body, #root { height: 100%; overflow: hidden; overscroll-behavior: none; }
   body { @apply bg-background text-foreground text-sm; margin: 0; font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif; }
+  /* 统一全仓 Lucide 图标线宽，对齐 Vercel Geist 细线精致感 */
+  svg.lucide { stroke-width: 1.6; }
   /* Without a CJK fallback per locale, Windows renders ja/ko text with Microsoft YaHei's Chinese glyph shapes. */
   :lang(ja) body { font-family: "Segoe UI", "Yu Gothic UI", "Meiryo", "Hiragino Kaku Gothic ProN", "Noto Sans JP", system-ui, sans-serif; }
   :lang(ko) body { font-family: "Segoe UI", "Malgun Gothic", "Apple SD Gothic Neo", "Noto Sans KR", system-ui, sans-serif; }
@@ -147,11 +151,9 @@ html:hover::-webkit-scrollbar-thumb:hover, html:hover *::-webkit-scrollbar-thumb
   overscroll-behavior: contain;
 }
 .app-shell { --app-gutter: 24px; width: 100%; max-width: 1120px; margin-inline: auto; padding-inline: var(--app-gutter); }
-.app-header { padding-top: var(--app-gutter); padding-bottom: 16px; }
-.app-navigation { padding-bottom: 16px; }
 .app-scroll > [data-slot="scroll-area-viewport"] { scroll-padding-block-end: var(--setup-guide-space, 0px); overscroll-behavior: contain; }
-.app-page { padding-block: 8px calc(var(--app-gutter) + var(--setup-guide-space, 0px)); }
-.page-stack { display: flex; flex-direction: column; gap: 24px; }
+.app-page { padding-block: 24px calc(var(--app-gutter) + var(--setup-guide-space, 0px)); }
+.page-stack { display: flex; flex-direction: column; gap: 20px; }
 .detail-grid { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); row-gap: 20px; column-gap: 24px; }
 .detail-grid > div { display: flex; min-width: 0; flex-direction: column; gap: 6px; }
 .detail-grid dt { font-size: var(--text-caption); line-height: 1.6; }

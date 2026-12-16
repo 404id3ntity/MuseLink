@@ -74,31 +74,153 @@ export function resolveAgentBrand(
 }
 
 function AntigravityMark({ className }: { className: string }) {
-  const uid = useId();
+  const uid = useId().replace(/:/g, "");
   return (
-    <svg viewBox="0 0 24 24" aria-hidden="true" className={className}>
+    <svg viewBox="0 0 48 48" fill="none" aria-hidden="true" className={className}>
+      <g clipPath={`url(#${uid}-clip)`}>
+        <mask
+          id={`${uid}-m`}
+          style={{ maskType: "luminance" }}
+          maskUnits="userSpaceOnUse"
+          x="4"
+          y="5"
+          width="40"
+          height="38"
+        >
+          <path
+            d="M40.2517 41.6783C42.485 43.3533 45.835 42.2367 42.765 39.165C33.55 30.2333 35.5067 5.66667 24.0617 5.66667C12.6167 5.66667 14.57 30.2333 5.35834 39.1667C2.00834 42.515 5.63667 43.3517 7.87 41.6767C16.5233 35.815 15.965 25.4867 24.0617 25.4867C32.1567 25.4867 31.5983 35.815 40.2517 41.6783Z"
+            fill="white"
+          />
+        </mask>
+        <g mask={`url(#${uid}-m)`}>
+          <g filter={`url(#${uid}-f0)`}>
+            <path
+              d="M2.30339 -2.65334C1.62339 3.33166 6.78005 8.82999 13.8201 9.62999C20.8617 10.43 27.1201 6.22499 27.7984 0.241659C28.4784 -5.74167 23.3217 -11.2417 16.2817 -12.0417C9.24005 -12.84 2.98172 -8.63667 2.30339 -2.65334Z"
+              fill="#FFE432"
+            />
+          </g>
+          <g filter={`url(#${uid}-f1)`}>
+            <path
+              d="M29.4484 16.9117C31.2117 24.5067 38.9334 29.2017 46.695 27.4C54.4567 25.5967 59.32 17.9783 57.555 10.3833C55.7917 2.79 48.07 -1.90667 40.3084 -0.103333C32.5467 1.7 27.6834 9.31833 29.4484 16.9133V16.9117Z"
+              fill="#FC413D"
+            />
+          </g>
+          <g filter={`url(#${uid}-f2)`}>
+            <path
+              d="M-16.7383 22.0067C-14.5083 29.845 -4.47164 33.8567 5.68336 30.97C15.8367 28.0817 22.2617 19.3867 20.0334 11.55C17.8034 3.71166 7.7667 -0.300007 -2.38831 2.58666C-12.5416 5.47333 -18.9666 14.1667 -16.7383 22.0067Z"
+              fill="#00B95C"
+            />
+          </g>
+          <g filter={`url(#${uid}-f3)`}>
+            <path
+              d="M-16.7383 22.0067C-14.5083 29.845 -4.47164 33.8567 5.68336 30.97C15.8367 28.0817 22.2617 19.3867 20.0334 11.55C17.8034 3.71166 7.7667 -0.300007 -2.38831 2.58666C-12.5416 5.47333 -18.9666 14.1667 -16.7383 22.0067Z"
+              fill="#00B95C"
+            />
+          </g>
+          <g filter={`url(#${uid}-f4)`}>
+            <path
+              d="M-8.67998 28.505C-3.09331 34.2117 6.53002 33.8517 12.8134 27.7C19.0967 21.55 19.66 11.935 14.0734 6.22833C8.48335 0.521667 -1.13831 0.881668 -7.42165 7.03333C-13.705 13.1833 -14.2683 22.7967 -8.67998 28.505Z"
+              fill="#00B95C"
+            />
+          </g>
+          <g filter={`url(#${uid}-f5)`}>
+            <path
+              d="M20.5533 50.0284C22.2867 57.4984 29.5267 62.2 36.72 60.5284C43.9133 58.8584 48.3383 51.4483 46.6033 43.9783C44.87 36.5067 37.63 31.805 30.4367 33.4767C23.2433 35.1467 18.8183 42.5567 20.5533 50.0267V50.0284Z"
+              fill="#3186FF"
+            />
+          </g>
+          <g filter={`url(#${uid}-f6)`}>
+            <path
+              d="M8.28668 -9.64167C4.65334 -1.54833 8.63001 8.12 17.1667 11.9517C25.7033 15.785 35.57 12.33 39.2033 4.235C42.8367 -3.85667 38.8617 -13.525 30.325 -17.3567C21.7883 -21.19 11.9217 -17.735 8.28834 -9.64L8.28668 -9.64167Z"
+              fill="#FBBC04"
+            />
+          </g>
+          <g filter={`url(#${uid}-f7)`}>
+            <path
+              d="M-1.44495 68.4767C-10.24 65.0233 4.79171 36.615 8.52838 27.0933C12.2667 17.5733 22.4284 12.6533 31.2217 16.1067C40.0184 19.5583 50.4434 38.5767 46.705 48.0983C42.9684 57.62 7.35005 71.9283 -1.44495 68.4767Z"
+              fill="#3186FF"
+            />
+          </g>
+          <g filter={`url(#${uid}-f8)`}>
+            <path
+              d="M51.85 33.1183C49.495 35.8667 43.35 34.465 38.1233 29.9883C32.8983 25.51 30.5717 19.6533 32.9267 16.905C35.28 14.1567 41.4267 15.5583 46.6517 20.035C51.8767 24.5117 54.205 30.3683 51.85 33.1183Z"
+              fill="#749BFF"
+            />
+          </g>
+          <g filter={`url(#${uid}-f9)`}>
+            <path
+              d="M34.2717 19.1283C43.955 25.6783 55.1083 26.1117 59.1817 20.09C63.2533 14.07 58.7033 3.87833 49.0183 -2.67333C39.335 -9.225 28.1817 -9.65667 24.1083 -3.635C20.0367 2.385 24.5867 12.5767 34.2717 19.1283Z"
+              fill="#FC413D"
+            />
+          </g>
+          <g filter={`url(#${uid}-f10)`}>
+            <path
+              d="M2.47504 8.47334C0.0750381 14.2617 0.858371 20.085 4.22504 21.48C7.5917 22.875 12.265 19.3133 14.665 13.5267C17.065 7.73833 16.2817 1.915 12.915 0.520001C9.54837 -0.874999 4.87504 2.68667 2.47504 8.47334Z"
+              fill="#FFEE48"
+            />
+          </g>
+        </g>
+      </g>
       <defs>
-        <linearGradient id={`${uid}-a`} x1="12" y1="1" x2="12" y2="23" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#FBBC04" />
-          <stop offset="40%" stopColor="#EA4335" />
-          <stop offset="72%" stopColor="#34A853" />
-          <stop offset="100%" stopColor="#4285F4" />
-        </linearGradient>
-        <linearGradient id={`${uid}-b`} x1="2" y1="22" x2="22" y2="2" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#3186FF" />
-          <stop offset="50%" stopColor="#00B95C" stopOpacity="0.65" />
-          <stop offset="100%" stopColor="#FC413D" stopOpacity="0.7" />
-        </linearGradient>
+        <filter id={`${uid}-f0`} x="-2.22484" y="-16.6069" width="34.5514" height="30.8026" filterUnits="userSpaceOnUse" colorInterpolationFilters="sRGB">
+          <feFlood floodOpacity="0" result="BackgroundImageFix" />
+          <feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape" />
+          <feGaussianBlur stdDeviation="2.234" />
+        </filter>
+        <filter id={`${uid}-f1`} x="7.48655" y="-22.0888" width="72.0303" height="71.4737" filterUnits="userSpaceOnUse" colorInterpolationFilters="sRGB">
+          <feFlood floodOpacity="0" result="BackgroundImageFix" />
+          <feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape" />
+          <feGaussianBlur stdDeviation="10.8" />
+        </filter>
+        <filter id={`${uid}-f2`} x="-35.5438" y="-16.7136" width="74.3827" height="66.9839" filterUnits="userSpaceOnUse" colorInterpolationFilters="sRGB">
+          <feFlood floodOpacity="0" result="BackgroundImageFix" />
+          <feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape" />
+          <feGaussianBlur stdDeviation="9.182" />
+        </filter>
+        <filter id={`${uid}-f3`} x="-35.5438" y="-16.7136" width="74.3827" height="66.9839" filterUnits="userSpaceOnUse" colorInterpolationFilters="sRGB">
+          <feFlood floodOpacity="0" result="BackgroundImageFix" />
+          <feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape" />
+          <feGaussianBlur stdDeviation="9.182" />
+        </filter>
+        <filter id={`${uid}-f4`} x="-30.8929" y="-16.1908" width="67.1777" height="67.1149" filterUnits="userSpaceOnUse" colorInterpolationFilters="sRGB">
+          <feFlood floodOpacity="0" result="BackgroundImageFix" />
+          <feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape" />
+          <feGaussianBlur stdDeviation="9.182" />
+        </filter>
+        <filter id={`${uid}-f5`} x="2.72476" y="15.6872" width="61.7072" height="62.6306" filterUnits="userSpaceOnUse" colorInterpolationFilters="sRGB">
+          <feFlood floodOpacity="0" result="BackgroundImageFix" />
+          <feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape" />
+          <feGaussianBlur stdDeviation="8.726" />
+        </filter>
+        <filter id={`${uid}-f6`} x="-8.87514" y="-34.7368" width="65.2406" height="64.0686" filterUnits="userSpaceOnUse" colorInterpolationFilters="sRGB">
+          <feFlood floodOpacity="0" result="BackgroundImageFix" />
+          <feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape" />
+          <feGaussianBlur stdDeviation="7.908" />
+        </filter>
+        <filter id={`${uid}-f7`} x="-18.288" y="0.878869" width="79.8981" height="82.2478" filterUnits="userSpaceOnUse" colorInterpolationFilters="sRGB">
+          <feFlood floodOpacity="0" result="BackgroundImageFix" />
+          <feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape" />
+          <feGaussianBlur stdDeviation="7.062" />
+        </filter>
+        <filter id={`${uid}-f8`} x="19.3716" y="2.86217" width="46.0332" height="44.299" filterUnits="userSpaceOnUse" colorInterpolationFilters="sRGB">
+          <feFlood floodOpacity="0" result="BackgroundImageFix" />
+          <feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape" />
+          <feGaussianBlur stdDeviation="6.318" />
+        </filter>
+        <filter id={`${uid}-f9`} x="11.9406" y="-18.5596" width="59.4088" height="53.5737" filterUnits="userSpaceOnUse" colorInterpolationFilters="sRGB">
+          <feFlood floodOpacity="0" result="BackgroundImageFix" />
+          <feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape" />
+          <feGaussianBlur stdDeviation="5.338" />
+        </filter>
+        <filter id={`${uid}-f10`} x="-12.128" y="-12.9945" width="41.3961" height="47.9891" filterUnits="userSpaceOnUse" colorInterpolationFilters="sRGB">
+          <feFlood floodOpacity="0" result="BackgroundImageFix" />
+          <feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape" />
+          <feGaussianBlur stdDeviation="6.606" />
+        </filter>
+        <clipPath id={`${uid}-clip`}>
+          <rect width="40" height="40" fill="white" transform="translate(4 4)" />
+        </clipPath>
       </defs>
-      <path
-        d="M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z"
-        fill={`url(#${uid}-a)`}
-      />
-      <path
-        d="M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z"
-        fill={`url(#${uid}-b)`}
-        opacity="0.55"
-      />
     </svg>
   );
 }
@@ -248,29 +370,54 @@ export function AgentBrandLogo({
   }
 }
 
-/** 底部「连接 Agent」胶囊按钮：含 OpenAI / Claude / Antigravity 迷你图标 */
+/** 底部「连接 Agent」胶囊按钮：保留倾斜叠放的 OpenAI / Claude / Antigravity 品牌微卡片，并支持当前页选中态 */
 export function ConnectAgentButton({
   onClick,
+  active,
+  statusTone,
   className,
 }: {
   onClick: () => void;
+  active?: boolean;
+  statusTone?: "connected" | "warning" | "idle" | "off";
   className?: string;
 }) {
   const { t } = useLanguage();
+  const dotClass =
+    statusTone === "connected"
+      ? "bg-status-success"
+      : statusTone === "warning"
+        ? "bg-status-warning"
+        : statusTone === "off"
+          ? "bg-muted-foreground/45"
+          : "bg-muted-foreground/75";
   return (
     <button
       type="button"
+      aria-current={active ? "page" : undefined}
       onClick={onClick}
       className={cn(
-        "inline-flex h-9 w-full cursor-pointer items-center justify-center gap-2 rounded-full border border-border/80 bg-muted/35 px-3.5 text-xs font-medium text-foreground transition-colors hover:border-foreground/25 hover:bg-muted/65 focus-visible:outline focus-visible:outline-ring",
+        "inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-full border px-3.5 py-2 text-[13px] leading-snug font-medium text-foreground transition-colors focus-visible:outline focus-visible:outline-ring",
+        active
+          ? "border-foreground/35 bg-muted"
+          : "border-border bg-card/70 hover:border-foreground/30 hover:bg-muted/65",
         className,
       )}
     >
-      <span>{t("连接 Agent")}</span>
-      <span className="inline-flex items-center gap-1.5" aria-hidden="true">
-        <AgentBrandLogo brand="openai" className="size-3.5 text-foreground/90" />
-        <AgentBrandLogo brand="claude" className="size-3.5" />
-        <AgentBrandLogo brand="antigravity" className="size-3.5" />
+      {statusTone ? (
+        <span className={cn("size-1.5 shrink-0 rounded-full", dotClass)} aria-hidden="true" />
+      ) : null}
+      <span className="truncate whitespace-nowrap">{t("连接 Agent")}</span>
+      <span className="relative h-5 w-[56px] shrink-0" aria-hidden="true">
+        <span className="absolute top-[1px] left-0 flex size-[18px] -rotate-6 items-center justify-center rounded-[4px] border-[0.5px] border-border bg-segmented-bg">
+          <AgentBrandLogo brand="openai" className="size-3.5 text-foreground/95" />
+        </span>
+        <span className="absolute top-[1px] left-[18px] flex size-[18px] rotate-6 items-center justify-center rounded-[4px] border-[0.5px] border-border bg-segmented-bg">
+          <AgentBrandLogo brand="claude" className="size-3.5" />
+        </span>
+        <span className="absolute top-[1px] left-[36px] flex size-[18px] -rotate-6 items-center justify-center rounded-[4px] border-[0.5px] border-border bg-segmented-bg">
+          <AgentBrandLogo brand="antigravity" className="size-3.5" />
+        </span>
       </span>
     </button>
   );

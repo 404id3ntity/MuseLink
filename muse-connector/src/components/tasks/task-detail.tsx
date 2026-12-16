@@ -1,14 +1,20 @@
+import { useState } from "react";
 import {
   AlertTriangle,
   Archive,
   ArchiveRestore,
+  ArrowLeft,
+  Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Copy,
   FileText,
-  FolderGit2,
   GitBranch,
   GitMerge,
   LayoutGrid,
-  MessageSquare,
+  MoreHorizontal,
+  Pencil,
   RefreshCw,
   RotateCcw,
   Send,
@@ -18,19 +24,27 @@ import {
   X,
   XCircle,
 } from "lucide-react";
+import { toast } from "sonner";
 import { useLanguage } from "@/lib/i18n";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
-import { ConnectAgentButton } from "@/components/tasks/brand-logos";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { AgentBrandLogo, MuseLogo } from "@/components/tasks/brand-logos";
 import { DiffViewer } from "@/components/tasks/diff-viewer";
 import { HandoffSection } from "@/components/tasks/handoff-section";
 import { MarkdownView } from "@/components/tasks/markdown-view";
 import {
+  buildAgentPickupPrompt,
+  buildTroubleshootPrompt,
   canRequeueTask,
   formatEndpointLabel,
+  formatEventActor,
+  formatEventKind,
+  hasPendingWorktreeMerge,
   isArchivable,
   isReverseHandoff,
   isTerminal,
@@ -42,8 +56,10 @@ import { cn } from "@/lib/utils";
 
 export function TaskDetail({
   task,
+  allTasks = [],
   mode = "list",
   spaceLabel,
+  spaceDescription,
   platform,
   busy = false,
   refreshing = false,
@@ -62,15 +78,20 @@ export function TaskDetail({
   onOpenHandoffFolder,
   onMergeWorktree,
   onDiscardWorktree,
+  onSelectDependencyTask,
+  onEditSpaceContext,
   onSwitchToCanvas,
   onRefresh,
   onOpenMcpModal,
+  onBackToList,
   onClose,
   className,
 }: {
   task: TaskDetailView | null;
+  allTasks?: TaskDetailView[];
   mode?: "list" | "canvas";
   spaceLabel?: string;
+  spaceDescription?: string | null;
   platform?: string | null;
   busy?: boolean;
   refreshing?: boolean;
@@ -93,32 +114,96 @@ export function TaskDetail({
   onOpenHandoffFolder: (taskId: string) => void;
   onMergeWorktree: (task: TaskDetailView) => void;
   onDiscardWorktree: (task: TaskDetailView) => void;
+  onSelectDependencyTask?: (taskId: string, spaceId: string) => void;
+  onEditSpaceContext?: () => void;
   onSwitchToCanvas?: () => void;
   onRefresh?: () => void;
   onOpenMcpModal?: () => void;
+  onBackToList?: () => void;
   onClose?: () => void;
   className?: string;
 }) {
-  const { t } = useLanguage();
+  const { language, t, diagnostic } = useLanguage();
   const trash = trashCopy(t, platform);
+  const [pickupCopied, setPickupCopied] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [troubleshootOpen, setTroubleshootOpen] = useState(false);
+  const [troubleshootCopied, setTroubleshootCopied] = useState(false);
 
   if (!task) {
     return (
-      <Card className={cn("flex min-h-[520px] flex-col", className)}>
-        <CardContent className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
-          <FileText className="size-7 text-muted-foreground/45" />
-          <span className="text-sm font-medium text-foreground">{t("任务详情")}</span>
-          <p className="max-w-sm text-caption leading-relaxed text-muted-foreground">
-            {t("从左侧列表选择一条任务，查看目标、修改方案、交接文件与实际代码改动。也可给任务空间添加上下文说明。")}
-          </p>
+      <div
+        className={cn(
+          "flex h-full min-h-0 flex-col overflow-hidden bg-background",
+          className,
+        )}
+      >
+        {spaceLabel || onSwitchToCanvas || onRefresh ? (
+          <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border bg-surface-rail/45 px-4">
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="truncate text-xs font-medium text-foreground">
+                {spaceLabel ?? ""}
+              </span>
+              {onEditSpaceContext ? (
+                <button
+                  type="button"
+                  onClick={onEditSpaceContext}
+                  className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                >
+                  <Pencil className="size-3" />
+                  {spaceDescription ? t("空间说明") : t("添加空间说明")}
+                </button>
+              ) : null}
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              {onSwitchToCanvas ? (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="h-7 gap-1.5 rounded-md px-2 text-xs font-normal text-foreground hover:bg-muted/60"
+                  onClick={onSwitchToCanvas}
+                >
+                  <LayoutGrid className="size-3.5 shrink-0" />
+                  {t("画布视图")}
+                </Button>
+              ) : null}
+              {onRefresh ? (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="h-7 gap-1.5 rounded-md px-2 text-xs font-normal text-foreground hover:bg-muted/60"
+                  disabled={refreshing}
+                  onClick={onRefresh}
+                >
+                  <RefreshCw className={cn("size-3.5 shrink-0", refreshing && "animate-spin")} />
+                  {t("刷新")}
+                </Button>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
+
+        <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
+          <div className="flex flex-col items-center gap-2">
+            <FileText className="size-5 text-muted-foreground" />
+            <span className="text-sm font-medium text-foreground">{t("任务详情")}</span>
+            <p className="max-w-[360px] text-[13px] leading-[20px] text-muted-foreground">
+              {t("从左侧列表选择一条任务，查看目标、修改方案、交接文件与实际代码改动。也可给任务空间添加上下文说明。")}
+            </p>
+          </div>
           {onOpenMcpModal ? (
-            <Button size="sm" variant="outline" className="mt-1" onClick={onOpenMcpModal}>
-              <Settings2 data-icon="inline-start" />
+            <Button
+              size="sm"
+              variant="secondary"
+              className="rounded-md border border-border px-3 py-2 text-xs font-medium text-foreground"
+              onClick={onOpenMcpModal}
+            >
+              <Settings2 data-icon="inline-start" className="size-3.5" />
               {t("配置 Agent 协作")}
             </Button>
           ) : null}
-        </CardContent>
-      </Card>
+        </div>
+      </div>
     );
   }
 
@@ -135,6 +220,103 @@ export function TaskDetail({
   const canPostMessage = !isTerminal(task.status) && task.status !== "awaiting_approval";
   const messages = task.messages ?? [];
   const approvalAcceptLabel = reverse ? t("同意发送") : t("同意接收");
+  const pendingMerge = hasPendingWorktreeMerge(task);
+  const isDangerTerminal =
+    task.status === "failed" || task.status === "timed_out" || task.status === "denied";
+  const isMutedTerminal = task.status === "cancelled" || task.status === "expired";
+
+  const taskById = new Map(allTasks.map((item) => [item.task_id, item]));
+  const upstreamDeps = (task.spec.depends_on ?? []).map((id) => ({
+    id,
+    record: taskById.get(id) ?? null,
+  }));
+  const inheritedTask = task.inherited_from_task_id
+    ? taskById.get(task.inherited_from_task_id) ?? null
+    : null;
+
+  const copyPickupPrompt = async () => {
+    try {
+      const prompt = buildAgentPickupPrompt(language, task, spaceLabel || t("默认空间"));
+      await navigator.clipboard.writeText(prompt);
+      setPickupCopied(true);
+      toast.success(t("任务指令已复制，可直接粘贴给本机 Agent"));
+      window.setTimeout(() => setPickupCopied(false), 2200);
+    } catch {
+      toast.error(t("复制失败，请手动选中复制。"));
+    }
+  };
+
+  const agentTroubleshootTarget = task.worker ? workerLabel : t("本机 Agent");
+  const copyTroubleshootPrompt = async (target: "muse" | "agent", reasonText: string) => {
+    setTroubleshootOpen(false);
+    try {
+      const prompt = buildTroubleshootPrompt(
+        language,
+        task,
+        spaceLabel || t("默认空间"),
+        target,
+        meta.label,
+        reasonText,
+      );
+      await navigator.clipboard.writeText(prompt);
+      setTroubleshootCopied(true);
+      toast.success(
+        target === "muse"
+          ? t("排障信息已复制，可直接粘贴给 {0}", museLabel)
+          : t("排障信息已复制，可直接粘贴给 {0}", agentTroubleshootTarget),
+      );
+      window.setTimeout(() => setTroubleshootCopied(false), 2200);
+    } catch {
+      toast.error(t("复制失败，请手动选中复制。"));
+    }
+  };
+
+  const renderTroubleshootMenu = (reasonText: string) => (
+    <Popover open={troubleshootOpen} onOpenChange={setTroubleshootOpen}>
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-status-error/35 bg-background/55 px-2 text-[11px] font-medium text-status-error transition-colors hover:bg-status-error/15 focus-visible:outline focus-visible:outline-ring"
+        >
+          {troubleshootCopied ? (
+            <Check className="size-3 shrink-0 text-status-success" />
+          ) : (
+            <Copy className="size-3 shrink-0" />
+          )}
+          <span>{troubleshootCopied ? t("已复制") : t("复制排障")}</span>
+          <ChevronDown className="size-3 shrink-0 opacity-75" />
+        </button>
+      </PopoverTrigger>
+      <PopoverContent
+        align="end"
+        sideOffset={6}
+        className="w-[228px] rounded-lg border-border bg-popover p-1.5"
+      >
+        <div className="flex flex-col gap-0.5 text-xs">
+          <button
+            type="button"
+            onClick={() => void copyTroubleshootPrompt("muse", reasonText)}
+            className="flex w-full cursor-pointer items-center gap-2 rounded-[5px] px-2 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
+          >
+            <MuseLogo className="size-3.5 shrink-0" />
+            <span className="truncate">{t("复制给 {0} 排障", museLabel)}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => void copyTroubleshootPrompt("agent", reasonText)}
+            className="flex w-full cursor-pointer items-center gap-2 rounded-[5px] px-2 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
+          >
+            <AgentBrandLogo
+              workerKind={task.worker?.worker_kind}
+              workerName={task.worker?.worker_name}
+              className="size-3.5 shrink-0 text-foreground/90"
+            />
+            <span className="truncate">{t("复制给 {0} 排障", agentTroubleshootTarget)}</span>
+          </button>
+        </div>
+      </PopoverContent>
+    </Popover>
+  );
 
   const formatAnswerPrefix = (answeredBy?: string | null) => {
     if (!answeredBy) return t("回复：");
@@ -151,14 +333,26 @@ export function TaskDetail({
     return t("{0} 回复：", answeredBy);
   };
 
+  // 精简副标题：仅展示方向与项目根目录名，超长物理路径收进悬浮提示与底部折叠技术详情
+  const shortProject = task.spec.root
+    ? task.spec.cwd && task.spec.cwd !== "."
+      ? `${task.spec.root}/${task.spec.cwd}`
+      : task.spec.root
+    : "";
   const subtitleText = reverse
     ? `${workerLabel} → ${museLabel}`
-    : task.effective_cwd
-      ? `${museLabel} → ${workerLabel} · ${task.effective_cwd}`
+    : shortProject
+      ? `${museLabel} → ${workerLabel} · ${shortProject}`
       : `${museLabel} → ${workerLabel}`;
-  const subtitleTitle = task.worker
-    ? `${task.task_id} · ${t("执行者名称由本机 MCP 客户端自报，未做身份验签；代码改动以 MuseLink 独立采集的 Git 差集为准。")}`
-    : task.task_id;
+  const subtitleTitle = [
+    task.task_id,
+    task.effective_cwd || task.source_cwd,
+    task.worker
+      ? t("执行者名称由本机 MCP 客户端自报，未做身份验签；代码改动以 MuseLink 独立采集的 Git 差集为准。")
+      : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
 
   const formatMessageSender = (role: string, label: string) => {
     if (role === "user") return t("你");
@@ -166,63 +360,585 @@ export function TaskDetail({
     return label;
   };
 
-  const bodyContent = (
-    <div className="flex flex-col gap-4 text-sm">
-      {/* 1. 状态与异常提醒横幅 */}
-      {task.status === "escalated_to_user" ? (
-        <div className="flex flex-col gap-1.5 rounded-lg border border-status-error/45 bg-status-error/10 p-3 text-xs text-status-error">
-          <span className="inline-flex items-center gap-1.5 font-medium">
-            <AlertTriangle className="size-4 shrink-0" />
-            {t("此任务已暂停自动返工，需要你人工介入确认")}
-          </span>
-          <span className="text-foreground/85">
-            {task.terminal_reason
-              ? task.terminal_reason
-              : t("任务已达到最大返工轮次上限。你可以检查下方的代码差异与交接文件，决定合并副本、放弃副本，或归档后重新派发。")}
-          </span>
+  // 焦点优先级：决定首屏先放哪块、哪些历史背景默认折叠
+  const isResultFocus =
+    Boolean(task.latest_result) &&
+    (task.status === "awaiting_review" ||
+      task.status === "completed" ||
+      task.status === "escalated_to_user");
+  const isPlanFocus = Boolean(task.plan) && task.status === "awaiting_plan_review";
+  const isClarificationFocus = task.clarifications.length > 0 && task.status === "needs_input";
+  const isSpecFocus = task.status === "awaiting_approval";
+  const criteriaCount =
+    task.spec.acceptance_criteria.length + task.spec.out_of_scope.length;
+
+  // --- 可复用区块片段 ---
+  const resultSection = task.latest_result ? (
+    <div className="flex flex-col gap-2.5 rounded-lg border border-border bg-card/50 p-3">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-xs font-medium text-foreground">
+          {t("实际代码改动与检查结果")}
+        </span>
+        <span className="font-mono text-[11px] text-muted-foreground">
+          R{task.latest_result.revision}
+        </span>
+      </div>
+
+      {task.latest_result.git_evidence.drift_warnings.length > 0 ? (
+        <div className="flex flex-col gap-1 rounded-md border border-status-error/45 bg-status-error/10 p-2.5 text-xs text-status-error">
+          <span className="font-medium">{t("检测到超出约定范围或敏感路径改动")}</span>
+          {task.latest_result.git_evidence.drift_warnings.map((w, i) => (
+            <span key={i}>{w}</span>
+          ))}
         </div>
       ) : null}
 
-      {task.status === "blocked_by_dependency" ? (
-        <div className="flex flex-col gap-2 rounded-lg border border-status-warning/45 bg-banner-sandbox-bg/30 p-3 text-xs">
-          <span className="inline-flex items-center gap-1.5 font-medium text-status-warning">
-            <AlertTriangle className="size-4 shrink-0" />
-            {t("前置依赖异常，此任务已自动暂停")}
+      {task.latest_result.git_evidence.git_available ? (
+        <div className="flex flex-col gap-2 text-xs">
+          <span className="font-mono text-[11px] text-muted-foreground">
+            {task.latest_result.git_evidence.branch ?? "HEAD"} ·{" "}
+            {task.latest_result.git_evidence.base_commit ?? "?"} →{" "}
+            {task.latest_result.git_evidence.head_commit ?? "?"}
           </span>
-          {task.terminal_reason ? (
-            <span className="text-foreground/85">{task.terminal_reason}</span>
+          <DiffViewer
+            taskId={task.task_id}
+            revision={task.latest_result.revision}
+            changedFiles={task.latest_result.git_evidence.task_changed_files}
+            sensitivePaths={task.latest_result.git_evidence.sensitive_paths_touched}
+            outOfScopePaths={task.latest_result.git_evidence.out_of_scope_paths_touched}
+            diffStat={task.latest_result.git_evidence.diff_stat}
+            worktreeCleaned={task.worktree_cleaned}
+          />
+        </div>
+      ) : !reverse ? (
+        <span className="text-caption text-muted-foreground">
+          {t("目标目录非 Git 仓库，跳过 Git 变更比对。")}
+        </span>
+      ) : null}
+
+      {task.latest_result.verification_runs.length > 0 ? (
+        <div className="flex flex-col gap-1">
+          <span className="text-caption font-medium text-muted-foreground">
+            {t("验证命令结果")}
+          </span>
+          {task.latest_result.verification_runs.map((run, idx) => (
+            <div
+              key={idx}
+              className="flex items-center justify-between gap-2 rounded bg-muted/40 px-2 py-1 text-xs"
+            >
+              <code className="truncate font-mono">{run.command}</code>
+              <Badge variant={run.exit_code === 0 ? "secondary" : "danger"}>
+                exit {run.exit_code}
+              </Badge>
+            </div>
+          ))}
+        </div>
+      ) : null}
+
+      <div className="rounded bg-muted/30 p-2.5">
+        <MarkdownView content={task.latest_result.summary} />
+      </div>
+    </div>
+  ) : null;
+
+  const planSection = task.plan ? (
+    isPlanFocus ? (
+      <div className="flex flex-col gap-2 rounded-lg border border-status-warning/40 bg-card/60 p-3">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs font-medium text-foreground">{t("修改方案确认")}</span>
+          <Badge variant="warning">{t("待确认")}</Badge>
+        </div>
+        <MarkdownView content={task.plan.summary} />
+        {task.plan.files_to_touch.length > 0 ? (
+          <div className="flex flex-wrap gap-1">
+            {task.plan.files_to_touch.map((f) => (
+              <code key={f} className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">
+                {f}
+              </code>
+            ))}
+          </div>
+        ) : null}
+      </div>
+    ) : (
+      <details className="group rounded-lg border border-border/80 bg-card/40 px-3 py-2">
+        <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-xs font-medium text-muted-foreground select-none hover:text-foreground">
+          <span className="inline-flex items-center gap-1.5">
+            <ChevronRight className="size-3.5 transition-transform group-open:rotate-90" />
+            {t("修改方案")}
+          </span>
+          {task.plan.approved === true ? (
+            <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
+              {t("已批准")}
+            </Badge>
+          ) : task.plan.approved === false ? (
+            <Badge variant="danger" className="px-1.5 py-0 text-[10px]">
+              {t("已打回")}
+            </Badge>
           ) : null}
-          <div>
-            <Button size="sm" variant="warning" disabled={busy} onClick={() => onUnblock(task)}>
-              <Unlock data-icon="inline-start" />
-              {t("解除熔断")}
+        </summary>
+        <div className="mt-2 flex flex-col gap-2 border-t border-border/60 pt-2">
+          <MarkdownView content={task.plan.summary} className="text-xs" />
+          {task.plan.files_to_touch.length > 0 ? (
+            <div className="flex flex-wrap gap-1">
+              {task.plan.files_to_touch.map((f) => (
+                <code key={f} className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">
+                  {f}
+                </code>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      </details>
+    )
+  ) : null;
+
+  const clarificationsSection =
+    task.clarifications.length > 0 ? (
+      isClarificationFocus ? (
+        <div className="flex flex-col gap-2 rounded-lg border border-status-warning/40 bg-card/60 p-3">
+          <span className="text-xs font-medium text-foreground">
+            {t("{0} 需要你确认", workerLabel)}
+          </span>
+          {task.clarifications.map((q) => (
+            <div key={q.id} className="flex flex-col gap-1.5 rounded bg-muted/40 p-2.5 text-xs">
+              <span className="font-medium text-foreground">
+                {t("{0} 提问：", workerLabel)}
+                {q.question}
+              </span>
+              {!q.answer && q.options && q.options.length > 0 ? (
+                <div className="flex flex-wrap gap-1.5 pt-0.5">
+                  {q.options.map((opt, idx) => (
+                    <Button
+                      key={idx}
+                      size="sm"
+                      variant="outline"
+                      disabled={busy}
+                      className="h-7 px-2.5 text-xs"
+                      onClick={() => onReply(task.task_id, "answer", opt)}
+                    >
+                      {opt}
+                    </Button>
+                  ))}
+                </div>
+              ) : null}
+              {q.answer ? (
+                <span className="text-muted-foreground">
+                  {formatAnswerPrefix(q.answered_by)}
+                  {q.answer}
+                </span>
+              ) : null}
+            </div>
+          ))}
+        </div>
+      ) : (
+        <details className="group rounded-lg border border-border/80 bg-card/40 px-3 py-2">
+          <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-xs font-medium text-muted-foreground select-none hover:text-foreground">
+            <span className="inline-flex items-center gap-1.5">
+              <ChevronRight className="size-3.5 transition-transform group-open:rotate-90" />
+              {t("{0} 提问记录", workerLabel)}
+            </span>
+            <span className="text-[11px] tabular-nums opacity-75">
+              {task.clarifications.length}
+            </span>
+          </summary>
+          <div className="mt-2 flex flex-col gap-1.5 border-t border-border/60 pt-2">
+            {task.clarifications.map((q) => (
+              <div key={q.id} className="flex flex-col gap-1 rounded bg-muted/40 p-2 text-xs">
+                <span className="font-medium text-foreground">
+                  {t("{0} 提问：", workerLabel)}
+                  {q.question}
+                </span>
+                {q.answer ? (
+                  <span className="text-muted-foreground">
+                    {formatAnswerPrefix(q.answered_by)}
+                    {q.answer}
+                  </span>
+                ) : null}
+              </div>
+            ))}
+          </div>
+        </details>
+      )
+    ) : null;
+
+  const specCriteriaBody = (
+    <div className={cn("grid gap-2.5", !isCanvas && "md:grid-cols-2")}>
+      <div className="rounded-lg border border-border px-3 py-2.5">
+        <span className="text-[11px] font-medium text-muted-foreground">{t("验收标准")}</span>
+        {task.spec.acceptance_criteria.length > 0 ? (
+          <ul className="mt-1.5 list-disc space-y-1 pl-4 text-xs leading-[17px] text-foreground">
+            {task.spec.acceptance_criteria.map((c, i) => (
+              <li key={i}>{c}</li>
+            ))}
+          </ul>
+        ) : (
+          <p className="mt-1.5 text-xs text-muted-foreground">{t("未指定")}</p>
+        )}
+      </div>
+      <div className="rounded-lg border border-border px-3 py-2.5">
+        <span className="text-[11px] font-medium text-muted-foreground">
+          {t("明确不做（边界）")}
+        </span>
+        {task.spec.out_of_scope.length > 0 ? (
+          <ul className="mt-1.5 list-disc space-y-1 pl-4 text-xs leading-[17px] text-muted-foreground">
+            {task.spec.out_of_scope.map((c, i) => (
+              <li key={i}>{c}</li>
+            ))}
+          </ul>
+        ) : (
+          <p className="mt-1.5 text-xs text-muted-foreground">{t("未指定")}</p>
+        )}
+      </div>
+    </div>
+  );
+
+  // 右上角「⋯ 更多」低频操作菜单（收纳清理/归档/取消/回收站与磁盘占用，减少底部按钮轰炸）
+  const hasMoreActions = Boolean(
+    (task.worktree_branch && !task.worktree_cleaned) ||
+      !isTerminal(task.status) ||
+      canArchive ||
+      isTerminal(task.status),
+  );
+  const moreMenuButton = hasMoreActions ? (
+    <Popover open={moreOpen} onOpenChange={setMoreOpen}>
+      <PopoverTrigger asChild>
+        <Button
+          size="sm"
+          variant="ghost"
+          aria-label={t("更多任务操作")}
+          className="size-7 shrink-0 rounded-md p-0 text-muted-foreground hover:text-foreground"
+        >
+          <MoreHorizontal className="size-4" />
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent align="end" sideOffset={6} className="w-[220px] rounded-lg border-border bg-popover p-1.5">
+        <div className="flex flex-col gap-0.5 text-xs">
+          {task.worktree_branch && !task.worktree_cleaned && !task.worktree_merged && task.status !== "completed" ? (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                setMoreOpen(false);
+                onMergeWorktree(task);
+              }}
+              className="flex w-full cursor-pointer items-center gap-2 rounded-[5px] px-2 py-1.5 text-left text-foreground transition-colors hover:bg-accent disabled:pointer-events-none disabled:opacity-50"
+            >
+              <GitMerge className="size-3.5 shrink-0 text-muted-foreground" />
+              <span>{t("合并改动到主目录")}</span>
+            </button>
+          ) : null}
+
+          {task.worktree_branch && !task.worktree_cleaned ? (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                setMoreOpen(false);
+                onDiscardWorktree(task);
+              }}
+              className={cn(
+                "flex w-full cursor-pointer items-center gap-2 rounded-[5px] px-2 py-1.5 text-left transition-colors disabled:pointer-events-none disabled:opacity-50",
+                task.worktree_merged
+                  ? "text-foreground hover:bg-accent"
+                  : "text-status-error hover:bg-status-error/10",
+              )}
+            >
+              <Trash2 className="size-3.5 shrink-0" />
+              <span>{task.worktree_merged ? t("清理临时副本") : t("放弃本次副本改动")}</span>
+            </button>
+          ) : null}
+
+          {canArchive ? (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                setMoreOpen(false);
+                onToggleArchive(task, !task.archived);
+              }}
+              className="flex w-full cursor-pointer items-center gap-2 rounded-[5px] px-2 py-1.5 text-left text-foreground transition-colors hover:bg-accent disabled:pointer-events-none disabled:opacity-50"
+            >
+              {task.archived ? (
+                <>
+                  <ArchiveRestore className="size-3.5 shrink-0 text-muted-foreground" />
+                  <span>{t("还原任务")}</span>
+                </>
+              ) : (
+                <>
+                  <Archive className="size-3.5 shrink-0 text-muted-foreground" />
+                  <span>{t("归档")}</span>
+                </>
+              )}
+            </button>
+          ) : null}
+
+          {!isTerminal(task.status) ? (
+            <>
+              <Separator className="my-0.5" />
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  setMoreOpen(false);
+                  onCancel(task);
+                }}
+                className="flex w-full cursor-pointer items-center gap-2 rounded-[5px] px-2 py-1.5 text-left text-status-error transition-colors hover:bg-status-error/10 disabled:pointer-events-none disabled:opacity-50"
+              >
+                <XCircle className="size-3.5 shrink-0" />
+                <span>{t("取消任务")}</span>
+              </button>
+            </>
+          ) : null}
+
+          {isTerminal(task.status) ? (
+            <>
+              <Separator className="my-0.5" />
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  setMoreOpen(false);
+                  onOpenTrash(task);
+                }}
+                className="flex w-full cursor-pointer items-center gap-2 rounded-[5px] px-2 py-1.5 text-left text-status-error transition-colors hover:bg-status-error/10 disabled:pointer-events-none disabled:opacity-50"
+              >
+                <Trash2 className="size-3.5 shrink-0" />
+                <span>{trash.moveSystem}</span>
+              </button>
+            </>
+          ) : null}
+
+          <Separator className="my-0.5" />
+          <div className="px-2 py-1 text-[11px] text-muted-foreground tabular-nums">
+            {t("当前占用：{0}", formatBytes(task.disk_usage.total_bytes))}
+          </div>
+        </div>
+      </PopoverContent>
+    </Popover>
+  ) : null;
+
+  // --- 固定底部决策操作栏（审批 / 验收 / 合并 / 接单永不被滚动遮挡）---
+  const stickyActionBar = (() => {
+    if (task.status === "awaiting_approval") {
+      return (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs text-muted-foreground">
+            {reverse
+              ? t("确认无误后将发送至 {0} 收件箱", museLabel)
+              : t("核对目标目录与要求后同意接收")}
+          </span>
+          <div className="flex items-center gap-2">
+            <Button
+              size="sm"
+              variant="danger"
+              disabled={busy}
+              onClick={() => onApproval(task, false)}
+            >
+              <XCircle data-icon="inline-start" className="size-3.5" />
+              {t("拒绝")}
+            </Button>
+            <Button size="sm" disabled={busy} onClick={() => onApproval(task, true)}>
+              <CheckCircle2 data-icon="inline-start" className="size-3.5" />
+              {approvalAcceptLabel}
             </Button>
           </div>
         </div>
+      );
+    }
+    if (task.status === "queued" && !reverse) {
+      return (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs text-muted-foreground">
+            {task.previous_attempt
+              ? t("已保留上次改动与记录，等待新 Agent 接手")
+              : t("已就绪，复制带任务编号的指令给本机 Agent")}
+          </span>
+          <Button size="sm" onClick={() => void copyPickupPrompt()}>
+            {pickupCopied ? (
+              <Check data-icon="inline-start" className="size-3.5" />
+            ) : (
+              <Copy data-icon="inline-start" className="size-3.5" />
+            )}
+            {pickupCopied ? t("已复制") : t("复制任务指令")}
+          </Button>
+        </div>
+      );
+    }
+    if (task.status === "awaiting_plan_review" && task.plan) {
+      return (
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+          <Input
+            value={replyText}
+            onChange={(e) => onReplyTextChange(e.target.value)}
+            placeholder={t("选填：方案意见（打回时必填）")}
+            className="h-8 flex-1 text-xs"
+          />
+          <div className="flex shrink-0 items-center gap-2">
+            <Button
+              size="sm"
+              variant="danger"
+              disabled={busy || !replyText.trim()}
+              onClick={() => onReply(task.task_id, "reject_plan", replyText)}
+            >
+              {t("打回方案")}
+            </Button>
+            <Button
+              size="sm"
+              disabled={busy}
+              onClick={() => onReply(task.task_id, "approve_plan", replyText)}
+            >
+              <CheckCircle2 data-icon="inline-start" className="size-3.5" />
+              {t("批准方案")}
+            </Button>
+          </div>
+        </div>
+      );
+    }
+    if (task.status === "needs_input") {
+      return (
+        <div className="flex items-center gap-2">
+          <Input
+            value={replyText}
+            onChange={(e) => onReplyTextChange(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey && replyText.trim() && !busy) {
+                e.preventDefault();
+                onReply(task.task_id, "answer", replyText);
+              }
+            }}
+            placeholder={t("回复 {0}，发送后它将继续执行…", workerLabel)}
+            className="h-8 flex-1 text-xs"
+          />
+          <Button
+            size="sm"
+            disabled={busy || !replyText.trim()}
+            onClick={() => onReply(task.task_id, "answer", replyText)}
+          >
+            <Send data-icon="inline-start" className="size-3.5" />
+            {t("回复")}
+          </Button>
+        </div>
+      );
+    }
+    if (task.status === "awaiting_review") {
+      return (
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+          <Input
+            value={replyText}
+            onChange={(e) => onReplyTextChange(e.target.value)}
+            placeholder={t("验收意见（打回返工时必填）")}
+            className="h-8 flex-1 text-xs"
+          />
+          <div className="flex shrink-0 items-center gap-2">
+            <Button
+              size="sm"
+              variant="warning"
+              disabled={busy || !replyText.trim()}
+              onClick={() => onReply(task.task_id, "request_revision", replyText)}
+            >
+              {t("打回返工")}
+            </Button>
+            <Button
+              size="sm"
+              disabled={busy}
+              onClick={() => onReply(task.task_id, "accept", replyText)}
+            >
+              <CheckCircle2 data-icon="inline-start" className="size-3.5" />
+              {t("验收通过")}
+            </Button>
+          </div>
+        </div>
+      );
+    }
+    if (task.status === "completed" && pendingMerge) {
+      return (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-link-accent">
+            <GitMerge className="size-3.5 shrink-0" />
+            {t("已验收通过，代码尚在隔离副本中")}
+          </span>
+          <Button size="sm" disabled={busy} onClick={() => onMergeWorktree(task)}>
+            <GitMerge data-icon="inline-start" className="size-3.5" />
+            {t("合并改动到主目录")}
+          </Button>
+        </div>
+      );
+    }
+    if (task.status === "blocked_by_dependency") {
+      return (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs text-status-warning">{t("前置任务未完成，此任务已暂停")}</span>
+          <Button size="sm" variant="warning" disabled={busy} onClick={() => onUnblock(task)}>
+            <Unlock data-icon="inline-start" className="size-3.5" />
+            {t("忽略并继续")}
+          </Button>
+        </div>
+      );
+    }
+    if (task.host_restarted_stale && !isTerminal(task.status) && canRequeue) {
+      return (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs text-status-warning">{t("应用或电脑曾重启，原 Agent 会话可能已断开")}</span>
+          <Button size="sm" variant="warning" disabled={busy} onClick={() => onRequeue(task)}>
+            <RotateCcw data-icon="inline-start" className="size-3.5" />
+            {t("更换 Agent 接手")}
+          </Button>
+        </div>
+      );
+    }
+    return null;
+  })();
+
+  const escalatedReasonText = task.terminal_reason
+    ? diagnostic(task.terminal_reason)
+    : t("任务已达到最大返工轮次上限。你可以检查下方的代码差异与交接文件，决定合并副本、放弃副本，或归档后重新派发。");
+  const dangerTerminalReasonText = task.terminal_reason
+    ? diagnostic(task.terminal_reason)
+    : task.status === "timed_out"
+      ? t("任务在约定时间内未完成，已自动超时结束。")
+      : task.status === "denied"
+        ? t("该任务已在确认阶段被拒绝。")
+        : t("任务执行异常终止，请检查下方事件记录或副本状态。");
+  const goalMayClamp = task.spec.goal.trim().length > 96 || task.spec.goal.includes("\n");
+
+  const bodyContent = (
+    <div className="flex min-w-0 flex-col gap-3.5 text-sm">
+      {/* 1. 仅在异常 / 交棒 / 签收态展示状态提示横幅 */}
+      {task.status === "escalated_to_user" ? (
+        <div className="flex flex-col gap-1.5 rounded-lg border border-status-error/45 bg-status-error/10 p-3 text-xs text-status-error">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="inline-flex min-w-0 items-center gap-1.5 font-medium">
+              <AlertTriangle className="size-4 shrink-0" />
+              <span>{t("此任务已暂停自动返工，需要你人工介入确认")}</span>
+            </span>
+            {renderTroubleshootMenu(escalatedReasonText)}
+          </div>
+          <span className="text-foreground/85">{escalatedReasonText}</span>
+        </div>
       ) : null}
 
-      {task.host_restarted_stale && !isTerminal(task.status) ? (
-        <div className="flex flex-col gap-2 rounded-lg border border-status-warning/45 bg-banner-sandbox-bg/30 p-3 text-xs">
-          <span className="inline-flex items-center gap-1.5 font-medium text-status-warning">
-            <AlertTriangle className="size-4 shrink-0" />
-            {t("应用或电脑曾重启，原 Agent 会话可能已断开")}
-          </span>
-          <span className="text-foreground/85">
-            {t("已保留当前任务与独立副本现场。你可以检查改动，或点击释放认领让新的 Agent 会话接着完成。")}
-          </span>
-          {canRequeue ? (
-            <div>
-              <Button size="sm" variant="warning" disabled={busy} onClick={() => onRequeue(task)}>
-                <RotateCcw data-icon="inline-start" />
-                {t("释放认领")}
-              </Button>
-            </div>
-          ) : null}
+      {isDangerTerminal ? (
+        <div className="flex flex-col gap-1.5 rounded-lg border border-status-error/40 bg-status-error/10 p-3 text-xs text-status-error">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="inline-flex min-w-0 items-center gap-1.5 font-medium">
+              <XCircle className="size-4 shrink-0" />
+              <span>{meta.label}</span>
+            </span>
+            {task.status !== "denied" ? renderTroubleshootMenu(dangerTerminalReasonText) : null}
+          </div>
+          <span className="text-foreground/85">{dangerTerminalReasonText}</span>
+        </div>
+      ) : null}
+
+      {isMutedTerminal && task.terminal_reason ? (
+        <div className="flex flex-col gap-1 rounded-lg border border-border bg-muted/35 p-3 text-xs">
+          <span className="font-medium text-foreground">{meta.label}</span>
+          <span className="text-muted-foreground">{diagnostic(task.terminal_reason)}</span>
         </div>
       ) : null}
 
       {task.status === "awaiting_muse_ack" ? (
-        <div className="rounded-lg border border-status-warning/45 bg-banner-sandbox-bg/30 p-3 text-xs text-foreground/90">
+        <div className="rounded-lg border border-border bg-card p-3 text-xs text-muted-foreground">
           {t("已送达 {0} 收件箱，等待对方拉取并签收。", museLabel)}
         </div>
       ) : null}
@@ -239,9 +955,9 @@ export function TaskDetail({
       ) : null}
 
       {task.previous_attempt ? (
-        <div className="flex flex-col gap-1.5 rounded-lg border bg-muted/30 p-3 text-xs">
+        <div className="flex flex-col gap-1.5 rounded-lg border border-status-warning/35 bg-muted/30 p-3 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="font-medium text-foreground">{t("前任交接现场")}</span>
+            <span className="font-medium text-foreground">{t("上次执行进度")}</span>
             {task.previous_attempt.worktree_preserved ? (
               <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
                 {t("已保留原独立副本")}
@@ -249,10 +965,7 @@ export function TaskDetail({
             ) : null}
           </div>
           <span className="text-muted-foreground">
-            {t(
-              "交棒原因：{0}",
-              task.previous_attempt.reason,
-            )}
+            {t("交接说明：{0}", task.previous_attempt.reason)}
           </span>
           {task.previous_attempt.progress_summary ? (
             <MarkdownView content={task.previous_attempt.progress_summary} className="text-xs" />
@@ -265,405 +978,249 @@ export function TaskDetail({
         </div>
       ) : null}
 
-      {/* 2. 目标、验收标准与边界 */}
-      <div className="flex flex-col gap-2.5">
-        {!isCanvas ? (
-          <span className="text-caption font-medium text-muted-foreground">
-            {reverse ? t("交接摘要") : t("目标")}
-          </span>
-        ) : null}
-        <MarkdownView content={task.spec.goal} className={isCanvas ? "text-xs leading-relaxed" : "text-sm"} />
-        {!isCanvas && !reverse ? (
-          <div className="grid gap-2.5 sm:grid-cols-2">
-            <div className="rounded-lg border p-3">
-              <span className="text-caption font-medium text-muted-foreground">{t("验收标准")}</span>
-              {task.spec.acceptance_criteria.length > 0 ? (
-                <ul className="mt-1.5 list-disc space-y-1 pl-4 text-xs text-foreground">
-                  {task.spec.acceptance_criteria.map((c, i) => (
-                    <li key={i}>{c}</li>
-                  ))}
-                </ul>
-              ) : (
-                <p className="mt-1.5 text-xs text-muted-foreground">{t("未指定")}</p>
-              )}
-            </div>
-            <div className="rounded-lg border p-3">
-              <span className="text-caption font-medium text-muted-foreground">
-                {t("明确不做（边界）")}
-              </span>
-              {task.spec.out_of_scope.length > 0 ? (
-                <ul className="mt-1.5 list-disc space-y-1 pl-4 text-xs text-muted-foreground">
-                  {task.spec.out_of_scope.map((c, i) => (
-                    <li key={i}>{c}</li>
-                  ))}
-                </ul>
-              ) : (
-                <p className="mt-1.5 text-xs text-muted-foreground">{t("未指定")}</p>
-              )}
-            </div>
-          </div>
-        ) : null}
-      </div>
+      {/* 2. 焦点区置顶：当前最需要决策或审阅的内容永远在首屏第一眼 */}
+      {isPlanFocus ? planSection : null}
+      {isClarificationFocus ? clarificationsSection : null}
+      {isResultFocus ? resultSection : null}
 
-      {/* 3. 修改方案确认 */}
-      {task.plan ? (
-        <div className="flex flex-col gap-2 rounded-lg border p-3">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-foreground">{t("修改方案确认")}</span>
-            {task.plan.approved === true ? (
-              <Badge variant="secondary">{t("已批准")}</Badge>
-            ) : task.plan.approved === false ? (
-              <Badge variant="danger">{t("已打回")}</Badge>
-            ) : (
-              <Badge variant="warning">{t("待确认")}</Badge>
-            )}
-          </div>
-          <MarkdownView content={task.plan.summary} />
-          {task.plan.files_to_touch.length > 0 ? (
-            <div className="flex flex-wrap gap-1">
-              {task.plan.files_to_touch.map((f) => (
-                <code key={f} className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">
-                  {f}
-                </code>
-              ))}
-            </div>
-          ) : null}
-          {task.status === "awaiting_plan_review" ? (
-            <div className="mt-1 flex flex-col gap-2">
-              <Input
-                value={replyText}
-                onChange={(e) => onReplyTextChange(e.target.value)}
-                placeholder={t("选填：方案意见（打回时必填）")}
-              />
-              <div className="flex flex-wrap gap-2">
-                <Button size="sm" disabled={busy} onClick={() => onReply(task.task_id, "approve_plan", replyText)}>
-                  {t("批准方案")}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="danger"
-                  disabled={busy || !replyText.trim()}
-                  onClick={() => onReply(task.task_id, "reject_plan", replyText)}
-                >
-                  {t("打回方案")}
-                </Button>
-              </div>
-            </div>
-          ) : null}
+      {/* 3. 目标与验收标准：待确认时展开；进入执行/验收/完成后折叠收纳，仅留精简摘要 */}
+      {isSpecFocus ? (
+        <div className="flex flex-col gap-2.5">
+          <MarkdownView
+            content={task.spec.goal}
+            className={isCanvas ? "text-xs leading-[18px]" : "text-[13px] leading-[19px]"}
+          />
+          {!reverse ? specCriteriaBody : null}
         </div>
-      ) : null}
-
-      {/* 4. 本机 Agent 提问与答复 */}
-      {task.clarifications.length > 0 ? (
-        <div className="flex flex-col gap-2 rounded-lg border p-3">
-          <span className="text-xs font-medium text-foreground">
-            {task.status === "needs_input"
-              ? t("{0} 需要你确认", workerLabel)
-              : t("{0} 提问记录", workerLabel)}
-          </span>
-          {task.clarifications.map((q) => (
-            <div key={q.id} className="flex flex-col gap-1 rounded bg-muted/40 p-2 text-xs">
-              <span className="font-medium text-foreground">
-                {t("{0} 提问：", workerLabel)}
-                {q.question}
-              </span>
-              {q.answer ? (
-                <span className="text-muted-foreground">
-                  {formatAnswerPrefix(q.answered_by)}
-                  {q.answer}
+      ) : (
+        <div className="flex flex-col gap-2">
+          <p className="line-clamp-2 text-[13px] leading-[20px] text-foreground/90">
+            {task.spec.goal}
+          </p>
+          {!reverse && criteriaCount > 0 ? (
+            <details className="group min-w-0 rounded-lg border border-border/80 bg-card/40 px-3 py-2">
+              <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-xs font-medium text-muted-foreground select-none hover:text-foreground">
+                <span className="inline-flex items-center gap-1.5">
+                  <ChevronRight className="size-3.5 transition-transform group-open:rotate-90" />
+                  {t("任务要求与边界")}
                 </span>
-              ) : null}
-            </div>
-          ))}
-          {task.status === "needs_input" ? (
-            <div className="flex gap-2">
-              <Input
-                value={replyText}
-                onChange={(e) => onReplyTextChange(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey && replyText.trim() && !busy) {
-                    e.preventDefault();
-                    onReply(task.task_id, "answer", replyText);
-                  }
-                }}
-                placeholder={t("回复 {0}，发送后它将继续执行…", workerLabel)}
-              />
-              <Button
-                size="sm"
-                disabled={busy || !replyText.trim()}
-                onClick={() => onReply(task.task_id, "answer", replyText)}
-              >
-                <Send data-icon="inline-start" />
-                {t("回复")}
-              </Button>
-            </div>
+                <span className="text-[11px] tabular-nums opacity-75">
+                  {t("{0} 项标准", task.spec.acceptance_criteria.length)}
+                </span>
+              </summary>
+              <div className="mt-2.5 flex min-w-0 flex-col gap-2.5 border-t border-border/60 pt-2.5">
+                {goalMayClamp ? (
+                  <MarkdownView content={task.spec.goal} className="text-xs leading-[18px]" />
+                ) : null}
+                {specCriteriaBody}
+              </div>
+            </details>
           ) : null}
         </div>
-      ) : null}
+      )}
 
-      {/* 4.5 任务内往来消息与追加指示 */}
-      {messages.length > 0 || canPostMessage ? (
-        <div className="flex flex-col gap-2 rounded-lg border p-3">
-          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground">
-            <MessageSquare className="size-3.5" />
-            {t("往来消息")}
-          </span>
-          {messages.length > 0 ? (
-            <div className="flex max-h-48 flex-col gap-1.5 overflow-y-auto">
-              {messages.map((msg) => (
-                <div key={msg.id} className="flex flex-col gap-0.5 rounded bg-muted/40 p-2 text-xs">
-                  <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
-                    <span className="font-medium text-foreground">
-                      {formatMessageSender(msg.sender_role, msg.sender_label)}
-                    </span>
-                    <span className="font-mono">#{msg.seq}</span>
-                  </div>
-                  <MarkdownView content={msg.body} className="text-xs" />
-                </div>
-              ))}
-            </div>
-          ) : null}
-          {canPostMessage ? (
-            <div className="flex gap-2">
-              <Input
-                value={messageText}
-                onChange={(e) => onMessageTextChange(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey && messageText.trim() && !busy) {
-                    e.preventDefault();
-                    onPostMessage(task.task_id, messageText);
-                  }
-                }}
-                placeholder={t("向当前任务发送补充说明或追加指示…")}
-              />
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={busy || !messageText.trim()}
-                onClick={() => onPostMessage(task.task_id, messageText)}
-              >
-                <Send data-icon="inline-start" />
-                {t("发送")}
-              </Button>
-            </div>
-          ) : null}
-        </div>
-      ) : null}
+      {/* 4. 非焦点态下的代码结果、历史方案与提问（自动折叠收纳） */}
+      {!isResultFocus ? resultSection : null}
+      {!isPlanFocus ? planSection : null}
+      {!isClarificationFocus ? clarificationsSection : null}
 
-      {/* 5. 交接文件 */}
+      {/* 5. 交接文件（仅在存在文件时展示） */}
       <HandoffSection
         taskId={task.task_id}
         files={task.handoff_files}
         onOpenFolder={onOpenHandoffFolder}
       />
 
-      {/* 6. 实际代码改动、按文件折叠 Diff 查看器与验收 */}
-      {task.latest_result ? (
-        <div className="flex flex-col gap-2.5 rounded-lg border p-3">
-          <div className="flex items-center justify-between gap-2">
-            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground">
-              <FolderGit2 className="size-3.5" />
-              {t("实际代码改动与检查结果")}
+      {/* 6. 往来消息与追加指示：收纳为折叠面板（进行中且有消息时默认展开） */}
+      {messages.length > 0 || canPostMessage ? (
+        <details
+          open={messages.length > 0 && !isResultFocus && !isTerminal(task.status)}
+          className="group rounded-lg border border-border/80 bg-card/40 px-3 py-2"
+        >
+          <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-xs font-medium text-muted-foreground select-none hover:text-foreground">
+            <span className="inline-flex items-center gap-1.5">
+              <ChevronRight className="size-3.5 transition-transform group-open:rotate-90" />
+              {messages.length > 0 ? t("往来消息") : t("发送补充说明或追加指示")}
             </span>
-            <span className="text-caption text-muted-foreground">
-              R{task.latest_result.revision}
-            </span>
-          </div>
-
-          {task.latest_result.git_evidence.drift_warnings.length > 0 ? (
-            <div className="flex flex-col gap-1 rounded-md border border-status-error/45 bg-status-error/10 p-2.5 text-xs text-status-error">
-              <span className="font-medium">{t("检测到超出约定范围或敏感路径改动")}</span>
-              {task.latest_result.git_evidence.drift_warnings.map((w, i) => (
-                <span key={i}>{w}</span>
-              ))}
-            </div>
-          ) : null}
-
-          {task.latest_result.git_evidence.git_available ? (
-            <div className="flex flex-col gap-2 text-xs">
-              <span className="font-mono text-[11px] text-muted-foreground">
-                {task.latest_result.git_evidence.branch ?? "HEAD"} ·{" "}
-                {task.latest_result.git_evidence.base_commit ?? "?"} →{" "}
-                {task.latest_result.git_evidence.head_commit ?? "?"}
-              </span>
-              <DiffViewer
-                taskId={task.task_id}
-                revision={task.latest_result.revision}
-                changedFiles={task.latest_result.git_evidence.task_changed_files}
-                sensitivePaths={task.latest_result.git_evidence.sensitive_paths_touched}
-                outOfScopePaths={task.latest_result.git_evidence.out_of_scope_paths_touched}
-                diffStat={task.latest_result.git_evidence.diff_stat}
-                worktreeCleaned={task.worktree_cleaned}
-              />
-            </div>
-          ) : !reverse ? (
-            <span className="text-caption text-muted-foreground">
-              {t("目标目录非 Git 仓库，跳过 Git 变更比对。")}
-            </span>
-          ) : null}
-
-          {task.latest_result.verification_runs.length > 0 ? (
-            <div className="flex flex-col gap-1">
-              <span className="text-caption font-medium text-muted-foreground">
-                {t("验证命令结果")}
-              </span>
-              {task.latest_result.verification_runs.map((run, idx) => (
-                <div
-                  key={idx}
-                  className="flex items-center justify-between gap-2 rounded bg-muted/40 px-2 py-1 text-xs"
-                >
-                  <code className="truncate font-mono">{run.command}</code>
-                  <Badge variant={run.exit_code === 0 ? "secondary" : "danger"}>
-                    exit {run.exit_code}
-                  </Badge>
-                </div>
-              ))}
-            </div>
-          ) : null}
-
-          <div className="rounded bg-muted/30 p-2.5">
-            <MarkdownView content={task.latest_result.summary} />
-          </div>
-
-          {task.status === "awaiting_review" ? (
-            <div className="flex flex-col gap-2 pt-1">
-              <Input
-                value={replyText}
-                onChange={(e) => onReplyTextChange(e.target.value)}
-                placeholder={t("验收意见（打回返工时必填）")}
-              />
-              <div className="flex flex-wrap gap-2">
-                <Button size="sm" disabled={busy} onClick={() => onReply(task.task_id, "accept", replyText)}>
-                  <CheckCircle2 data-icon="inline-start" />
-                  {t("验收通过")}
-                </Button>
+            {messages.length > 0 ? (
+              <span className="text-[11px] tabular-nums opacity-75">{messages.length}</span>
+            ) : null}
+          </summary>
+          <div className="mt-2 flex flex-col gap-2 border-t border-border/60 pt-2">
+            {messages.length > 0 ? (
+              <div className="flex max-h-44 flex-col gap-1.5 overflow-y-auto">
+                {messages.map((msg) => (
+                  <div key={msg.id} className="flex flex-col gap-0.5 rounded bg-muted/40 p-2 text-xs">
+                    <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                      <span className="font-medium text-foreground">
+                        {formatMessageSender(msg.sender_role, msg.sender_label)}
+                      </span>
+                      <span className="font-mono">#{msg.seq}</span>
+                    </div>
+                    <MarkdownView content={msg.body} className="text-xs" />
+                  </div>
+                ))}
+              </div>
+            ) : null}
+            {canPostMessage ? (
+              <div className="flex gap-2">
+                <Input
+                  value={messageText}
+                  onChange={(e) => onMessageTextChange(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.shiftKey && messageText.trim() && !busy) {
+                      e.preventDefault();
+                      onPostMessage(task.task_id, messageText);
+                    }
+                  }}
+                  placeholder={t("向当前任务发送补充说明或追加指示…")}
+                  className="h-8 text-xs"
+                />
                 <Button
                   size="sm"
-                  variant="warning"
-                  disabled={busy || !replyText.trim()}
-                  onClick={() => onReply(task.task_id, "request_revision", replyText)}
+                  variant="outline"
+                  className="h-8"
+                  disabled={busy || !messageText.trim()}
+                  onClick={() => onPostMessage(task.task_id, messageText)}
                 >
-                  {t("打回返工")}
+                  <Send data-icon="inline-start" className="size-3.5" />
+                  {t("发送")}
                 </Button>
               </div>
-            </div>
-          ) : null}
-        </div>
+            ) : null}
+          </div>
+        </details>
       ) : null}
 
-      {/* 7. 副本合并、归档与移至回收站/废纸篓 */}
-      <div className="flex flex-col gap-2 rounded-lg border bg-muted/20 p-3">
-        <div className="flex flex-wrap items-center justify-between gap-2 text-caption text-muted-foreground">
-          <span>{t("当前占用：{0}", formatBytes(task.disk_usage.total_bytes))}</span>
-          <span className="tabular-nums">
-            {t(
-              "记录 {0} · 交接 {1} · 副本 {2}",
-              formatBytes(task.disk_usage.record_bytes),
-              formatBytes(task.disk_usage.handoff_bytes),
-              formatBytes(task.disk_usage.worktree_bytes),
-            )}
-          </span>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          {task.worktree_branch && !task.worktree_cleaned ? (
-            <>
-              {!task.worktree_merged ? (
-                <Button size="sm" variant="outline" disabled={busy} onClick={() => onMergeWorktree(task)}>
-                  <GitMerge data-icon="inline-start" />
-                  {t("合并改动到主目录")}
-                </Button>
-              ) : (
-                <Badge variant="secondary">{t("已合并")}</Badge>
-              )}
-              <Button size="sm" variant="outline" disabled={busy} onClick={() => onDiscardWorktree(task)}>
-                <Trash2 data-icon="inline-start" />
-                {task.worktree_merged ? t("清理临时副本") : t("放弃本次副本改动")}
-              </Button>
-            </>
-          ) : null}
-
-          {canRequeue ? (
-            <Button size="sm" variant="outline" disabled={busy} onClick={() => onRequeue(task)}>
-              <RotateCcw data-icon="inline-start" />
-              {t("释放认领")}
-            </Button>
-          ) : null}
-
-          {!isTerminal(task.status) ? (
-            <Button
-              size="sm"
-              variant="ghost"
-              disabled={busy}
-              className="text-status-error hover:text-status-error"
-              onClick={() => onCancel(task)}
-            >
-              {t("取消任务")}
-            </Button>
-          ) : null}
-
-          {canArchive ? (
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={busy}
-              onClick={() => onToggleArchive(task, !task.archived)}
-            >
-              {task.archived ? (
-                <>
-                  <ArchiveRestore data-icon="inline-start" />
-                  {t("还原任务")}
-                </>
-              ) : (
-                <>
-                  <Archive data-icon="inline-start" />
-                  {t("归档")}
-                </>
-              )}
-            </Button>
-          ) : null}
-
-          {isTerminal(task.status) ? (
-            <Button size="sm" variant="danger" disabled={busy} onClick={() => onOpenTrash(task)}>
-              <Trash2 data-icon="inline-start" />
-              {trash.moveSystem}
-            </Button>
-          ) : null}
-        </div>
-      </div>
-
-      {/* 8. 事件时间线（仅在列表视图完整呈现，画布侧栏保持轻盈聚焦） */}
-      {!isCanvas && task.events.length > 0 ? (
-        <>
-          <Separator />
-          <div className="flex flex-col gap-1">
-            <span className="text-caption font-medium text-muted-foreground">
-              {t("事件时间线")}
+      {/* 7. 前置依赖与继承关系（紧凑折叠行，熔断时默认展开） */}
+      {upstreamDeps.length > 0 || task.inherited_from_task_id ? (
+        <details
+          open={task.status === "blocked_by_dependency"}
+          className="group rounded-lg border border-border/80 bg-card/40 px-3 py-2"
+        >
+          <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-xs font-medium text-muted-foreground select-none hover:text-foreground">
+            <span className="inline-flex items-center gap-1.5">
+              <ChevronRight className="size-3.5 transition-transform group-open:rotate-90" />
+              {t("前置任务")}
             </span>
-            <div className="flex max-h-40 flex-col gap-1 overflow-auto text-xs text-muted-foreground">
-              {task.events.map((ev) => (
-                <div key={ev.seq} className="flex flex-wrap items-center gap-1.5">
-                  <span className="font-mono text-[11px]">#{ev.seq}</span>
-                  <span className="font-medium text-foreground">{ev.kind}</span>
-                  <span>({ev.actor})</span>
-                  {ev.detail ? <span className="truncate">— {ev.detail}</span> : null}
-                </div>
-              ))}
-            </div>
+            <span className="text-[11px] tabular-nums opacity-75">
+              {upstreamDeps.length || 1}
+            </span>
+          </summary>
+          <div className="mt-2 flex flex-col gap-2 border-t border-border/60 pt-2 text-xs">
+            {upstreamDeps.length > 0 ? (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {upstreamDeps.map(({ id, record }) => {
+                  const depMeta = record ? statusMeta(t, record.status) : null;
+                  return record && onSelectDependencyTask ? (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => onSelectDependencyTask(record.task_id, record.space_id)}
+                      className="inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-md border border-border bg-background px-2 py-0.5 text-left transition-colors hover:border-foreground/35 hover:bg-muted/50"
+                    >
+                      <span className="truncate font-medium text-foreground">{record.spec.title}</span>
+                      {depMeta ? (
+                        <Badge variant={depMeta.variant} className="shrink-0 px-1.5 py-0 text-[10px] leading-4">
+                          {depMeta.label}
+                        </Badge>
+                      ) : null}
+                    </button>
+                  ) : (
+                    <code key={id} className="rounded border border-border bg-background px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
+                      {id}
+                    </code>
+                  );
+                })}
+              </div>
+            ) : null}
+            {task.inherited_from_task_id ? (
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                <GitBranch className="size-3.5 shrink-0 text-link-accent" />
+                <span>
+                  {t(
+                    "独立副本已继承上游提交：{0}",
+                    inheritedTask ? inheritedTask.spec.title : task.inherited_from_task_id,
+                  )}
+                </span>
+              </div>
+            ) : null}
           </div>
-        </>
+        </details>
+      ) : null}
+
+      {/* 8. 事件时间线与工作区技术详情（默认折叠收纳） */}
+      {task.events.length > 0 || task.effective_cwd ? (
+        <details className="group rounded-lg border border-border/80 bg-card/40 px-3 py-2">
+          <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-xs font-medium text-muted-foreground select-none hover:text-foreground">
+            <span className="inline-flex items-center gap-1.5">
+              <ChevronRight className="size-3.5 transition-transform group-open:rotate-90" />
+              {t("执行记录与目录")}
+            </span>
+            <span className="text-[11px] tabular-nums opacity-75">{task.events.length}</span>
+          </summary>
+          <div className="mt-2 flex flex-col gap-2 border-t border-border/60 pt-2 text-xs text-muted-foreground">
+            {task.effective_cwd ? (
+              <div className="flex flex-col gap-0.5 rounded bg-muted/35 px-2 py-1.5 font-mono text-[11px]">
+                <span className="select-text break-all text-foreground/85">{task.effective_cwd}</span>
+                <span className="text-[10px] text-muted-foreground tabular-nums">
+                  {task.task_id} · {t("当前占用：{0}", formatBytes(task.disk_usage.total_bytes))}
+                </span>
+              </div>
+            ) : null}
+            {task.events.length > 0 ? (
+              <div className="flex max-h-40 flex-col gap-1 overflow-auto">
+                {task.events.map((ev) => (
+                  <div key={ev.seq} className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-mono text-[11px] opacity-70">#{ev.seq}</span>
+                    <span className="font-medium text-foreground">{formatEventKind(t, ev.kind)}</span>
+                    <span className="text-[11px]">· {formatEventActor(t, ev.actor)}</span>
+                    {ev.detail ? (
+                      <span className="truncate text-[11px] text-muted-foreground/85">
+                        — {diagnostic(ev.detail)}
+                      </span>
+                    ) : null}
+                  </div>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        </details>
       ) : null}
     </div>
   );
 
-  // 画布内嵌右侧栏模式（匹配 Figma 03a / 画布）
+  // 画布右侧检视栏模式（同样配备常驻「换 Agent」与吸底审批栏）
   if (isCanvas) {
     return (
-      <div className={cn("flex min-h-0 flex-1 flex-col bg-card", className)}>
-        <div className="flex flex-col gap-2 border-b p-4">
-          <div className="flex items-start justify-between gap-2">
-            <h3 className="min-w-0 flex-1 text-sm font-semibold leading-snug text-foreground">
-              {task.spec.title}
-            </h3>
+      <div className={cn("flex h-full min-h-0 flex-1 flex-col bg-card", className)}>
+        <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border px-4">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <Badge variant={meta.variant} className="px-1.5 py-0 text-[10px] leading-4">
+              {meta.label}
+            </Badge>
+            <span className="truncate text-xs font-medium text-foreground">{task.spec.title}</span>
+          </div>
+          <div className="flex shrink-0 items-center gap-1">
+            {canRequeue ? (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    aria-label={t("更换 Agent 接手")}
+                    disabled={busy}
+                    onClick={() => onRequeue(task)}
+                    className="h-6 gap-1 whitespace-nowrap rounded-md px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
+                  >
+                    <RotateCcw className="size-3" />
+                    {t("更换 Agent 接手")}
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">{t("保留独立副本改动与上下文，切换其他 Agent 继续完成")}</TooltipContent>
+              </Tooltip>
+            ) : null}
+            {moreMenuButton}
             {onClose ? (
               <Button
                 size="sm"
@@ -676,103 +1233,166 @@ export function TaskDetail({
               </Button>
             ) : null}
           </div>
-          <p
-            title={subtitleTitle}
-            className="truncate text-caption text-muted-foreground"
-          >
-            {subtitleText}
-          </p>
-          {task.status === "awaiting_approval" ? (
-            <div className="flex flex-wrap items-center gap-2 pt-1">
-              <Button size="sm" disabled={busy} onClick={() => onApproval(task, true)}>
-                <CheckCircle2 data-icon="inline-start" />
-                {approvalAcceptLabel}
-              </Button>
-              <Button size="sm" variant="danger" disabled={busy} onClick={() => onApproval(task, false)}>
-                <XCircle data-icon="inline-start" />
-                {t("拒绝")}
-              </Button>
-            </div>
-          ) : null}
         </div>
-
-        <div className="min-h-0 flex-1 overflow-y-auto p-4">{bodyContent}</div>
-
-        {onOpenMcpModal ? (
-          <div className="border-t p-3">
-            <ConnectAgentButton onClick={onOpenMcpModal} />
+        <ScrollArea className="min-h-0 flex-1 [&>[data-slot=scroll-area-viewport]>div]:!block">
+          <div className="flex min-w-0 flex-col gap-3 p-4">
+            <div className="flex min-w-0 flex-col gap-1">
+              <h3 className="text-sm leading-5 font-semibold text-foreground">{task.spec.title}</h3>
+              <p title={subtitleTitle} className="truncate font-mono text-[11px] leading-snug text-muted-foreground">
+                {subtitleText}
+              </p>
+            </div>
+            {bodyContent}
+          </div>
+        </ScrollArea>
+        {stickyActionBar ? (
+          <div className="shrink-0 border-t border-border bg-surface-rail/80 px-4 py-2.5">
+            {stickyActionBar}
           </div>
         ) : null}
       </div>
     );
   }
 
-  // 列表视图右侧卡片模式（匹配 Figma 02a / 协作 · 列表视图）
+  // 列表视图右侧边到边主详情工作区（顶部空间栏 + 固定标题与换 Agent + 独立滚动正文 + 固定底部决策栏）
   return (
-    <Card className={cn("flex min-h-[520px] flex-col gap-0 overflow-hidden py-0", className)}>
-      {/* 卡片一体化顶栏：当前空间名 + 画布视图 / 刷新 */}
-      {spaceLabel || onSwitchToCanvas || onRefresh ? (
-        <>
-          <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3">
-            <span className="truncate text-sm font-medium text-foreground">
-              {spaceLabel ?? ""}
-            </span>
-            <div className="flex shrink-0 items-center gap-2">
-              {onSwitchToCanvas ? (
-                <Button size="sm" variant="outline" className="h-8 text-xs" onClick={onSwitchToCanvas}>
-                  <LayoutGrid data-icon="inline-start" />
-                  {t("画布视图")}
-                </Button>
-              ) : null}
-              {onRefresh ? (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  className="h-8 text-xs"
-                  disabled={refreshing}
-                  onClick={onRefresh}
-                >
-                  <RefreshCw data-icon="inline-start" className={cn(refreshing && "animate-spin")} />
-                  {t("刷新")}
-                </Button>
-              ) : null}
-            </div>
-          </div>
-          <Separator />
-        </>
-      ) : null}
-
-      <CardHeader className="gap-2 px-5 pt-5 pb-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <CardTitle className="min-w-0 text-base">{task.spec.title}</CardTitle>
-          <Badge variant={meta.variant}>{meta.label}</Badge>
-          {task.worktree_branch && !task.worktree_cleaned ? (
-            <Badge variant="outline" className="gap-1 text-xs">
-              <GitBranch className="size-3" />
-              {t("独立副本")}
-            </Badge>
+    <div
+      className={cn(
+        "flex h-full min-h-0 flex-col overflow-hidden bg-background",
+        className,
+      )}
+    >
+      {/* 顶部空间上下文与视图切换栏 */}
+      <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border bg-surface-rail/45 px-4">
+        <div className="flex min-w-0 items-center gap-2">
+          {onBackToList ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-7 gap-1 rounded-md px-1.5 text-xs text-muted-foreground hover:text-foreground sm:hidden"
+              onClick={onBackToList}
+            >
+              <ArrowLeft className="size-3.5" />
+              {t("列表")}
+            </Button>
+          ) : null}
+          <span className="truncate text-xs font-medium text-foreground">
+            {spaceLabel ?? ""}
+          </span>
+          {onEditSpaceContext ? (
+            <button
+              type="button"
+              onClick={onEditSpaceContext}
+              className="hidden shrink-0 cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground md:inline-flex"
+              title={spaceDescription || t("编辑空间说明")}
+            >
+              <Pencil className="size-3" />
+              {spaceDescription ? t("空间说明") : t("添加空间说明")}
+            </button>
           ) : null}
         </div>
-        <CardDescription title={subtitleTitle} className="break-all text-xs">
-          {subtitleText}
-        </CardDescription>
+        <div className="flex shrink-0 items-center gap-1">
+          {onSwitchToCanvas ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-7 gap-1.5 rounded-md px-2 text-xs font-normal text-foreground hover:bg-muted/60"
+              onClick={onSwitchToCanvas}
+            >
+              <LayoutGrid className="size-3.5 shrink-0" />
+              {t("画布视图")}
+            </Button>
+          ) : null}
+          {onRefresh ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-7 gap-1.5 rounded-md px-2 text-xs font-normal text-foreground hover:bg-muted/60"
+              disabled={refreshing}
+              onClick={onRefresh}
+            >
+              <RefreshCw className={cn("size-3.5 shrink-0", refreshing && "animate-spin")} />
+              {t("刷新")}
+            </Button>
+          ) : null}
+        </div>
+      </div>
 
-        {/* 待确认行内主操作（精简直接，不再套厚重黄框） */}
-        {task.status === "awaiting_approval" ? (
-          <div className="flex flex-wrap items-center gap-2 pt-1.5">
-            <Button size="sm" disabled={busy} onClick={() => onApproval(task, true)}>
-              <CheckCircle2 data-icon="inline-start" />
-              {approvalAcceptLabel}
-            </Button>
-            <Button size="sm" variant="danger" disabled={busy} onClick={() => onApproval(task, false)}>
-              <XCircle data-icon="inline-start" />
-              {t("拒绝")}
-            </Button>
+      {/* 固定任务头部：标题 + 状态 + 常驻「换 Agent」与「⋯ 更多」 */}
+      <div className="shrink-0 border-b border-border/70 bg-background px-5 py-3.5">
+        <div className="mx-auto flex w-full max-w-[820px] items-start justify-between gap-3">
+          <div className="flex min-w-0 flex-1 flex-col gap-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="min-w-0 text-[15px] leading-6 font-semibold text-foreground">
+                {task.spec.title}
+              </h2>
+              <Badge variant={meta.variant} className="px-2 py-0.5 text-[10px] leading-4">
+                {meta.label}
+              </Badge>
+              {task.worktree_branch && !task.worktree_cleaned ? (
+                <Badge variant="outline" className="gap-1 px-2 py-0.5 text-[10px] leading-4">
+                  <GitBranch className="size-2.5" />
+                  {t("独立副本")}
+                </Badge>
+              ) : null}
+            </div>
+            <p title={subtitleTitle} className="truncate font-mono text-xs leading-snug text-muted-foreground">
+              {subtitleText}
+            </p>
           </div>
-        ) : null}
-      </CardHeader>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {canRequeue ? (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-7 gap-1.5 px-2.5 text-xs"
+                    disabled={busy}
+                    onClick={() => onRequeue(task)}
+                  >
+                    <RotateCcw className="size-3.5" />
+                    {t("更换 Agent 接手")}
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">
+                  {t("保留当前独立副本改动与上下文，切换其他 Agent 继续完成")}
+                </TooltipContent>
+              </Tooltip>
+            ) : null}
+            {task.status === "queued" && !reverse ? (
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-7 gap-1.5 px-2.5 text-xs"
+                onClick={() => void copyPickupPrompt()}
+              >
+                {pickupCopied ? (
+                  <Check className="size-3.5 text-status-success" />
+                ) : (
+                  <Copy className="size-3.5" />
+                )}
+                {pickupCopied ? t("已复制") : t("复制指令")}
+              </Button>
+            ) : null}
+            {moreMenuButton}
+          </div>
+        </div>
+      </div>
 
-      <CardContent className="px-5 pt-2 pb-5">{bodyContent}</CardContent>
-    </Card>
+      {/* 任务详情独立滚动区（使用悬浮滚动条，避免展开折叠项时挤占内容宽度导致重排） */}
+      <ScrollArea className="min-h-0 flex-1 [&>[data-slot=scroll-area-viewport]>div]:!block">
+        <div className="mx-auto flex w-full max-w-[820px] min-w-0 flex-col gap-4 px-5 py-4">
+          {bodyContent}
+        </div>
+      </ScrollArea>
+
+      {/* 固定底部决策操作栏（审批 / 验收 / 合并 / 回复 / 接单永不被滚动遮挡） */}
+      {stickyActionBar ? (
+        <div className="shrink-0 border-t border-border bg-surface-rail/75 px-5 py-3">
+          <div className="mx-auto w-full max-w-[820px]">{stickyActionBar}</div>
+        </div>
+      ) : null}
+    </div>
   );
 }

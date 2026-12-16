@@ -90,12 +90,14 @@ function formatTime(iso: string, language: string) {
 
 function defaultScopesFromPolicy(snapshot: Snapshot): AgentTokenScopes {
   const policy = snapshot.file_access;
+  const canRead = !!policy && policy.read !== "off";
+  const canWrite = !!policy && policy.write !== "off";
   return {
     search: !!policy && policy.search !== "off",
-    read: !!policy && policy.read !== "off",
-    write: !!policy && policy.write !== "off",
+    read: canRead,
+    write: canWrite,
     exec: snapshot.exec_enabled,
-    agent_tasks: false,
+    agent_tasks: Boolean(snapshot.agent_tasks?.enabled && canRead && canWrite),
   };
 }
 
@@ -385,6 +387,12 @@ export default function AgentConnection({
     read: !!policy && policy.read !== "off",
     write: !!policy && policy.write !== "off",
     exec: execSupported && execEnabled,
+    agent_tasks: Boolean(
+      snapshot.agent_tasks?.enabled &&
+      policy &&
+      policy.read !== "off" &&
+      policy.write !== "off",
+    ),
   };
 
   const openCreateDialog = () => {
@@ -487,7 +495,9 @@ export default function AgentConnection({
       write: globalAllows.write ? editor.scopes.write : false,
       exec: globalAllows.exec ? editor.scopes.exec
         : snapshot.sandbox_backend === "unsupported" && !!editor.token?.scopes.exec,
-      agent_tasks: Boolean(editor.token?.scopes.agent_tasks),
+      agent_tasks: globalAllows.agent_tasks
+        ? Boolean(editor.scopes.agent_tasks)
+        : Boolean(editor.token?.scopes.agent_tasks),
     };
     if (
       !effectiveSubmittedScopes.search &&
@@ -771,6 +781,7 @@ export default function AgentConnection({
                   if (token.effective_read) caps.push(t("读取"));
                   if (token.effective_write) caps.push(t("写入"));
                   if (token.effective_exec) caps.push(t("命令"));
+                  if (token.effective_agent_tasks && snapshot.agent_tasks?.enabled) caps.push(t("协作"));
 
                   const copyInstrButton = (
                     <Button
@@ -934,7 +945,7 @@ export default function AgentConnection({
 
       {/* 新建 / 编辑令牌弹窗 */}
       <Dialog open={editor !== null} onOpenChange={(open) => { if (!open && !busy) setEditor(null); }}>
-        <DialogContent className="max-h-[90vh] max-w-lg gap-4 overflow-y-auto rounded-xl">
+        <DialogContent className="max-h-[90vh] max-w-2xl gap-4 overflow-y-auto rounded-xl">
           <DialogHeader className="gap-1.5">
             <DialogTitle className="text-base font-bold">
               {editor?.mode === "edit" ? t("编辑 Muse 令牌") : t("新建 Muse 专用令牌")}
@@ -993,6 +1004,7 @@ export default function AgentConnection({
                     ["read", t("读取与列目录"), globalAllows.read],
                     ["write", t("写入与建目录"), globalAllows.write],
                     ...(execSupported ? [["exec", t("执行本机命令"), globalAllows.exec] as const] : []),
+                    ["agent_tasks", t("派发协作任务"), globalAllows.agent_tasks],
                   ] as const).map(([key, label, globalOn]) => {
                     const checkedValue = Boolean(editor.scopes[key]);
                     const rowContent = (
@@ -1022,7 +1034,9 @@ export default function AgentConnection({
                         <Tooltip key={key}>
                           <TooltipTrigger asChild>{rowContent}</TooltipTrigger>
                           <TooltipContent>
-                            {t("需先在「权限」开启总开关")}
+                            {key === "agent_tasks"
+                              ? t("需先开启本地读写权限，并保持本机 Agent 协作处于开启状态")
+                              : t("需先在「权限」开启总开关")}
                           </TooltipContent>
                         </Tooltip>
                       );
@@ -1100,7 +1114,7 @@ export default function AgentConnection({
       {/* 一次性明文展示弹窗 */}
       <Dialog open={revealed !== null} onOpenChange={(open) => { if (!open) { setRevealed(null); setRevealCopyError(null); clearCopiedFeedback(); } }}>
         <DialogContent
-          className="max-w-lg gap-4 rounded-xl"
+          className="max-w-2xl gap-4 rounded-xl"
           onPointerDownOutside={(event) => event.preventDefault()}
         >
           <DialogHeader className="gap-1.5">

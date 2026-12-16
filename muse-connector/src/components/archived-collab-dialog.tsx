@@ -167,11 +167,12 @@ export default function ArchivedCollabDialog({
       .then(() => void loadTasks());
   };
 
-  const handleTrashSpace = (space: TaskSpaceSummary, label: string) => {
+  const handleTrashSpace = (space: TaskSpaceSummary) => {
     confirm({
-      title: trash.confirmSpaceTitle(label),
+      title: trash.confirmSpaceTitle,
       description: trash.confirmSpaceDesc,
       action: trash.moveSystem,
+      variant: "danger",
       execute: async () => {
         const res = await bridge.run<PurgeArchivedOutcome>(
           trash.movingStatus,
@@ -217,6 +218,7 @@ export default function ArchivedCollabDialog({
       title: trash.confirmTaskTitle,
       description: hasUnmerged ? trash.unmergedPatchNote : trash.confirmTaskDesc,
       action: trash.moveSystem,
+      variant: "danger",
       execute: async () => {
         const res = await bridge.run<TaskDeleteOutcome>(
           trash.movingStatus,
@@ -246,6 +248,7 @@ export default function ArchivedCollabDialog({
       title: trash.confirmPurgeTitle,
       description: trash.confirmPurgeDesc,
       action: trash.moveSystem,
+      variant: "danger",
       execute: async () => {
         const res = await bridge.run<PurgeArchivedOutcome>(
           t("正在清理已归档任务"),
@@ -276,7 +279,7 @@ export default function ArchivedCollabDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex max-h-[85vh] max-w-[760px] flex-col gap-0 overflow-hidden rounded-2xl p-0">
+      <DialogContent className="flex max-h-[86vh] max-w-3xl flex-col gap-0 overflow-hidden rounded-2xl p-0">
         <DialogHeader className="border-b px-6 py-5 pr-12 text-left">
           <DialogTitle className="text-base">{t("已归档的协作")}</DialogTitle>
           <DialogDescription className="text-xs">
@@ -324,8 +327,8 @@ export default function ArchivedCollabDialog({
           </div>
         </div>
 
-        {/* 归档分组列表 */}
-        <div className="flex min-h-[260px] flex-1 flex-col gap-5 overflow-y-auto px-6 py-4">
+        {/* 归档分组列表（匹配 Figma 07c：每个空间头与下属任务合为一张完整圆角边框卡片） */}
+        <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-6 py-4">
           {loading && allTasks.length === 0 ? (
             <div className="flex flex-1 items-center justify-center py-12 text-xs text-muted-foreground">
               {t("正在加载")}
@@ -341,9 +344,9 @@ export default function ArchivedCollabDialog({
             </div>
           ) : (
             filteredGroups.map((group) => (
-              <div key={group.space.space_id} className="flex flex-col gap-2">
+              <div key={group.space.space_id} className="flex flex-col overflow-hidden rounded-xl border border-border">
                 {/* 空间分组头 */}
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-muted/35 px-3 py-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/45 px-3.5 py-2.5">
                   <div className="flex min-w-0 items-center gap-2">
                     <FolderKanban className="size-4 shrink-0 text-muted-foreground" />
                     <span className="truncate text-xs font-medium text-foreground">
@@ -360,7 +363,7 @@ export default function ArchivedCollabDialog({
                         variant="ghost"
                         disabled={busy}
                         className="h-7 px-2.5 text-xs text-status-error hover:text-status-error"
-                        onClick={() => handleTrashSpace(group.space, group.spaceLabel)}
+                        onClick={() => handleTrashSpace(group.space)}
                       >
                         {trash.moveShort}
                       </Button>
@@ -379,11 +382,11 @@ export default function ArchivedCollabDialog({
 
                 {/* 空间下的任务行 */}
                 {group.tasks.length === 0 ? (
-                  <p className="px-3 py-1 text-caption text-muted-foreground">
+                  <p className="bg-background/60 px-3.5 py-3 text-caption text-muted-foreground">
                     {t("此空间下暂无归档任务。")}
                   </p>
                 ) : (
-                  <div className="flex flex-col divide-y divide-border/60 rounded-lg border">
+                  <div className="flex flex-col divide-y divide-border/70 bg-background/60">
                     {group.tasks.map((task) => {
                       const meta = statusMeta(t, task.status);
                       const originLabel =

@@ -1,4 +1,4 @@
-import type { Translate } from "@/lib/i18n";
+import type { Language, Translate } from "@/lib/i18n";
 import type { AgentTaskStatus, TaskDetailView, TaskEndpoint } from "@/lib/use-bridge";
 
 export const TERMINAL_STATUSES: ReadonlySet<AgentTaskStatus> = new Set([
@@ -12,6 +12,7 @@ export const TERMINAL_STATUSES: ReadonlySet<AgentTaskStatus> = new Set([
   "escalated_to_user",
 ]);
 
+/** 需要本机用户立即拍板/介入的状态（不含等待远端 Muse 签收的 awaiting_muse_ack） */
 export const ATTENTION_STATUSES: ReadonlySet<AgentTaskStatus> = new Set([
   "awaiting_approval",
   "awaiting_plan_review",
@@ -19,7 +20,6 @@ export const ATTENTION_STATUSES: ReadonlySet<AgentTaskStatus> = new Set([
   "awaiting_review",
   "escalated_to_user",
   "blocked_by_dependency",
-  "awaiting_muse_ack",
 ]);
 
 export const REQUEUEABLE_STATUSES: ReadonlySet<AgentTaskStatus> = new Set([
@@ -52,6 +52,14 @@ export function canRequeueTask(task: Pick<TaskDetailView, "direction" | "status"
   return !isReverseHandoff(task) && REQUEUEABLE_STATUSES.has(task.status);
 }
 
+export function hasPendingWorktreeMerge(
+  task: Pick<TaskDetailView, "worktree_branch" | "worktree_cleaned" | "worktree_merged" | "worktree_has_unmerged">,
+): boolean {
+  return Boolean(
+    task.worktree_branch && !task.worktree_cleaned && !task.worktree_merged && task.worktree_has_unmerged,
+  );
+}
+
 export function needsUserAttention(
   status: AgentTaskStatus,
   hostRestartedStale = false,
@@ -82,9 +90,9 @@ export function statusMeta(
     case "waiting_dependencies":
       return { label: t("等待前置"), variant: "secondary", textClass: "text-muted-foreground" };
     case "blocked_by_dependency":
-      return { label: t("前置异常暂停"), variant: "warning", textClass: "text-status-warning" };
+      return { label: t("前置未通过"), variant: "warning", textClass: "text-status-warning" };
     case "awaiting_muse_ack":
-      return { label: t("待 Muse 签收"), variant: "warning", textClass: "text-status-warning" };
+      return { label: t("待 Muse 签收"), variant: "outline", textClass: "text-muted-foreground" };
     case "muse_acked":
       return { label: t("Muse 已签收"), variant: "secondary", textClass: "text-muted-foreground" };
     case "awaiting_approval":
@@ -107,11 +115,14 @@ export function statusMeta(
     case "escalated_to_user":
       return { label: t("需人工介入"), variant: "danger", textClass: "text-status-error" };
     case "failed":
+      return { label: t("执行失败"), variant: "danger", textClass: "text-status-error" };
     case "timed_out":
+      return { label: t("执行超时"), variant: "danger", textClass: "text-status-error" };
     case "denied":
-      return { label: t("已终止"), variant: "danger", textClass: "text-status-error" };
-    case "cancelled":
+      return { label: t("已拒绝"), variant: "danger", textClass: "text-status-error" };
     case "expired":
+      return { label: t("确认已超时"), variant: "outline", textClass: "text-muted-foreground" };
+    case "cancelled":
       return { label: t("已取消"), variant: "outline", textClass: "text-muted-foreground" };
   }
 }
@@ -124,6 +135,289 @@ export function sortActiveTasks(tasks: TaskDetailView[]): TaskDetailView[] {
     else others.push(task);
   }
   return [...attention, ...others];
+}
+
+export function formatEventKind(t: Translate, kind: string): string {
+  switch (kind) {
+    case "submitted":
+      return t("提交任务");
+    case "handoff_submitted":
+      return t("提交反向交接");
+    case "approved":
+      return t("已同意放行");
+    case "denied":
+      return t("已拒绝");
+    case "claimed":
+      return t("Agent 已认领");
+    case "plan_submitted":
+      return t("提交修改方案");
+    case "plan_approved":
+      return t("方案已批准");
+    case "plan_rejected":
+      return t("方案已打回");
+    case "clarification_asked":
+      return t("发起澄清提问");
+    case "clarification_answered":
+      return t("已答复澄清");
+    case "result_submitted":
+      return t("提交执行结果");
+    case "accepted":
+      return t("验收通过");
+    case "revision_requested":
+      return t("要求返工修改");
+    case "escalated_to_user":
+      return t("达到返工上限，转人工处理");
+    case "cancelled":
+      return t("已取消");
+    case "expired":
+      return t("审批已超时");
+    case "timed_out":
+      return t("执行已超时");
+    case "worktree_merged":
+      return t("副本已合并到主目录");
+    case "worktree_discarded":
+      return t("已清理隔离副本");
+    case "worker_released":
+    case "requeued":
+      return t("已释放认领，重新入队");
+    case "worker_update":
+      return t("Agent 进度更新");
+    case "message_posted":
+      return t("发送往来消息");
+    case "muse_acked":
+      return t("Muse 已签收");
+    case "waiting_dependencies":
+      return t("等待前置任务完成");
+    case "dependencies_satisfied":
+      return t("前置依赖已就绪");
+    case "blocked_by_dependency":
+      return t("前置异常触发熔断");
+    case "dependency_unblocked":
+      return t("已解除前置熔断");
+    case "host_restarted_while_active":
+      return t("主机或应用重启，原会话可能已断开");
+    case "claim_interrupted":
+      return t("准备工作区时中断");
+    case "revoked_by_token":
+    case "revoked_all":
+      return t("因令牌撤销而中止");
+    default:
+      return kind;
+  }
+}
+
+export function formatEventActor(t: Translate, actor: string): string {
+  if (actor === "desktop:local" || actor.startsWith("user:")) return t("你");
+  if (actor.startsWith("remote:")) return t("远程审批台");
+  if (actor.startsWith("muse:")) return actor.slice(5) || "Muse";
+  if (actor.startsWith("worker:")) return actor.slice(7) || t("本机 Agent");
+  if (actor.startsWith("system:")) return t("系统");
+  return actor;
+}
+
+/** 为待接取任务生成可直接粘贴到本机 Agent（Claude / Codex / Antigravity / Cursor）的精准接单指令 */
+export function buildAgentPickupPrompt(
+  language: Language,
+  task: TaskDetailView,
+  spaceLabel: string,
+): string {
+  const isResume = Boolean(task.previous_attempt);
+  const cwdHint = task.effective_cwd || task.source_cwd;
+  if (language === "en") {
+    return [
+      `Please claim and complete MuseLink task \`${task.task_id}\` ("${task.spec.title}") via the \`muselink\` MCP server.`,
+      `- Space: ${spaceLabel}`,
+      cwdHint ? `- Working directory: ${cwdHint}` : null,
+      isResume
+        ? "- Note: This task was handed off from a previous attempt with its isolated worktree preserved. Inspect `previous_attempt` and existing changes after calling `muselink_claim_task` before continuing."
+        : "- Call `muselink_claim_task` directly with this `task_id`, follow `require_plan_review` and `out_of_scope` boundaries, and report results via `muselink_submit_result`.",
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+  if (language === "ja") {
+    return [
+      `\`muselink\` MCP サーバー経由で MuseLink タスク \`${task.task_id}\`（「${task.spec.title}」）を受注して進めてください。`,
+      `- スペース: ${spaceLabel}`,
+      cwdHint ? `- 作業ディレクトリ: ${cwdHint}` : null,
+      isResume
+        ? "- 補足: 前任セッションからの引き継ぎタスクで、独立コピー（Worktree）の途中作業が保持されています。`muselink_claim_task` 後に `previous_attempt` と既存変更を確認してから続行してください。"
+        : "- この `task_id` を指定して `muselink_claim_task` を呼び出し、`require_plan_review` と `out_of_scope` の境界を守って完了後に `muselink_submit_result` で報告してください。",
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+  if (language === "ko") {
+    return [
+      `\`muselink\` MCP 서버를 통해 MuseLink 작업 \`${task.task_id}\`("${task.spec.title}")을 수락하고 진행해 주세요.`,
+      `- 스페이스: ${spaceLabel}`,
+      cwdHint ? `- 작업 디렉터리: ${cwdHint}` : null,
+      isResume
+        ? "- 참고: 이전 세션에서 인계된 작업이며 독립 복사본(Worktree)의 기존 변경 사항이 유지되어 있습니다. `muselink_claim_task` 호출 후 `previous_attempt`와 현재 변경분을 확인하고 이어서 완료해 주세요."
+        : "- 이 `task_id`로 바로 `muselink_claim_task`를 호출하고 `require_plan_review`와 `out_of_scope` 경계를 지켜 완료 후 `muselink_submit_result`로 보고해 주세요.",
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+  return [
+    `请通过 \`muselink\` MCP 接取并完成 MuseLink 任务 \`${task.task_id}\`（「${task.spec.title}」）。`,
+    `- 所属空间：${spaceLabel}`,
+    cwdHint ? `- 目标目录：${cwdHint}` : null,
+    isResume
+      ? "- 说明：这是前任会话交棒的任务，已保留原有独立副本与半成品改动；请先调用 `muselink_claim_task` 查看 `previous_attempt`、历史往来消息与现有变更再继续完成。"
+      : "- 请直接传入此 `task_id` 调用 `muselink_claim_task`，遵守 `require_plan_review` 与 `out_of_scope` 边界，完成后调用 `muselink_submit_result` 提交结果。",
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+/** 为指定任务空间生成按空间范围接单的精准指令，避免跨空间混接无关任务 */
+export function buildSpacePickupPrompt(
+  language: Language,
+  spaceId: string,
+  spaceLabel: string,
+): string {
+  if (language === "en") {
+    return [
+      `Please check queued MuseLink tasks in space "${spaceLabel}" (\`space_id: "${spaceId}"\`) via the \`muselink\` MCP server.`,
+      `- Call \`muselink_list_tasks\` with \`space_id: "${spaceId}"\` and \`status: "queued"\`.`,
+      "- Pick one ready task at a time via `muselink_claim_task`, follow its `out_of_scope` and `require_plan_review` rules, and report results via `muselink_submit_result`.",
+    ].join("\n");
+  }
+  if (language === "ja") {
+    return [
+      `\`muselink\` MCP サーバー経由でスペース「${spaceLabel}」（\`space_id: "${spaceId}"\`）の受注待ちタスクを確認してください。`,
+      `- \`space_id: "${spaceId}"\`・\`status: "queued"\` を指定して \`muselink_list_tasks\` を呼び出してください。`,
+      "- 実行可能なタスクを 1 件ずつ `muselink_claim_task` で受注し、境界と計画確認ルールを守って `muselink_submit_result` で完了報告してください。",
+    ].join("\n");
+  }
+  if (language === "ko") {
+    return [
+      `\`muselink\` MCP 서버를 통해 스페이스 "${spaceLabel}"(\`space_id: "${spaceId}"\`)의 대기 작업을 확인해 주세요.`,
+      `- \`space_id: "${spaceId}"\`, \`status: "queued"\` 조건으로 \`muselink_list_tasks\`를 호출하세요.`,
+      "- 준비된 작업을 하나씩 `muselink_claim_task`로 수락하고 경계와 계획 검토 규칙을 지켜 `muselink_submit_result`로 제출해 주세요.",
+    ].join("\n");
+  }
+  return [
+    `请通过 \`muselink\` MCP 查看空间「${spaceLabel}」（\`space_id: "${spaceId}"\`）中已就绪的待接任务。`,
+    `- 调用 \`muselink_list_tasks\` 时请传入 \`space_id: "${spaceId}"\` 与 \`status: "queued"\`，只处理此空间内的任务。`,
+    "- 按顺序一次认领一条任务（`muselink_claim_task`），遵守 `require_plan_review` 与 `out_of_scope` 边界，完成后通过 `muselink_submit_result` 提交。",
+  ].join("\n");
+}
+
+/** 为失败 / 超时 / 需人工介入的任务生成结构化排障提示词（分别面向 Muse 或本机 Agent） */
+export function buildTroubleshootPrompt(
+  language: Language,
+  task: TaskDetailView,
+  spaceLabel: string,
+  target: "muse" | "agent",
+  statusLabel: string,
+  reasonText: string,
+): string {
+  const cwdHint = task.effective_cwd || task.source_cwd;
+  const workerLabel =
+    task.worker?.worker_name ?? task.worker?.worker_kind ?? null;
+  const failedRuns = (task.latest_result?.verification_runs ?? [])
+    .filter((run) => run.exit_code !== 0)
+    .slice(0, 3)
+    .map((run) => `\`${run.command}\` (exit ${run.exit_code})`);
+  const recentEvents = task.events
+    .slice(-5)
+    .map((ev) => `#${ev.seq} ${ev.kind}${ev.detail ? `: ${ev.detail}` : ""}`);
+
+  if (language === "en") {
+    const intro =
+      target === "muse"
+        ? `MuseLink task \`${task.task_id}\` ("${task.spec.title}") ended in status "${statusLabel}". Please help diagnose the root cause and decide whether to adjust the requirements/plan or dispatch a follow-up task.`
+        : `MuseLink task \`${task.task_id}\` ("${task.spec.title}") ended in status "${statusLabel}". Please inspect the local workspace, diagnose the root cause, and propose or prepare a fix.`;
+    return [
+      intro,
+      `- Space: ${spaceLabel} (\`${task.space_id}\`)`,
+      `- Status: ${statusLabel} (\`${task.status}\`)`,
+      workerLabel ? `- Last worker: ${workerLabel}` : null,
+      cwdHint ? `- Working directory: ${cwdHint}` : null,
+      task.worktree_branch && !task.worktree_cleaned
+        ? `- Preserved worktree branch: \`${task.worktree_branch}\``
+        : null,
+      reasonText ? `- Failure / stop reason: ${reasonText}` : null,
+      failedRuns.length > 0 ? `- Failed checks: ${failedRuns.join("; ")}` : null,
+      recentEvents.length > 0
+        ? `- Recent events:\n${recentEvents.map((e) => `  - ${e}`).join("\n")}`
+        : null,
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+
+  if (language === "ja") {
+    const intro =
+      target === "muse"
+        ? `MuseLink タスク \`${task.task_id}\`（「${task.spec.title}」）が「${statusLabel}」になりました。原因の切り分けと、要件の見直し・再割り当てが必要か判断を手伝ってください。`
+        : `MuseLink タスク \`${task.task_id}\`（「${task.spec.title}」）が「${statusLabel}」になりました。ローカル環境と作業ディレクトリを確認して原因を特定し、修正方針を提示してください。`;
+    return [
+      intro,
+      `- スペース: ${spaceLabel}（\`${task.space_id}\`）`,
+      `- 状態: ${statusLabel}（\`${task.status}\`）`,
+      workerLabel ? `- 担当 Agent: ${workerLabel}` : null,
+      cwdHint ? `- 作業ディレクトリ: ${cwdHint}` : null,
+      task.worktree_branch && !task.worktree_cleaned
+        ? `- 保持中の独立ブランチ: \`${task.worktree_branch}\``
+        : null,
+      reasonText ? `- エラー / 停止理由: ${reasonText}` : null,
+      failedRuns.length > 0 ? `- 失敗した検証コマンド: ${failedRuns.join("; ")}` : null,
+      recentEvents.length > 0
+        ? `- 直近イベント:\n${recentEvents.map((e) => `  - ${e}`).join("\n")}`
+        : null,
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+
+  if (language === "ko") {
+    const intro =
+      target === "muse"
+        ? `MuseLink 작업 \`${task.task_id}\`("${task.spec.title}")가 "${statusLabel}" 상태로 종료되었습니다. 원인을 진단하고 요구사항 조정이나 재할당이 필요한지 판단해 주세요.`
+        : `MuseLink 작업 \`${task.task_id}\`("${task.spec.title}")가 "${statusLabel}" 상태로 종료되었습니다. 로컬 작업 디렉터리와 오류 내용을 확인해 근본 원인을 진단하고 해결 방안을 제시해 주세요.`;
+    return [
+      intro,
+      `- 스페이스: ${spaceLabel}(\`${task.space_id}\`)`,
+      `- 상태: ${statusLabel}(\`${task.status}\`)`,
+      workerLabel ? `- 실행 Agent: ${workerLabel}` : null,
+      cwdHint ? `- 작업 디렉터리: ${cwdHint}` : null,
+      task.worktree_branch && !task.worktree_cleaned
+        ? `- 유지 중인 독립 브랜치: \`${task.worktree_branch}\``
+        : null,
+      reasonText ? `- 실패 / 중단 사유: ${reasonText}` : null,
+      failedRuns.length > 0 ? `- 실패한 검증 명령: ${failedRuns.join("; ")}` : null,
+      recentEvents.length > 0
+        ? `- 최근 이벤트:\n${recentEvents.map((e) => `  - ${e}`).join("\n")}`
+        : null,
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+
+  const intro =
+    target === "muse"
+      ? `MuseLink 任务 \`${task.task_id}\`（「${task.spec.title}」）当前状态为「${statusLabel}」。请帮我排查根因，并判断是否需要调整任务要求、补充条件或重新派发。`
+      : `MuseLink 任务 \`${task.task_id}\`（「${task.spec.title}」）当前状态为「${statusLabel}」。请结合本机目录与报错现场排查根因，并给出修复方案或继续处理建议。`;
+  return [
+    intro,
+    `- 所属空间：${spaceLabel}（\`${task.space_id}\`）`,
+    `- 当前状态：${statusLabel}（\`${task.status}\`）`,
+    workerLabel ? `- 执行 Agent：${workerLabel}` : null,
+    cwdHint ? `- 目标目录：${cwdHint}` : null,
+    task.worktree_branch && !task.worktree_cleaned
+      ? `- 保留的独立副本分支：\`${task.worktree_branch}\``
+      : null,
+    reasonText ? `- 失败 / 终止原因：${reasonText}` : null,
+    failedRuns.length > 0 ? `- 失败的验证命令：${failedRuns.join("；")}` : null,
+    recentEvents.length > 0
+      ? `- 最近事件记录：\n${recentEvents.map((e) => `  - ${e}`).join("\n")}`
+      : null,
+  ]
+    .filter(Boolean)
+    .join("\n");
 }
 
 /** 平台感知的回收站 / 废纸篓称谓（macOS 使用废纸篓，Windows/Linux 使用回收站） */
@@ -141,22 +435,23 @@ export function trashCopy(t: Translate, platform?: string | null) {
       isMac
         ? t("已移至系统废纸篓（含未合并代码补丁，释放 {0}）", size)
         : t("已移至系统回收站（含未合并代码补丁，释放 {0}）", size),
-    confirmTaskTitle: isMac ? t("将任务移至系统废纸篓？") : t("将任务移至系统回收站？"),
+    confirmTaskTitle: isMac ? t("将此任务移至系统废纸篓？") : t("将此任务移至系统回收站？"),
     confirmTaskDesc: isMac
-      ? t("任务记录与交接文件会以可读名称移入系统废纸篓，你可以随时从系统废纸篓找回；系统审计日志不受影响。")
-      : t("任务记录与交接文件会以可读名称移入系统回收站，你可以随时从系统回收站找回；系统审计日志不受影响。"),
+      ? t("任务记录与交接文件将移入系统废纸篓（可随时找回），审计日志不受影响。")
+      : t("任务记录与交接文件将移入系统回收站（可随时找回），审计日志不受影响。"),
     unmergedPatchNote: isMac
       ? t("注意：该隔离副本尚有未合并改动。清理前会自动导出 unmerged-changes.patch 补丁随任务包一起移入系统废纸篓，以便事后找回。")
       : t("注意：该隔离副本尚有未合并改动。清理前会自动导出 unmerged-changes.patch 补丁随任务包一起移入系统回收站，以便事后找回。"),
-    confirmSpaceTitle: (name: string) =>
-      isMac ? t("将空间「{0}」移至系统废纸篓？", name) : t("将空间「{0}」移至系统回收站？", name),
+    confirmSpaceTitle: isMac
+      ? t("将此已归档空间移至系统废纸篓？")
+      : t("将此已归档空间移至系统回收站？"),
     confirmSpaceDesc: isMac
-      ? t("此空间下的已归档任务记录与交接文件将移入系统废纸篓（可随时找回）。带有未合并代码副本的任务将自动跳过保护。")
-      : t("此空间下的已归档任务记录与交接文件将移入系统回收站（可随时找回）。带有未合并代码副本的任务将自动跳过保护。"),
-    confirmPurgeTitle: isMac ? t("将全部已归档协作移至系统废纸篓？") : t("将全部已归档协作移至系统回收站？"),
+      ? t("此空间下的已归档任务记录与交接文件将移入系统废纸篓（可随时找回）。含未合并代码副本的任务会自动跳过保护。")
+      : t("此空间下的已归档任务记录与交接文件将移入系统回收站（可随时找回）。含未合并代码副本的任务会自动跳过保护。"),
+    confirmPurgeTitle: t("清空全部已归档协作？"),
     confirmPurgeDesc: isMac
-      ? t("所有已归档空间与任务的记录及交接文件将移入系统废纸篓（可随时找回）。带有未合并代码副本的任务将自动跳过保护。")
-      : t("所有已归档空间与任务的记录及交接文件将移入系统回收站（可随时找回）。带有未合并代码副本的任务将自动跳过保护。"),
+      ? t("所有已归档空间与任务的记录及交接文件将移入系统废纸篓（可随时找回）。含未合并代码副本的任务会自动跳过保护。")
+      : t("所有已归档空间与任务的记录及交接文件将移入系统回收站（可随时找回）。含未合并代码副本的任务会自动跳过保护。"),
     purgedSuccess: (count: number, size: string) =>
       isMac
         ? t("已将 {0} 条归档任务移至系统废纸篓（释放 {1}）", count, size)

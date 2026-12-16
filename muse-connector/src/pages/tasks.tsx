@@ -6,7 +6,6 @@ import { toast } from "sonner";
 import { useLanguage } from "@/lib/i18n";
 import { isCollabBriefSynced, markCollabBriefSynced } from "@/lib/agent-setup";
 import type { Confirmation } from "@/components/feedback";
-import { LocalMcpDialog } from "@/components/local-mcp-card";
 import { TaskCanvas } from "@/components/tasks/task-canvas";
 import { TaskDetail } from "@/components/tasks/task-detail";
 import { isReverseHandoff, trashCopy } from "@/components/tasks/task-meta";
@@ -34,11 +33,17 @@ import {
 export default function TasksPage({
   bridge,
   confirm,
+  focusTaskRequest,
+  onConsumeFocusTask,
   onManageTokens,
+  onOpenMcpModal,
 }: {
   bridge: BridgeModel;
   confirm: (value: Confirmation) => void;
+  focusTaskRequest?: { taskId: string | null; nonce: number } | null;
+  onConsumeFocusTask?: () => void;
   onManageTokens?: () => void;
+  onOpenMcpModal?: () => void;
 }) {
   const { t, diagnostic } = useLanguage();
   const snap = bridge.snapshot;
@@ -58,11 +63,12 @@ export default function TasksPage({
   const [viewMode, setViewMode] = useState<"list" | "canvas">("list");
   const [allTasks, setAllTasks] = useState<TaskDetailView[]>([]);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [mobileShowDetail, setMobileShowDetail] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [mcpModalOpen, setMcpModalOpen] = useState(false);
   const [briefNoticeDismissed, setBriefNoticeDismissed] = useState(() =>
     isCollabBriefSynced(profileKey),
   );
+  const openMcp = () => onOpenMcpModal?.();
 
   // 新建空间 / 编辑空间上下文弹窗状态
   const [spaceDialog, setSpaceDialog] = useState<{
@@ -173,6 +179,24 @@ export default function TasksPage({
     return pool.find((item) => item.task_id === selectedTaskId) ?? null;
   }, [viewMode, canvasTasks, visibleActiveTasks, selectedTaskId]);
 
+  useEffect(() => {
+    if (!focusTaskRequest) return;
+    if (focusTaskRequest.taskId) {
+      const target = allTasks.find((item) => item.task_id === focusTaskRequest.taskId);
+      if (target) {
+        setViewMode("list");
+        setSelectedSpaceId(target.space_id);
+        setSelectedTaskId(target.task_id);
+        setMobileShowDetail(true);
+        onConsumeFocusTask?.();
+      } else if (!loading) {
+        void loadTasks();
+      }
+    } else {
+      onConsumeFocusTask?.();
+    }
+  }, [focusTaskRequest, allTasks, loading, loadTasks, onConsumeFocusTask]);
+
   if (!snap) return null;
 
   const currentSpace =
@@ -198,6 +222,7 @@ export default function TasksPage({
   const handleSelectTaskFromTree = (taskId: string, spaceId: string) => {
     setSelectedSpaceId(spaceId);
     setSelectedTaskId(taskId);
+    setMobileShowDetail(true);
   };
 
   const openCreateSpace = () => {
@@ -287,11 +312,12 @@ export default function TasksPage({
       });
   };
 
-  const handleDeleteSpace = (spaceId: string, spaceName: string) => {
+  const handleDeleteSpace = (spaceId: string) => {
     confirm({
-      title: t("删除空间「{0}」？", spaceName),
-      description: t("空间内已结束的历史任务会保留并移回「默认空间」，不会丢失文件。"),
+      title: t("删除此任务空间？"),
+      description: t("仅删除该空间分组；空间内已结束的历史任务与文件都会保留，并自动移回「默认空间」。"),
       action: t("删除空间"),
+      variant: "danger",
       execute: async () => {
         const res = await bridge.run(
           t("正在删除任务空间"),
@@ -345,15 +371,16 @@ export default function TasksPage({
 
   const handleUnblock = (task: TaskDetailView) => {
     confirm({
-      title: t("解除任务「{0}」的前置熔断？", task.spec.title),
-      description: t("解除后将不再等待异常的上游前置，任务会重新回到待接取状态。"),
-      action: t("解除熔断"),
+      title: t("忽略前置异常并继续？"),
+      description: t("前置任务尚未完成。继续后将跳过等待，此任务会进入待接取状态，可由本机 Agent 直接处理。"),
+      action: t("继续任务"),
+      variant: "warning",
       execute: async () => {
         const res = await bridge.run(
-          t("正在解除前置熔断"),
+          t("正在跳过前置等待"),
           "unblock_agent_task",
           { taskId: task.task_id },
-          t("已解除前置熔断"),
+          t("已跳过前置等待，任务进入待接取"),
         );
         await loadTasks();
         return res.ok;
@@ -363,15 +390,15 @@ export default function TasksPage({
 
   const handleRequeue = (task: TaskDetailView) => {
     confirm({
-      title: t("释放任务「{0}」的当前认领？", task.spec.title),
-      description: t("将解绑当前 Agent 会话并重新开放接取；已有独立副本改动与上下文会保留，供新的 Agent 无缝接手。"),
-      action: t("释放认领"),
+      title: t("更换执行此任务的 Agent？"),
+      description: t("会断开当前 Agent 的连接并重新开放接取；已有代码改动、方案与沟通记录会完整保留，方便新 Agent 接着做。"),
+      action: t("确认更换"),
       execute: async () => {
         const res = await bridge.run(
-          t("正在释放任务认领"),
+          t("正在准备更换 Agent"),
           "requeue_agent_task",
-          { taskId: task.task_id, reason: "released by user" },
-          t("已释放认领，等待重新接取"),
+          { taskId: task.task_id, reason: "handed off by user to another agent" },
+          t("已开放接手，可复制任务指令给新 Agent"),
         );
         await loadTasks();
         return res.ok;
@@ -406,9 +433,10 @@ export default function TasksPage({
 
   const handleCancel = (task: TaskDetailView) => {
     confirm({
-      title: t("取消任务「{0}」？", task.spec.title),
-      description: t("任务将立即标记为已取消，本机 Agent 将不再写入此任务。"),
+      title: t("取消此任务？"),
+      description: t("取消后本机 Agent 将停止处理此任务；已产生的记录和副本文件会保留，可后续清理。"),
       action: t("取消任务"),
+      variant: "danger",
       execute: async () => {
         const res = await bridge.run(
           t("正在取消任务"),
@@ -493,11 +521,8 @@ export default function TasksPage({
 
   const handleMergeWorktree = (task: TaskDetailView) => {
     confirm({
-      title: t("合并改动到主目录？"),
-      description: t(
-        "将把隔离副本分支 {0} 合并至原仓库当前分支。请确保原仓库工作区干净且副本内改动已提交。",
-        task.worktree_branch ?? "",
-      ),
+      title: t("将改动合并到主目录？"),
+      description: t("会把本次独立副本中的代码改动合并回原项目当前分支。请先确认原项目没有未提交的本地修改。"),
       action: t("合并改动"),
       execute: async () => {
         const res = await bridge.run(
@@ -515,11 +540,12 @@ export default function TasksPage({
   const handleDiscardWorktree = (task: TaskDetailView) => {
     const alreadyMerged = task.worktree_merged;
     confirm({
-      title: alreadyMerged ? t("清理临时副本目录？") : t("放弃本次副本改动？"),
+      title: alreadyMerged ? t("清理临时副本？") : t("放弃未合并的代码改动？"),
       description: alreadyMerged
-        ? t("改动已合并至主目录，此操作仅删除临时副本目录与临时分支 {0}，不影响已合并的代码。", task.worktree_branch ?? "")
-        : t("将删除隔离代码副本目录与临时分支 {0}，不影响原仓库主工作区。", task.worktree_branch ?? ""),
-      action: alreadyMerged ? t("清理临时副本") : t("放弃副本"),
+        ? t("改动已合并回原项目，此操作只删除临时副本目录，不影响现有代码。")
+        : t("将删除此任务的独立副本及未合并改动，原项目文件不受影响。此操作无法撤销。"),
+      action: alreadyMerged ? t("清理副本") : t("放弃改动"),
+      variant: alreadyMerged ? "default" : "danger",
       execute: async () => {
         const res = await bridge.run(
           t("正在清理隔离副本"),
@@ -539,7 +565,9 @@ export default function TasksPage({
   const canvasInspectorNode = (
     <TaskDetail
       task={selectedTask}
+      allTasks={allTasks}
       mode="canvas"
+      spaceLabel={currentSpaceLabel}
       platform={snap.platform}
       busy={busy}
       replyText={replyText}
@@ -557,76 +585,85 @@ export default function TasksPage({
       onOpenHandoffFolder={handleOpenHandoffFolder}
       onMergeWorktree={handleMergeWorktree}
       onDiscardWorktree={handleDiscardWorktree}
-      onOpenMcpModal={() => setMcpModalOpen(true)}
+      onSelectDependencyTask={handleSelectTaskFromTree}
+      onOpenMcpModal={openMcp}
       onClose={() => setSelectedTaskId(null)}
     />
   );
 
   return (
-    <div className="flex flex-col gap-3.5">
-      {/* 仅在异常/未授权/手动关闭时展示轻量提醒条，正常就绪态零冗余横条 */}
-      {!enabled ? (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-status-warning/45 bg-banner-sandbox-bg/30 px-3.5 py-2.5 text-xs">
-          <span className="text-status-warning">
-            {t("本机 Agent 协作服务已关闭，开启后才能承接 Muse 派发的任务。")}
-          </span>
-          <Button size="sm" variant="outline" className="h-7 px-2.5 text-xs" onClick={() => setMcpModalOpen(true)}>
-            <Settings2 data-icon="inline-start" />
-            {t("配置 Agent 协作")}
-          </Button>
-        </div>
-      ) : eligibleMuseCount === 0 ? (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-status-warning/45 bg-banner-sandbox-bg/30 px-3.5 py-2.5 text-xs">
-          <div className="flex items-center gap-2 text-status-warning">
-            <KeyRound className="size-4 shrink-0" />
-            <span>{t("暂无具备本地读写权限的 Muse 令牌，请在「权限」与「连接」页完成基础授权。")}</span>
-          </div>
-          {onManageTokens ? (
-            <Button size="sm" variant="outline" className="h-7 px-2.5 text-xs" onClick={onManageTokens}>
-              {t("前往连接页")}
-              <ArrowRight data-icon="inline-end" />
-            </Button>
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      {/* 异常/未授权/旧版本提醒条（仅必要时占据极薄顶条，正常态 0 额外高度） */}
+      {!enabled || eligibleMuseCount === 0 || showLegacyBriefNotice ? (
+        <div className="flex shrink-0 flex-col gap-2 border-b border-border bg-surface-rail/65 px-4 py-2.5">
+          {!enabled ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-status-warning/45 bg-banner-sandbox-bg/30 px-3 py-2 text-xs">
+              <span className="text-status-warning">
+                {t("本机 Agent 协作服务已关闭，开启后才能承接 Muse 派发的任务。")}
+              </span>
+              <Button size="sm" variant="outline" className="h-7 px-2.5 text-xs" onClick={openMcp}>
+                <Settings2 data-icon="inline-start" />
+                {t("配置 Agent 协作")}
+              </Button>
+            </div>
+          ) : eligibleMuseCount === 0 ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-status-warning/45 bg-banner-sandbox-bg/30 px-3 py-2 text-xs">
+              <div className="flex items-center gap-2 text-status-warning">
+                <KeyRound className="size-4 shrink-0" />
+                <span>{t("暂无具备协作权限的 Muse 令牌，请在「权限」与「连接」页完成授权并开启协作。")}</span>
+              </div>
+              {onManageTokens ? (
+                <Button size="sm" variant="outline" className="h-7 px-2.5 text-xs" onClick={onManageTokens}>
+                  {t("前往连接页")}
+                  <ArrowRight data-icon="inline-end" />
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
+
+          {showLegacyBriefNotice ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted px-3 py-2 text-xs">
+              <div className="flex min-w-0 flex-1 items-center gap-2 text-foreground">
+                <Info className="size-4 shrink-0 text-muted-foreground" />
+                <span className="leading-snug">
+                  {t("若已有 Muse 是在旧版本接入的，请前往「连接」页重新复制接入说明发给 Muse，之后它才能向本机派发协作任务。")}
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                {onManageTokens ? (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    className="h-7 rounded-md border border-input bg-input px-2.5 text-xs font-medium text-foreground hover:bg-input/85"
+                    onClick={onManageTokens}
+                  >
+                    {t("前往复制说明")}
+                    <ArrowRight data-icon="inline-end" />
+                  </Button>
+                ) : null}
+                <Button
+                  size="sm"
+                  className="h-7 rounded-md px-2.5 text-xs font-medium"
+                  onClick={() => {
+                    markCollabBriefSynced(profileKey);
+                    setBriefNoticeDismissed(true);
+                  }}
+                >
+                  {t("知道了")}
+                </Button>
+              </div>
+            </div>
           ) : null}
         </div>
       ) : null}
 
-      {/* 老版本用户提示：提醒重新复制接入说明给已有 Muse */}
-      {showLegacyBriefNotice ? (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/35 px-3.5 py-2.5 text-xs">
-          <div className="flex min-w-0 flex-1 items-center gap-2 text-foreground">
-            <Info className="size-4 shrink-0 text-muted-foreground" />
-            <span>
-              {t("若已有 Muse 是在旧版本接入的，请前往「连接」页重新复制接入说明发给 Muse，之后它才能向本机派发协作任务。")}
-            </span>
-          </div>
-          <div className="flex shrink-0 items-center gap-1.5">
-            {onManageTokens ? (
-              <Button size="sm" variant="outline" className="h-7 px-2.5 text-xs" onClick={onManageTokens}>
-                {t("前往复制说明")}
-                <ArrowRight data-icon="inline-end" />
-              </Button>
-            ) : null}
-            <Button
-              size="sm"
-              variant="ghost"
-              className="h-7 px-2 text-xs text-muted-foreground"
-              onClick={() => {
-                markCollabBriefSynced(profileKey);
-                setBriefNoticeDismissed(true);
-              }}
-            >
-              {t("知道了")}
-            </Button>
-          </div>
-        </div>
-      ) : null}
-
-      {/* 主工作区：列表视图（左树状侧栏 + 右详情卡）或画布视图（全宽画布 + 选中时右侧检视栏） */}
+      {/* 主工作区：边到边无冗余外框（>= sm 左右无缝分栏；< sm 列表/详情单栏切换） */}
       {viewMode === "canvas" ? (
         <TaskCanvas
           spaces={visibleSpaces}
           selectedSpaceId={selectedSpaceId}
           onSelectSpace={handleSelectSpace}
+          onCreateSpace={openCreateSpace}
           tasks={canvasTasks}
           selectedTaskId={selectedTaskId}
           onSelectTask={setSelectedTaskId}
@@ -636,26 +673,30 @@ export default function TasksPage({
           inspector={canvasInspectorNode}
         />
       ) : (
-        <div className="grid items-stretch gap-4 lg:grid-cols-[276px_minmax(0,1fr)]">
+        <div className="flex min-h-0 flex-1 overflow-hidden">
           <TaskSidebar
             spaces={visibleSpaces}
             allTasks={visibleActiveTasks}
             selectedSpaceId={selectedSpaceId}
             selectedTaskId={selectedTask?.task_id ?? null}
-            busy={busy}
             onSelectSpace={handleSelectSpace}
             onSelectTask={handleSelectTaskFromTree}
             onCreateSpace={openCreateSpace}
             onEditSpaceContext={openEditSpaceContext}
             onArchiveSpace={handleArchiveSpace}
-            onDeleteSpace={handleDeleteSpace}
-            onArchiveTask={(task) => handleToggleArchive(task, true)}
-            onOpenMcpModal={() => setMcpModalOpen(true)}
+            onDeleteSpace={(spaceId) => handleDeleteSpace(spaceId)}
+            className={
+              mobileShowDetail && selectedTask
+                ? "hidden shrink-0 sm:flex sm:w-[232px] lg:w-[260px]"
+                : "w-full shrink-0 sm:w-[232px] lg:w-[260px]"
+            }
           />
           <TaskDetail
             task={selectedTask}
+            allTasks={allTasks}
             mode="list"
             spaceLabel={currentSpaceLabel}
+            spaceDescription={currentSpace?.description}
             platform={snap.platform}
             busy={busy}
             refreshing={loading}
@@ -674,32 +715,30 @@ export default function TasksPage({
             onOpenHandoffFolder={handleOpenHandoffFolder}
             onMergeWorktree={handleMergeWorktree}
             onDiscardWorktree={handleDiscardWorktree}
+            onSelectDependencyTask={handleSelectTaskFromTree}
+            onEditSpaceContext={currentSpace ? () => openEditSpaceContext(currentSpace) : undefined}
             onSwitchToCanvas={() => {
               setSelectedTaskId(null);
               setViewMode("canvas");
             }}
             onRefresh={() => void loadTasks()}
-            onOpenMcpModal={() => setMcpModalOpen(true)}
+            onOpenMcpModal={openMcp}
+            onBackToList={() => setMobileShowDetail(false)}
+            className={
+              mobileShowDetail && selectedTask
+                ? "min-h-0 flex-1"
+                : "hidden min-h-0 flex-1 sm:flex"
+            }
           />
         </div>
       )}
 
-      {/* 本机 Agent 协作（本地 MCP）弹窗 */}
-      <LocalMcpDialog
-        open={mcpModalOpen}
-        onOpenChange={setMcpModalOpen}
-        bridge={bridge}
-        snapshot={snap}
-        confirm={confirm}
-        onManageTokens={onManageTokens}
-      />
-
       {/* 新建 / 编辑空间与上下文说明弹窗 */}
       <Dialog open={spaceDialog !== null} onOpenChange={(open) => { if (!open) setSpaceDialog(null); }}>
-        <DialogContent className="max-w-md rounded-xl">
+        <DialogContent className="max-w-lg rounded-xl">
           <DialogHeader>
             <DialogTitle>
-              {spaceDialog?.mode === "edit" ? t("编辑空间上下文") : t("新建任务空间")}
+              {spaceDialog?.mode === "edit" ? t("编辑空间说明") : t("新建任务空间")}
             </DialogTitle>
             <DialogDescription>
               {spaceDialog?.mode === "edit"
@@ -730,7 +769,7 @@ export default function TasksPage({
                 </Field>
               ) : null}
               <Field className="gap-1.5">
-                <FieldLabel htmlFor="space-dialog-desc">{t("空间上下文说明（选填）")}</FieldLabel>
+                <FieldLabel htmlFor="space-dialog-desc">{t("空间说明（选填）")}</FieldLabel>
                 <textarea
                   id="space-dialog-desc"
                   rows={5}
@@ -766,22 +805,19 @@ export default function TasksPage({
 
       {/* 移至系统回收站 / 废纸篓确认弹窗 */}
       <Dialog open={trashTarget !== null} onOpenChange={(open) => { if (!open) setTrashTarget(null); }}>
-        <DialogContent className="max-w-md rounded-xl">
+        <DialogContent className="max-w-lg rounded-xl">
           <DialogHeader>
             <DialogTitle>{trash.confirmTaskTitle}</DialogTitle>
             <DialogDescription>{trash.confirmTaskDesc}</DialogDescription>
           </DialogHeader>
           {trashTarget ? (
             <div className="flex flex-col gap-3 text-sm">
-              <div className="rounded-md border bg-muted/30 p-3 text-xs">
-                <div className="font-medium text-foreground">{trashTarget.spec.title}</div>
-                <div className="mt-1 text-muted-foreground">
-                  {t(
-                    "任务记录 {0} · 交接文件 {1}",
-                    formatBytes(trashTarget.disk_usage.record_bytes),
-                    formatBytes(trashTarget.disk_usage.handoff_bytes),
-                  )}
-                </div>
+              <div className="rounded-md border bg-muted/30 px-3 py-2.5 text-xs text-muted-foreground">
+                {t(
+                  "任务记录 {0} · 交接文件 {1}",
+                  formatBytes(trashTarget.disk_usage.record_bytes),
+                  formatBytes(trashTarget.disk_usage.handoff_bytes),
+                )}
               </div>
 
               {trashTarget.worktree_branch && !trashTarget.worktree_cleaned ? (

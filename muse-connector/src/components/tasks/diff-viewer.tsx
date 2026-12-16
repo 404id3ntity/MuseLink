@@ -181,7 +181,7 @@ export function DiffViewer({
                     <code className="truncate font-mono text-foreground">{item.path}</code>
                     {flagged ? (
                       <Badge variant="danger" className="gap-0.5 px-1 py-0 text-[10px]">
-                        <AlertTriangle className="size-2.5" />
+                        <AlertTriangle className="size-3" />
                         {t("越界")}
                       </Badge>
                     ) : null}

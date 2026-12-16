@@ -106,7 +106,7 @@ export function HandoffSection({
       </div>
 
       <Dialog open={preview !== null} onOpenChange={(open) => { if (!open) setPreview(null); }}>
-        <DialogContent className="flex max-h-[85vh] max-w-2xl flex-col rounded-xl">
+        <DialogContent className="flex max-h-[86vh] max-w-3xl flex-col rounded-xl">
           <DialogHeader>
             <DialogTitle className="font-mono text-sm break-all">{preview?.rel_path}</DialogTitle>
             <DialogDescription className="text-xs">

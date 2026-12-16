@@ -234,12 +234,25 @@ export interface TaskApprovalView {
   created_at: string;
   expires_in_sec: number;
 }
+export interface ConnectedMcpClient {
+  client_id: string;
+  name: string;
+  version?: string | null;
+  worker_kind?: string | null;
+  first_seen_at: string;
+  last_seen_at: string;
+  request_count: number;
+}
 export interface AgentTasksSnapshot {
   enabled: boolean;
   mcp_running: boolean;
   mcp_port: number | null;
   mcp_endpoint: string | null;
   mcp_token_hint: string | null;
+  mcp_last_client?: string | null;
+  mcp_last_seen_at?: string | null;
+  mcp_last_auth_error_at?: string | null;
+  mcp_clients?: ConnectedMcpClient[];
   default_workspace_mode: WorkspaceMode;
   inbox_mode?: AgentTaskInboxMode;
   spaces: TaskSpaceSummary[];
