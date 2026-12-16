@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Archive,
@@ -7,7 +7,7 @@ import {
   ChevronsDownUp,
   ChevronsUpDown,
   Copy,
-  Filter,
+  ListFilter,
   Folder,
   FolderOpen,
   GitBranch,
@@ -207,7 +207,7 @@ export function SpaceActionMenu({
             compact ? "size-5" : "size-6",
             alwaysVisible || open
               ? "opacity-100"
-              : "opacity-0 group-hover/space:opacity-100 group-focus-within/space:opacity-100",
+              : "opacity-0 group-hover/space:opacity-100",
           )}
         >
           <MoreHorizontal className="size-3.5" />
@@ -238,7 +238,7 @@ export function SpaceActionMenu({
             className="flex w-full cursor-pointer items-center gap-2 rounded-[5px] px-2 py-1.5 text-left text-foreground transition-colors hover:bg-accent disabled:pointer-events-none disabled:opacity-50"
           >
             <Pencil className="size-[13px] shrink-0 text-muted-foreground" />
-            <span>{t("编辑空间说明")}</span>
+            <span>{t("编辑空间")}</span>
           </button>
 
           {!isDefault ? (
@@ -346,18 +346,25 @@ export function TaskSidebar({
     return { archiveBlocked, active };
   }, [allTasks]);
 
-  // 选中某个空间（如通知跳转或点击依赖任务）时自动展开该文件夹
+  // 首次进入协作页默认折叠所有任务空间；仅当后续跨空间切换（如通知跳转或点击依赖任务）时自动展开目标空间
+  const prevSelectedSpaceRef = useRef<string | null>(null);
   useEffect(() => {
     if (!selectedSpaceId) return;
-    setCollapsedSpaces((prev) =>
-      prev[selectedSpaceId] ? { ...prev, [selectedSpaceId]: false } : prev,
-    );
+    if (prevSelectedSpaceRef.current === null) {
+      prevSelectedSpaceRef.current = selectedSpaceId;
+      return;
+    }
+    if (prevSelectedSpaceRef.current !== selectedSpaceId) {
+      prevSelectedSpaceRef.current = selectedSpaceId;
+      setCollapsedSpaces((prev) =>
+        prev[selectedSpaceId] === false ? prev : { ...prev, [selectedSpaceId]: false },
+      );
+    }
   }, [selectedSpaceId]);
 
-  const isSpaceCollapsed = (spaceId: string, taskCount: number) => {
+  const isSpaceCollapsed = (spaceId: string) => {
     if (spaceId in collapsedSpaces) return collapsedSpaces[spaceId];
-    // 默认展开当前选中空间和有任务的空间，空空间自动收起
-    return spaceId !== selectedSpaceId && taskCount === 0;
+    return true;
   };
 
   const toggleSpaceCollapsed = (spaceId: string, currentlyCollapsed: boolean) => {
@@ -367,7 +374,7 @@ export function TaskSidebar({
     }
   };
 
-  const allCollapsed = spaces.length > 0 && spaces.every((s) => isSpaceCollapsed(s.space_id, (tasksBySpace.get(s.space_id) ?? []).length));
+  const allCollapsed = spaces.length > 0 && spaces.every((s) => isSpaceCollapsed(s.space_id));
 
   const toggleAllSpaces = () => {
     const nextCollapsed = !allCollapsed;
@@ -407,7 +414,7 @@ export function TaskSidebar({
                 )}
                 onClick={() => setOnlyActive((prev) => !prev)}
               >
-                <Filter className="size-3.5" />
+                <ListFilter className="size-3.5" />
               </Button>
             </TooltipTrigger>
             <TooltipContent side="bottom">
@@ -466,17 +473,15 @@ export function TaskSidebar({
             unfilteredSpaceFlags.active.has(space.space_id) ||
             Boolean(activeSpaceIds?.has(space.space_id)) ||
             (space.active_tasks ?? 0) > 0;
-          const collapsed = isSpaceCollapsed(space.space_id, spaceTasks.length);
+          const collapsed = isSpaceCollapsed(space.space_id);
           const attentionCount = space.needs_attention ?? 0;
 
           return (
             <div key={space.space_id} className="flex flex-col gap-0.5">
               <div
                 className={cn(
-                  "group/space flex items-center justify-between gap-1 rounded-md px-1.5 py-1.5 text-xs transition-colors",
-                  isSelectedSpace
-                    ? "bg-muted/45 font-medium text-foreground"
-                    : "text-muted-foreground hover:bg-muted/35 hover:text-foreground",
+                  "group/space flex items-center justify-between gap-1 rounded-md px-1.5 py-1.5 text-xs transition-colors hover:bg-muted/35 hover:text-foreground",
+                  isSelectedSpace ? "font-medium text-foreground" : "text-muted-foreground",
                 )}
               >
                 <button

@@ -3,7 +3,7 @@
 
 :root, .dark {
   color-scheme: dark;
-  --background: #000000;
+  --background: #080808;
   --surface-rail: #0a0a0a;
   --foreground: #fafafa;
   --card: #0f0f10;
@@ -21,6 +21,8 @@
   --destructive: #ededed;
   --destructive-foreground: #101010;
   --border: #26262a;
+  --canvas-dot: #343434;
+  --canvas-edge: #313133;
   --input: #34343a;
   --ring: #a1a1aa;
   --status-success: #4ade80;
@@ -40,8 +42,8 @@
   --warning-foreground: #fde68a;
   --checkbox-info: #1d70d7;
   --checkbox-danger: #ef4444;
-  --scrollbar-thumb: #737373;
-  --scrollbar-thumb-hover: #a3a3a3;
+  --scrollbar-thumb: var(--border);
+  --scrollbar-thumb-hover: var(--input);
   --radius: 0.625rem;
   --chart-1: #ededed;
   --chart-2: #999999;
@@ -114,6 +116,21 @@
   :lang(ja) body { font-family: "Segoe UI", "Yu Gothic UI", "Meiryo", "Hiragino Kaku Gothic ProN", "Noto Sans JP", system-ui, sans-serif; }
   :lang(ko) body { font-family: "Segoe UI", "Malgun Gothic", "Apple SD Gothic Neo", "Noto Sans KR", system-ui, sans-serif; }
   button, input, select { font: inherit; }
+  button:not(:disabled),
+  [role="button"]:not([aria-disabled="true"]),
+  [role="tab"]:not([data-disabled]),
+  [role="switch"]:not(:disabled),
+  [role="menuitem"]:not([data-disabled]),
+  [role="option"]:not([data-disabled]),
+  [role="checkbox"]:not(:disabled),
+  summary,
+  label[for] {
+    cursor: pointer;
+  }
+  button:disabled,
+  [aria-disabled="true"] {
+    cursor: not-allowed;
+  }
   ::selection { background: var(--primary); color: var(--primary-foreground); }
   :focus-visible:not(:is(input, textarea, select, [contenteditable="true"], [data-slot="select-trigger"], [data-slot="tabs-trigger"], [data-slot="button"], [data-slot="switch"], [data-slot="badge"])) { outline: 2px solid var(--ring); outline-offset: 3px; }
   /* The selected tab is its own focus indicator. Keep keyboard focus visible
@@ -132,14 +149,13 @@
 }
 /* Portaled dialogs, selects and horizontal tables share the app scrollbar.
    The page itself uses the existing Radix ScrollArea hover scrollbar. */
-::-webkit-scrollbar { width: 12px; height: 12px; }
+::-webkit-scrollbar { width: 4px; height: 4px; }
 ::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
 ::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
 ::-webkit-scrollbar-thumb {
   background: transparent;
-  border: 3px solid transparent;
+  border: 0;
   border-radius: 999px;
-  background-clip: padding-box;
 }
 html:hover::-webkit-scrollbar-thumb, html:hover *::-webkit-scrollbar-thumb {
   background-color: var(--scrollbar-thumb);

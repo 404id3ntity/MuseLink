@@ -92,7 +92,7 @@ export function statusMeta(
   status: AgentTaskStatus,
 ): {
   label: string;
-  variant: "default" | "secondary" | "outline" | "warning" | "danger";
+  variant: "default" | "secondary" | "outline" | "warning" | "danger" | "info";
   textClass: string;
 } {
   switch (status) {
@@ -114,7 +114,7 @@ export function statusMeta(
     case "awaiting_plan_review":
       return { label: t("方案待确认"), variant: "warning", textClass: "text-status-warning" };
     case "running":
-      return { label: t("执行中"), variant: "default", textClass: "text-link-accent" };
+      return { label: t("执行中"), variant: "info", textClass: "text-link-accent" };
     case "needs_input":
       return { label: t("等待回答"), variant: "warning", textClass: "text-status-warning" };
     case "awaiting_review":

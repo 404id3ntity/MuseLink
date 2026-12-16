@@ -669,7 +669,7 @@ export function TaskCanvas({
             tasks.length === 0
               ? {
                   backgroundImage:
-                    "radial-gradient(circle, rgba(255, 255, 255, 0.16) 0.5px, transparent 0.5px)",
+                    "radial-gradient(circle, var(--canvas-dot) 0.625px, transparent 0.625px)",
                   backgroundSize: "24px 24px",
                 }
               : undefined
@@ -692,7 +692,7 @@ export function TaskCanvas({
               className="relative flex-1 cursor-grab overflow-hidden active:cursor-grabbing"
               style={{
                 backgroundImage:
-                  "radial-gradient(circle, rgba(255, 255, 255, 0.16) 0.5px, transparent 0.5px)",
+                  "radial-gradient(circle, var(--canvas-dot) 0.625px, transparent 0.625px)",
                 backgroundSize: `${Math.round(24 * zoom)}px ${Math.round(24 * zoom)}px`,
                 backgroundPosition: `${pan.x}px ${pan.y}px`,
               }}
@@ -727,7 +727,7 @@ export function TaskCanvas({
                         ? "var(--status-warning)"
                         : emphasized
                           ? "var(--link-accent)"
-                          : "var(--border)";
+                          : "var(--canvas-edge)";
                       const baseHex = blockedEdge ? "#facc15" : "#22bee9";
                       const peakHex = blockedEdge ? "#fef9c3" : "#d8f6ff";
                       const vx = x2 - x1;
@@ -929,17 +929,26 @@ export function TaskCanvas({
                         willChange: dragging ? "transform" : undefined,
                       }}
                       className={cn(
-                        "absolute top-0 left-0 flex select-none flex-col gap-2 rounded-xl border bg-card p-3 text-left transition-[border-color,opacity,box-shadow]",
+                        "absolute top-0 left-0 flex select-none flex-col rounded-xl border bg-card p-3 text-left transition-[border-color,box-shadow]",
                         dragging ? "z-20 cursor-grabbing shadow-xl ring-1 ring-foreground/25" : "cursor-grab",
                         selected
                           ? "border-link-accent ring-1 ring-link-accent/35"
                           : warningRing
-                            ? "border-status-warning/65 hover:border-status-warning"
-                            : "border-border hover:border-foreground/35",
-                        dimmed && !dragging && "opacity-45",
+                            ? dimmed && !dragging
+                              ? "border-status-warning/35 hover:border-status-warning"
+                              : "border-status-warning/65 hover:border-status-warning"
+                            : dimmed && !dragging
+                              ? "border-border/55 hover:border-foreground/35"
+                              : "border-border hover:border-foreground/35",
                       )}
                     >
-                      <div className="flex items-start justify-between gap-2">
+                      <div
+                        className={cn(
+                          "flex w-full flex-col gap-2 transition-opacity",
+                          dimmed && !dragging && "opacity-45",
+                        )}
+                      >
+                        <div className="flex items-start justify-between gap-2">
                         <span className="line-clamp-2 min-w-0 flex-1 text-xs leading-[17px] font-medium text-foreground">
                           {task.spec.title}
                         </span>
@@ -1020,6 +1029,7 @@ export function TaskCanvas({
                           ) : null}
                         </div>
                       ) : null}
+                      </div>
                     </button>
                   );
                 })}

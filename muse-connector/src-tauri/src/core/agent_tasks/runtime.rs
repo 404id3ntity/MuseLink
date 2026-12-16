@@ -1699,10 +1699,6 @@ impl AgentTaskRuntime {
             .find(|s| s.space_id == record_space_id)
             .and_then(|s| s.description.clone());
         let mut notice = build_boundary_notice(&effective_cwd, &handoff_dir, &record_spec);
-        if let Some(ref ctx) = space_context {
-            notice.push_str("\nSpace context & conventions:\n");
-            notice.push_str(ctx);
-        }
 
         for context in &upstream_contexts {
             notice.push_str(&format!(

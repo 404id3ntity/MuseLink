@@ -2,6 +2,7 @@ import { useLanguage } from "@/lib/i18n";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { isTauri } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   AlertTriangle,
   Bot,
@@ -680,6 +681,73 @@ function AppContent({ bridge }: { bridge: BridgeModel }) {
     </>
   );
 
+  const isWindowsFrameless = useMemo(
+    () =>
+      isTauri() &&
+      (s
+        ? s.platform === "windows"
+        : typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent)),
+    [s?.platform],
+  );
+  const [windowMaximized, setWindowMaximized] = useState(false);
+
+  useEffect(() => {
+    if (!isWindowsFrameless) return;
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    try {
+      const appWindow = getCurrentWindow();
+      const syncMaximized = () => {
+        void appWindow
+          .isMaximized()
+          .then((value) => {
+            if (active) setWindowMaximized(value);
+          })
+          .catch(() => {});
+      };
+      syncMaximized();
+      void appWindow
+        .onResized(() => {
+          syncMaximized();
+        })
+        .then((fn) => {
+          if (active) unlisten = fn;
+          else fn();
+        })
+        .catch(() => {});
+    } catch {
+      // Ignore outside Tauri runtime (e.g. headless reliability tests).
+    }
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [isWindowsFrameless]);
+
+  const handleWindowMinimize = useCallback(() => {
+    try {
+      void getCurrentWindow().minimize();
+    } catch {
+      // Ignore outside Tauri runtime.
+    }
+  }, []);
+
+  const handleWindowToggleMaximize = useCallback(() => {
+    try {
+      void getCurrentWindow().toggleMaximize();
+    } catch {
+      // Ignore outside Tauri runtime.
+    }
+  }, []);
+
+  const handleWindowClose = useCallback(() => {
+    try {
+      void getCurrentWindow().close();
+    } catch {
+      // Ignore outside Tauri runtime.
+    }
+  }, []);
+
   const hasGlobalNotices = Boolean(
     (error && !confirmation && !(needsAttention && error === s?.status.note)) ||
       (s?.setup_error && !s.fresh_setup) ||
@@ -852,44 +920,49 @@ function AppContent({ bridge }: { bridge: BridgeModel }) {
               railCollapsed ? "w-[56px]" : "w-[224px]",
             )}
           >
-            {/* 品牌头：对齐修改稿-协作0.1（应用图标 + 产品名/版本 + 连接状态） */}
+            {/* 品牌头：对齐 Figma test/123（单行 44px 高度 + 20px 图标 + 产品名/版本胶囊 + 收起按钮；Windows 无边框下支持拖拽） */}
             <div
+              data-tauri-drag-region={isWindowsFrameless ? "" : undefined}
               className={cn(
-                "flex shrink-0",
+                "flex h-11 shrink-0 items-center border-b border-border select-none",
                 railCollapsed
-                  ? "h-12 items-center justify-center px-1.5"
-                  : "items-start justify-between gap-2 px-2.5 pt-2.5 pb-1.5",
+                  ? "justify-center px-1.5"
+                  : "justify-between gap-2 px-2.5",
               )}
             >
               {!railCollapsed ? (
-                <div className="flex min-w-0 items-start gap-2">
+                <div
+                  data-tauri-drag-region={isWindowsFrameless ? "" : undefined}
+                  className="flex min-w-0 items-center gap-2"
+                >
                   <img
                     src={appIcon}
                     alt=""
-                    width={24}
-                    height={24}
-                    className="mt-0.5 size-6 shrink-0 rounded-[6px]"
+                    width={20}
+                    height={20}
+                    draggable={false}
+                    data-tauri-drag-region={isWindowsFrameless ? "" : undefined}
+                    className="size-5 shrink-0 rounded-[4px]"
                   />
-                  <div className="flex min-w-0 flex-col gap-0.5">
-                    <div className="flex min-w-0 items-center gap-1.5">
-                      <span className="truncate text-sm leading-5 font-semibold tracking-tight text-foreground">
-                        {t("MuseLink")}
-                      </span>
-                      {s ? (
-                        <Badge variant="outline" className="h-[18px] px-1.5 py-0 text-[10px] leading-4">
-                          {s.profile === "development" ? t("开发隔离") : `v${s.version}`}
-                        </Badge>
-                      ) : null}
-                    </div>
-                    <div className="flex min-w-0 items-center gap-1.5" role="status" aria-atomic="true">
-                      <StatusBadge
-                        tone={presentation.tone}
-                        pending={presentation.pending}
-                        className="gap-1 text-xs leading-4 [&>span:first-child]:size-1"
+                  <div
+                    data-tauri-drag-region={isWindowsFrameless ? "" : undefined}
+                    className="flex min-w-0 items-center gap-1.5"
+                  >
+                    <span
+                      data-tauri-drag-region={isWindowsFrameless ? "" : undefined}
+                      className="truncate text-sm leading-5 font-semibold tracking-tight text-foreground"
+                    >
+                      {t("MuseLink")}
+                    </span>
+                    {s ? (
+                      <Badge
+                        variant="outline"
+                        data-tauri-drag-region={isWindowsFrameless ? "" : undefined}
+                        className="h-[18px] px-1.5 py-0 text-[10px] leading-4"
                       >
-                        {presentation.label}
-                      </StatusBadge>
-                    </div>
+                        {s.profile === "development" ? t("开发隔离") : `v${s.version}`}
+                      </Badge>
+                    ) : null}
                   </div>
                 </div>
               ) : null}
@@ -949,7 +1022,7 @@ function AppContent({ bridge }: { bridge: BridgeModel }) {
             </nav>
 
             {/* 底部固定操作区：新手引导卡 + 全局连接 Agent + 设置/关于 */}
-            <div className="flex shrink-0 flex-col gap-2 border-t border-border p-2">
+            <div className={cn("flex shrink-0 flex-col gap-2 p-2", railCollapsed && "border-t border-border")}>
               {showSidebarGuideCard ? (
                 railCollapsed ? (
                   <Tooltip>
@@ -1034,21 +1107,50 @@ function AppContent({ bridge }: { bridge: BridgeModel }) {
             </div>
           </aside>
 
-          {/* 右侧主工作区：48px 顶栏 + 页面视口 */}
+          {/* 右侧主工作区：44px 顶栏 + 页面视口 */}
           <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-background">
-            <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border bg-surface-rail px-4 sm:px-5">
-              <div className="flex min-w-0 items-center gap-2.5">
-                <h1 className="truncate text-sm font-semibold text-foreground">
+            <header
+              data-tauri-drag-region={isWindowsFrameless ? "" : undefined}
+              className={cn(
+                "flex h-11 shrink-0 items-center justify-between gap-3 border-b border-border bg-surface-rail select-none",
+                isWindowsFrameless ? "pl-4 pr-2.5 sm:pl-5" : "px-4 sm:px-5",
+              )}
+            >
+              <div
+                data-tauri-drag-region={isWindowsFrameless ? "" : undefined}
+                className="flex min-w-0 flex-1 items-center gap-2.5"
+              >
+                <h1
+                  data-tauri-drag-region={isWindowsFrameless ? "" : undefined}
+                  className="truncate text-sm font-semibold text-foreground"
+                >
                   {t(PAGE_TITLES[page])}
                 </h1>
                 {connectionDirty ? (
-                  <span className="hidden truncate text-xs text-muted-foreground md:inline">
+                  <span
+                    data-tauri-drag-region={isWindowsFrameless ? "" : undefined}
+                    className="hidden truncate text-xs text-muted-foreground md:inline"
+                  >
                     {t("连接草稿未应用")}
                   </span>
                 ) : null}
               </div>
 
-              <div className="flex shrink-0 items-center gap-2">
+              <div className="flex shrink-0 items-center gap-3">
+                <div
+                  data-tauri-drag-region={isWindowsFrameless ? "" : undefined}
+                  className="flex items-center"
+                  role="status"
+                  aria-atomic="true"
+                >
+                  <StatusBadge
+                    tone={presentation.tone}
+                    pending={presentation.pending}
+                    className="gap-1 text-xs leading-4 [&>span:first-child]:size-1"
+                  >
+                    {presentation.label}
+                  </StatusBadge>
+                </div>
                 {showConnectionControl ? (
                   <Button
                     size="sm"
@@ -1076,6 +1178,50 @@ function AppContent({ bridge }: { bridge: BridgeModel }) {
                         ? t("开启连接")
                         : t("暂停连接")}
                   </Button>
+                ) : null}
+                {isWindowsFrameless ? (
+                  <>
+                    <div className="h-4 w-px bg-border" aria-hidden="true" />
+                    <div className="flex items-center gap-0.5">
+                      <button
+                        type="button"
+                        aria-label={t("最小化")}
+                        onClick={handleWindowMinimize}
+                        className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline focus-visible:outline-ring"
+                      >
+                        <svg width="11" height="11" viewBox="0 0 11 11" fill="none" aria-hidden="true">
+                          <path d="M1.5 5.5H9.5" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+                        </svg>
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={windowMaximized ? t("还原窗口") : t("最大化")}
+                        onClick={handleWindowToggleMaximize}
+                        className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline focus-visible:outline-ring"
+                      >
+                        {windowMaximized ? (
+                          <svg width="11" height="11" viewBox="0 0 11 11" fill="none" aria-hidden="true">
+                            <rect x="1.75" y="3.25" width="6" height="6" rx="1" stroke="currentColor" strokeWidth="1.15" />
+                            <path d="M3.5 3.25V2.25C3.5 1.84 3.84 1.5 4.25 1.5H8.5C8.91 1.5 9.25 1.84 9.25 2.25V6.5C9.25 6.91 8.91 7.25 8.5 7.25H7.75" stroke="currentColor" strokeWidth="1.15" strokeLinecap="round" />
+                          </svg>
+                        ) : (
+                          <svg width="11" height="11" viewBox="0 0 11 11" fill="none" aria-hidden="true">
+                            <rect x="1.75" y="1.75" width="7.5" height="7.5" rx="1.25" stroke="currentColor" strokeWidth="1.15" />
+                          </svg>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={t("关闭窗口")}
+                        onClick={handleWindowClose}
+                        className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-danger-surface hover:text-danger-foreground focus-visible:outline focus-visible:outline-ring"
+                      >
+                        <svg width="11" height="11" viewBox="0 0 11 11" fill="none" aria-hidden="true">
+                          <path d="M2.25 2.25L8.75 8.75M8.75 2.25L2.25 8.75" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+                        </svg>
+                      </button>
+                    </div>
+                  </>
                 ) : null}
               </div>
             </header>

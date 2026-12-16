@@ -757,7 +757,7 @@ export function TaskDetail({
   ].sort((a, b) => a.sortTime - b.sortTime || a.order - b.order);
 
   const specCriteriaBody = (
-    <div className={cn("grid gap-2.5", !isCanvas && "md:grid-cols-2")}>
+    <div className={cn("grid gap-2", !isCanvas && "md:grid-cols-2")}>
       <div className="rounded-[10px] border border-border px-3 py-2.5">
         <span className="text-[11px] font-medium text-muted-foreground">{t("验收标准")}</span>
         {task.spec.acceptance_criteria.length > 0 ? (
@@ -987,12 +987,12 @@ export function TaskDetail({
       if (primaryCliTool && onRunWithCli) {
         return (
           <div className={stickyRowClass}>
-            <span className="text-xs text-muted-foreground">
+            <span className="min-w-0 text-xs text-muted-foreground">
               {task.previous_attempt
                 ? t("可直接启动本机工具接续上次进度，或复制指令给其他 Agent")
                 : t("可直接启动本机工具开始执行，或复制指令给其他 Agent")}
             </span>
-            <div className="flex flex-wrap items-center gap-2">
+            <div className={cn("flex flex-wrap items-center gap-2", !isCanvas && "shrink-0")}>
               <Button
                 size="sm"
                 variant="outline"
@@ -1307,7 +1307,7 @@ export function TaskDetail({
         : t("任务执行异常终止，请检查下方事件记录或副本状态。");
 
   const bodyContent = (
-    <div className={cn("flex min-w-0 flex-col text-sm", isCanvas ? "gap-2" : "gap-3.5")}>
+    <div className="flex min-w-0 flex-col gap-2 text-sm">
       {/* 1. 仅在异常 / 交棒 / 签收态展示状态提示横幅 */}
       {task.status === "escalated_to_user" ? (
         <div className="flex flex-col gap-1.5 rounded-lg border border-status-error/45 bg-status-error/10 p-3 text-xs text-status-error">
@@ -1440,7 +1440,7 @@ export function TaskDetail({
 
       {/* 3. 任务目标与验收标准：列表视图直出双列卡片；画布窄抽屉中将验收标准折叠收纳 */}
       {!isCanvas ? (
-        <div className="flex flex-col gap-2.5">
+        <div className="flex flex-col gap-2">
           <div className="flex flex-col gap-1">
             <span className="text-[11px] font-medium text-muted-foreground">
               {t("任务目标")}
@@ -1733,7 +1733,7 @@ export function TaskDetail({
           </div>
         </ScrollArea>
         {stickyActionBar ? (
-          <div className="shrink-0 border-t border-border bg-surface-rail/80 px-4 py-2.5">
+          <div className="shrink-0 border-t border-border bg-card px-4 py-2.5">
             {stickyActionBar}
           </div>
         ) : null}
@@ -1774,7 +1774,7 @@ export function TaskDetail({
                 type="button"
                 onClick={onEditSpaceContext}
                 className="hidden shrink-0 cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground md:inline-flex"
-                title={spaceDescription || t("编辑空间说明")}
+                title={spaceDescription || t("编辑空间")}
               >
                 <Pencil className="size-3" />
                 {spaceDescription ? t("空间说明") : t("添加空间说明")}
@@ -1858,15 +1858,15 @@ export function TaskDetail({
 
       {/* 任务详情独立滚动区（使用悬浮滚动条，避免展开折叠项时挤占内容宽度导致重排） */}
       <ScrollArea className="min-h-0 flex-1 [&>[data-slot=scroll-area-viewport]>div]:!block">
-        <div className="mx-auto flex w-full max-w-[676px] min-w-0 flex-col gap-3.5 px-5 py-4">
+        <div className="mx-auto flex w-full max-w-[676px] min-w-0 flex-col gap-2 px-5 py-4">
           {bodyContent}
         </div>
       </ScrollArea>
 
-      {/* 固定底部决策操作栏（审批 / 验收 / 合并 / 回复 / 接单永不被滚动遮挡） */}
+      {/* 固定底部决策操作栏（与顶部工具栏同宽左右对齐，审批 / 验收 / 合并 / 回复 / 接单永不被滚动遮挡） */}
       {stickyActionBar ? (
-        <div className="shrink-0 border-t border-border bg-surface-rail/75 px-5 py-3">
-          <div className="mx-auto w-full max-w-[636px]">{stickyActionBar}</div>
+        <div className="shrink-0 border-t border-border bg-surface-rail/75 px-4 py-3">
+          {stickyActionBar}
         </div>
       ) : null}
     </div>

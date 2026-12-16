@@ -937,11 +937,11 @@ export default function TasksPage({
         <DialogContent className="max-w-lg rounded-xl">
           <DialogHeader>
             <DialogTitle>
-              {spaceDialog?.mode === "edit" ? t("编辑空间说明") : t("新建任务空间")}
+              {spaceDialog?.mode === "edit" ? t("编辑空间") : t("新建任务空间")}
             </DialogTitle>
             <DialogDescription>
               {spaceDialog?.mode === "edit"
-                ? t("本机 Agent 接取此空间内的任务时，会自动收到这份上下文与协作约定。")
+                ? t("调整空间名称，或填写该空间所有任务共享的公共约定。")
                 : t("用独立空间整理某一条开发线或主题的全部交接任务与执行记录。")}
             </DialogDescription>
           </DialogHeader>
@@ -968,13 +968,13 @@ export default function TasksPage({
                 </Field>
               ) : null}
               <Field className="gap-1.5">
-                <FieldLabel htmlFor="space-dialog-desc">{t("空间说明（选填）")}</FieldLabel>
+                <FieldLabel htmlFor="space-dialog-desc">{t("空间公共约定（选填）")}</FieldLabel>
                 <textarea
                   id="space-dialog-desc"
                   rows={5}
                   maxLength={2000}
                   value={spaceDialog.description}
-                  placeholder={t("例如：项目技术栈、必须运行的测试命令、禁止修改的目录或代码规范…")}
+                  placeholder={t("例如：必须运行的检查命令、禁止改动的目录、统一代码规范（留空则不附带）")}
                   onChange={(e) =>
                     setSpaceDialog((prev) =>
                       prev ? { ...prev, description: e.target.value } : null,
@@ -983,7 +983,7 @@ export default function TasksPage({
                   className="w-full resize-y rounded-md border border-input bg-transparent px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline focus-visible:outline-ring"
                 />
                 <FieldDescription>
-                  {t("最多 2,000 字；本机 Agent 领单时会自动附带此说明，避免每次重复交代背景。")}
+                  {t("最多 2,000 字；本机 Agent 接取此空间内的任务时会自动带上，平时不填也可以。")}
                 </FieldDescription>
               </Field>
             </div>
