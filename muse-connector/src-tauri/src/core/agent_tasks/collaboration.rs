@@ -420,7 +420,11 @@ impl AgentTaskRuntime {
             .filter(|t| t.visible_for(token))
             .ok_or(TaskError::NotFound)?;
         if t.status == MuseAcked {
-            return Ok(status_view_of(t, chrono::Utc::now().timestamp_millis()));
+            return Ok(status_view_of(
+                &st.tasks[id],
+                &st.tasks,
+                chrono::Utc::now().timestamp_millis(),
+            ));
         }
         if t.status != AwaitingMuseAck || t.direction != TaskDirection::AgentToMuse {
             return Err(TaskError::Conflict(

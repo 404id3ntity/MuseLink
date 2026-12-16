@@ -851,6 +851,8 @@ pub struct AgentTaskStatusView {
     pub muse_ack_note: Option<String>,
     pub muse_acked_at: Option<String>,
     pub inherited_from_task_id: Option<String>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
     pub task_id: String,
     pub space_id: String,
     pub status: AgentTaskStatus,

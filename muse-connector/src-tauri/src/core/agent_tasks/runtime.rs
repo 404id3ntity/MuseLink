@@ -602,7 +602,7 @@ impl AgentTaskRuntime {
             && record.token_id == principal.token_id
             && record.direction == TaskDirection::MuseToAgent
         {
-            let view = status_view_of(record, chrono::Utc::now().timestamp_millis());
+            let view = status_view_of(record, &st.tasks, chrono::Utc::now().timestamp_millis());
             return Ok((202, view));
         }
 
@@ -750,6 +750,7 @@ impl AgentTaskRuntime {
         }
         Ok(status_view_of(
             record,
+            &st.tasks,
             chrono::Utc::now().timestamp_millis(),
         ))
     }
@@ -777,6 +778,7 @@ impl AgentTaskRuntime {
             if record.event_seq > since_event || record.status.is_terminal() || capped == 0 {
                 return Ok(status_view_of(
                     record,
+                    &st.tasks,
                     chrono::Utc::now().timestamp_millis(),
                 ));
             }
@@ -784,6 +786,7 @@ impl AgentTaskRuntime {
             if now >= deadline {
                 return Ok(status_view_of(
                     record,
+                    &st.tasks,
                     chrono::Utc::now().timestamp_millis(),
                 ));
             }
@@ -1038,7 +1041,8 @@ impl AgentTaskRuntime {
         }
         if record.status.is_terminal() {
             return Ok(status_view_of(
-                record,
+                &st.tasks[task_id],
+                &st.tasks,
                 chrono::Utc::now().timestamp_millis(),
             ));
         }
@@ -2625,7 +2629,11 @@ impl AgentTaskRuntime {
         id: &str,
     ) -> Result<AgentTaskStatusView, TaskError> {
         self.bump_locked(&mut st);
-        let view = status_view_of(&st.tasks[id], chrono::Utc::now().timestamp_millis());
+        let view = status_view_of(
+            &st.tasks[id],
+            &st.tasks,
+            chrono::Utc::now().timestamp_millis(),
+        );
         self.flush(st)?;
         Ok(view)
     }
@@ -2816,7 +2824,11 @@ fn approval_view_of(record: &TaskRecord, now_ms: i64) -> TaskApprovalView {
     }
 }
 
-fn status_view_of(record: &TaskRecord, now_ms: i64) -> AgentTaskStatusView {
+fn status_view_of(
+    record: &TaskRecord,
+    tasks: &HashMap<String, TaskRecord>,
+    now_ms: i64,
+) -> AgentTaskStatusView {
     let approval_hint = (record.status == AgentTaskStatus::AwaitingApproval).then(|| {
         let expires_in_sec = record
             .approval_expires_at_ms
@@ -2839,6 +2851,17 @@ fn status_view_of(record: &TaskRecord, now_ms: i64) -> AgentTaskStatusView {
         .as_ref()
         .map(|r| r.git_evidence.drift_warnings.clone())
         .unwrap_or_default();
+    let depends_on = record
+        .spec
+        .depends_on
+        .iter()
+        .filter(|id| {
+            tasks
+                .get(*id)
+                .is_some_and(|t| t.visible_for(&record.token_id))
+        })
+        .cloned()
+        .collect();
     AgentTaskStatusView {
         task_id: record.task_id.clone(),
         previous_attempt: record.previous_attempt.clone(),
@@ -2851,6 +2874,7 @@ fn status_view_of(record: &TaskRecord, now_ms: i64) -> AgentTaskStatusView {
         muse_ack_note: record.muse_ack_note.clone(),
         muse_acked_at: record.muse_acked_at.clone(),
         inherited_from_task_id: record.inherited_from_task_id.clone(),
+        depends_on,
         space_id: record.space_id.clone(),
         status: record.status,
         spec_hash: record.spec_hash.clone(),
@@ -3688,6 +3712,13 @@ mod tests {
                 Err(TaskError::NotFound)
             ));
             let b = post(&rt, &p, "b", &[&a.task_id]);
+            assert_eq!(b.depends_on, vec![a.task_id.clone()]);
+            assert_eq!(
+                rt.get_status_for(&p.token_id, &b.task_id)
+                    .unwrap()
+                    .depends_on,
+                vec![a.task_id.clone()]
+            );
             let c = post(&rt, &p, "c", &[&b.task_id]);
             for id in [&b.task_id, &c.task_id] {
                 assert_eq!(

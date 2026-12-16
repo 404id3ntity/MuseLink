@@ -168,10 +168,12 @@
       toastRevoked: "当前审批设备会话已被撤销，请重新配对。",
       notifyTitle: "MuseLink 待审批命令",
       taskPendingTitle: "待确认协作任务",
-      taskPendingSub: "Muse 派发给本机 Agent 的任务需确认后才会进入本地任务箱，先确认的一端立即生效。",
+      taskPendingSub: "待确认的双向协作任务与反向交接需经确认后才会生效，先确认的一端立即生效。",
       taskGoalLabel: "任务目标",
-      taskBtnApprove: "放行入箱",
-      taskWorkspaceCopy: "独立代码副本",
+      taskHandoffLabel: "反向交接",
+      taskBtnApprove: "同意接收",
+      taskBtnApproveSend: "同意发送",
+      taskWorkspaceCopy: "独立副本",
       taskWorkspaceInplace: "原目录修改",
       taskWorkspaceExternal: "外部工具管理",
       taskPlanFirst: "先审方案",
@@ -381,9 +383,11 @@
       toastRevoked: "This browser session was revoked. Please pair again.",
       notifyTitle: "MuseLink Command Approval Needed",
       taskPendingTitle: "Pending Collaboration Tasks",
-      taskPendingSub: "Tasks dispatched by Muse wait here until approved into the local inbox. First decision takes effect immediately.",
+      taskPendingSub: "Pending collaboration tasks and reverse handoffs take effect only after approval. First decision applies immediately.",
       taskGoalLabel: "Task Goal",
-      taskBtnApprove: "Approve into Inbox",
+      taskHandoffLabel: "Reverse Handoff",
+      taskBtnApprove: "Accept",
+      taskBtnApproveSend: "Approve Send",
       taskWorkspaceCopy: "Isolated Copy",
       taskWorkspaceInplace: "Edit In Place",
       taskWorkspaceExternal: "External Workspace",
@@ -594,9 +598,11 @@
       toastRevoked: "このブラウザの承認セッションは取り消されました。",
       notifyTitle: "MuseLink コマンド承認が必要です",
       taskPendingTitle: "確認待ちの連携タスク",
-      taskPendingSub: "Muse から本機 Agent へ依頼されたタスクは承認後にローカル受信箱へ入ります。先に処理した側が即座に反映されます。",
+      taskPendingSub: "確認待ちの連携タスクと逆引き継ぎは承認後に反映されます。先に処理した側が即座に有効になります。",
       taskGoalLabel: "タスク目標",
-      taskBtnApprove: "受信箱へ承認",
+      taskHandoffLabel: "逆引き継ぎ",
+      taskBtnApprove: "受け入れる",
+      taskBtnApproveSend: "送信を承認",
       taskWorkspaceCopy: "独立コピー",
       taskWorkspaceInplace: "元ディレクトリ編集",
       taskWorkspaceExternal: "外部ツール管理",
@@ -807,9 +813,11 @@
       toastRevoked: "이 브라우저의 승인 세션이 회수되었습니다. 다시 페어링하세요.",
       notifyTitle: "MuseLink 명령 승인 필요",
       taskPendingTitle: "확인 대기 협업 작업",
-      taskPendingSub: "Muse가 로컬 Agent에 전달한 작업은 승인 후 로컬 작업함에 등록됩니다. 먼저 결정한 쪽이 즉시 적용됩니다.",
+      taskPendingSub: "확인 대기 중인 협업 작업과 역방향 인계는 승인 후 반영됩니다. 먼저 결정한 쪽이 즉시 적용됩니다.",
       taskGoalLabel: "작업 목표",
-      taskBtnApprove: "승인 후 작업함 등록",
+      taskHandoffLabel: "역방향 인계",
+      taskBtnApprove: "수락",
+      taskBtnApproveSend: "전송 승인",
       taskWorkspaceCopy: "독립 사본",
       taskWorkspaceInplace: "원본 폴더 수정",
       taskWorkspaceExternal: "외부 도구 관리",
@@ -1306,14 +1314,21 @@
       const metaLeft = document.createElement("div");
       metaLeft.className = "approval-meta-left";
 
+      const isReverseHandoff = item.direction === "agent_to_muse";
       const museCol = document.createElement("div");
       museCol.className = "meta-col";
       const museLbl = document.createElement("span");
       museLbl.className = "meta-label";
-      museLbl.textContent = d.museLabel;
+      museLbl.textContent = isReverseHandoff ? d.taskHandoffLabel : d.museLabel;
       const museVal = document.createElement("span");
       museVal.className = "meta-value";
-      museVal.textContent = item.token_label || "Muse";
+      if (isReverseHandoff) {
+        const fromLabel = (item.from && item.from.label) || "Agent";
+        const toLabel = (item.to && item.to.label) || item.token_label || "Muse";
+        museVal.textContent = `${fromLabel} → ${toLabel}`;
+      } else {
+        museVal.textContent = item.token_label || "Muse";
+      }
       museCol.append(museLbl, museVal);
 
       const cwdCol = document.createElement("div");
@@ -1422,7 +1437,7 @@
       const approveBtn = document.createElement("button");
       approveBtn.type = "button";
       approveBtn.className = "btn btn-primary";
-      approveBtn.textContent = d.taskBtnApprove;
+      approveBtn.textContent = isReverseHandoff ? d.taskBtnApproveSend : d.taskBtnApprove;
       approveBtn.addEventListener("click", () =>
         handleDecideTask(item.task_id, "approve", pinInput ? pinInput.value : null, card)
       );

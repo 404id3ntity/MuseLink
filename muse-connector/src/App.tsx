@@ -439,7 +439,7 @@ function AppContent({ bridge }: { bridge: BridgeModel }) {
       </Button> : null}
     </header>
     <Tabs value={page} onValueChange={navigate} className="min-h-0 flex-1 gap-0 overflow-hidden">
-      <nav className="app-shell app-navigation shrink-0" aria-label={t("主导航")}><TabsList className="grid h-10 w-full grid-cols-7">{pages.map(([value, label]) => {
+      <nav className="app-shell app-navigation shrink-0" aria-label={t("主导航")}><TabsList className="flex h-10 w-full items-center">{pages.map(([value, label]) => {
         const showUpdateDot = value === "about" && updater.hasUpdate;
         const showTaskDot = value === "tasks" && (taskAttentionCount > 0 || taskQueuedCount > 0);
         const isBetaTab = value === "tasks";
@@ -452,7 +452,7 @@ function AppContent({ bridge }: { bridge: BridgeModel }) {
           : value === "tasks" && taskHintParts.length > 0
             ? `${displayLabel} · ${taskHintParts.join("，")}`
             : displayLabel;
-        return <TabsTrigger key={value} value={value} title={tabTitle} className="min-w-0 overflow-hidden px-1.5 text-center text-xs sm:text-sm">
+        return <TabsTrigger key={value} value={value} title={tabTitle} className="min-w-0 flex-auto overflow-hidden px-1.5 text-center text-xs sm:px-2 sm:text-sm">
           <span className="inline-flex min-w-0 items-center justify-center gap-1">
             <span className="truncate">{displayLabel}</span>
             {isBetaTab ? (
