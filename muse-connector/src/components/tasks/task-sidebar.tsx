@@ -46,6 +46,9 @@ function TaskTreeItem({
 }) {
   const { t } = useLanguage();
   const meta = statusMeta(t, task.status);
+  const isPendingHandoff = Boolean(task.previous_attempt && task.status === "queued");
+  const statusLabel = isPendingHandoff ? t("待接手") : meta.label;
+  const statusTextClass = isPendingHandoff ? "text-status-warning" : meta.textClass;
   const reverse = isReverseHandoff(task);
   const pendingMerge = task.status === "completed" && hasPendingWorktreeMerge(task);
   const museLabel = formatEndpointLabel(t, reverse ? task.to : task.from, task.token_label);
@@ -85,10 +88,10 @@ function TaskTreeItem({
           <span
             className={cn(
               "text-[10px] leading-[15px] font-medium whitespace-nowrap",
-              meta.textClass,
+              statusTextClass,
             )}
           >
-            {meta.label}
+            {statusLabel}
           </span>
         </div>
       </div>
@@ -146,8 +149,6 @@ function TaskTreeItem({
             </TooltipTrigger>
             <TooltipContent side="right">{t("改动尚在隔离副本中，需合并到主目录")}</TooltipContent>
           </Tooltip>
-        ) : task.previous_attempt && task.status === "queued" ? (
-          <span className="ml-auto truncate text-[10px] text-status-warning">{t("待接手")}</span>
         ) : null}
       </div>
     </div>
@@ -352,7 +353,7 @@ export function TaskSidebar({
   return (
     <div
       className={cn(
-        "flex h-full min-h-0 flex-col overflow-hidden border-r border-border bg-surface-rail/45",
+        "flex h-full min-h-0 flex-col overflow-hidden border-r border-border bg-surface-rail",
         className,
       )}
     >

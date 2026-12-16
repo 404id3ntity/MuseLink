@@ -407,6 +407,21 @@ export function LocalMcpPage({
 
   return (
     <div className="page-stack">
+      {enabled && eligibleMuseCount === 0 ? (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-status-warning/45 bg-banner-sandbox-bg/30 px-4 py-3 text-xs">
+          <div className="flex items-center gap-2 text-status-warning">
+            <KeyRound className="size-4 shrink-0" />
+            <span>{t("暂无具备本地读写权限的 Muse 令牌，请在「权限」与「连接」页完成基础授权。")}</span>
+          </div>
+          {onManageTokens ? (
+            <Button size="sm" variant="outline" onClick={onManageTokens}>
+              {t("前往连接页")}
+              <ArrowRight data-icon="inline-end" className="size-3.5" />
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+
       {/* 顶部总览与总开关卡片 */}
       <Card>
         <CardHeader>
@@ -455,7 +470,7 @@ export function LocalMcpPage({
                 <div className="flex min-w-0 flex-col gap-0.5">
                   <span className="text-xs font-medium text-foreground">{t("在 MuseLink 确认")}</span>
                   <span className="text-[11px] leading-snug text-muted-foreground">
-                    {t("核对目标目录与要求后同意接收")}
+                    {t("核对信息后即可确认此任务")}
                   </span>
                 </div>
               </div>
@@ -528,24 +543,8 @@ export function LocalMcpPage({
       </Card>
 
       {enabled ? (
-        <>
-          {eligibleMuseCount === 0 ? (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-status-warning/45 bg-banner-sandbox-bg/30 px-4 py-3 text-xs">
-              <div className="flex items-center gap-2 text-status-warning">
-                <KeyRound className="size-4 shrink-0" />
-                <span>{t("暂无具备本地读写权限的 Muse 令牌，请在「权限」与「连接」页完成基础授权。")}</span>
-              </div>
-              {onManageTokens ? (
-                <Button size="sm" variant="outline" onClick={onManageTokens}>
-                  {t("前往连接页")}
-                  <ArrowRight data-icon="inline-end" className="size-3.5" />
-                </Button>
-              ) : null}
-            </div>
-          ) : null}
-
-          <Card>
-            <CardHeader>
+        <Card>
+          <CardHeader>
               <CardTitle>{t("接入本机 Agent")}</CardTitle>
               <CardDescription>{presetInstallHint(t, preset)}</CardDescription>
             </CardHeader>
@@ -735,7 +734,6 @@ export function LocalMcpPage({
               </div>
             </CardContent>
           </Card>
-        </>
       ) : (
         <Card className="border-dashed bg-muted/15">
           <CardContent className="flex flex-col items-center justify-center gap-3 py-10 text-center">

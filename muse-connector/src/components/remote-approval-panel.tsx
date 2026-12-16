@@ -364,18 +364,19 @@ export default function RemoteApprovalPanel({
             <CardContent className="flex flex-col gap-5">
               {/* 我的远程审批网址 */}
               <div className="flex flex-col gap-2">
-                <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <span className="text-sm font-medium text-foreground">{t("我的远程审批网址")}</span>
                   <Badge variant="outline">
                     {isDev ? t("开发本地预览") : tailnetOnly ? t("仅 Tailnet 内网") : t("公网 HTTPS")}
                   </Badge>
                 </div>
                 {approvalUrl ? (
-                  <div className="flex items-center gap-2">
+                  <div className="flex min-w-0 items-center gap-2">
                     <button
                       type="button"
+                      title={approvalUrl}
                       onClick={() => void openApprovalInBrowser()}
-                      className="min-w-0 flex-1 cursor-pointer break-all rounded-md border border-input bg-background/70 px-3 py-2 text-left font-mono text-xs text-muted-foreground transition-colors hover:border-foreground/30 hover:text-foreground"
+                      className="h-9 min-w-0 flex-1 cursor-pointer truncate rounded-md border border-input bg-background/70 px-3 text-left font-mono text-xs text-muted-foreground transition-colors hover:border-foreground/30 hover:text-foreground"
                     >
                       {approvalUrl}
                     </button>
@@ -406,7 +407,7 @@ export default function RemoteApprovalPanel({
               {/* 高风险确认密码 (PIN) */}
               <div className="flex flex-col gap-3">
                 <div className="flex flex-col gap-1">
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="text-sm font-medium text-foreground">{t("高风险确认密码")}</span>
                     <Badge variant={remote.has_pin ? "secondary" : "outline"}>
                       {remote.has_pin ? t("已设置") : t("未设置")}
@@ -516,11 +517,13 @@ export default function RemoteApprovalPanel({
                 </div>
               </CardAction>
             </CardHeader>
-            <CardContent className="flex flex-col">
+            <CardContent className="flex flex-1 flex-col">
               {remote.devices.length === 0 ? (
-                <p className="rounded-lg border border-dashed px-4 py-8 text-center text-caption text-muted-foreground">
-                  {t("尚未配对任何远程审批设备。点击上方「新增设备」，在手机或另一台电脑浏览器打开审批网页并输入配对码即可绑定。")}
-                </p>
+                <div className="flex flex-1 items-center justify-center px-4 py-8 text-center">
+                  <p className="max-w-sm text-caption leading-relaxed text-muted-foreground">
+                    {t("尚未配对任何远程审批设备。点击上方「新增设备」，在手机或另一台电脑浏览器打开审批网页并输入配对码即可绑定。")}
+                  </p>
+                </div>
               ) : (
                 <div className="flex flex-col divide-y divide-border">
                   {remote.devices.map((dev) => {

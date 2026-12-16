@@ -39,6 +39,7 @@ import { HandoffSection } from "@/components/tasks/handoff-section";
 import { MarkdownView } from "@/components/tasks/markdown-view";
 import {
   buildAgentPickupPrompt,
+  buildRejectionFeedbackPrompt,
   buildTroubleshootPrompt,
   canRequeueTask,
   formatEndpointLabel,
@@ -129,6 +130,7 @@ export function TaskDetail({
   const [moreOpen, setMoreOpen] = useState(false);
   const [troubleshootOpen, setTroubleshootOpen] = useState(false);
   const [troubleshootCopied, setTroubleshootCopied] = useState(false);
+  const [rejectionCopied, setRejectionCopied] = useState(false);
 
   if (!task) {
     return (
@@ -139,7 +141,7 @@ export function TaskDetail({
         )}
       >
         {spaceLabel || onSwitchToCanvas || onRefresh ? (
-          <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border bg-surface-rail/45 px-4">
+          <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border bg-surface-rail px-4">
             <div className="flex min-w-0 items-center gap-2">
               <span className="truncate text-xs font-medium text-foreground">
                 {spaceLabel ?? ""}
@@ -207,7 +209,11 @@ export function TaskDetail({
     );
   }
 
-  const meta = statusMeta(t, task.status);
+  const rawMeta = statusMeta(t, task.status);
+  const isPendingHandoff = Boolean(task.previous_attempt && task.status === "queued");
+  const meta = isPendingHandoff
+    ? { label: t("待接手"), variant: "warning" as const, textClass: "text-status-warning" }
+    : rawMeta;
   const reverse = isReverseHandoff(task);
   const museLabel = formatEndpointLabel(t, reverse ? task.to : task.from, task.token_label);
   const workerLabel =
@@ -219,7 +225,7 @@ export function TaskDetail({
   const canRequeue = canRequeueTask(task);
   const canPostMessage = !isTerminal(task.status) && task.status !== "awaiting_approval";
   const messages = task.messages ?? [];
-  const approvalAcceptLabel = reverse ? t("同意发送") : t("同意接收");
+  const approvalAcceptLabel = reverse ? t("确认发送") : t("确认任务");
   const pendingMerge = hasPendingWorktreeMerge(task);
   const isDangerTerminal =
     task.status === "failed" || task.status === "timed_out" || task.status === "denied";
@@ -247,6 +253,24 @@ export function TaskDetail({
   };
 
   const agentTroubleshootTarget = task.worker ? workerLabel : t("本机 Agent");
+  const rejectionSenderTarget = reverse ? agentTroubleshootTarget : museLabel;
+
+  const copyRejectionFeedback = async () => {
+    try {
+      const prompt = buildRejectionFeedbackPrompt(
+        language,
+        task,
+        spaceLabel || t("默认空间"),
+      );
+      await navigator.clipboard.writeText(prompt);
+      setRejectionCopied(true);
+      toast.success(t("反馈模板已复制，可粘贴给 {0} 补充原因", rejectionSenderTarget));
+      window.setTimeout(() => setRejectionCopied(false), 2200);
+    } catch {
+      toast.error(t("复制失败，请手动选中复制。"));
+    }
+  };
+
   const copyTroubleshootPrompt = async (target: "muse" | "agent", reasonText: string) => {
     setTroubleshootOpen(false);
     try {
@@ -725,7 +749,7 @@ export function TaskDetail({
           <span className="text-xs text-muted-foreground">
             {reverse
               ? t("确认无误后将发送至 {0} 收件箱", museLabel)
-              : t("核对目标目录与要求后同意接收")}
+              : t("核对信息后即可确认此任务")}
           </span>
           <div className="flex items-center gap-2">
             <Button
@@ -924,7 +948,29 @@ export function TaskDetail({
               <XCircle className="size-4 shrink-0" />
               <span>{meta.label}</span>
             </span>
-            {task.status !== "denied" ? renderTroubleshootMenu(dangerTerminalReasonText) : null}
+            {task.status === "denied" ? (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    onClick={() => void copyRejectionFeedback()}
+                    className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-status-error/35 bg-background/55 px-2 text-[11px] font-medium text-status-error transition-colors hover:bg-status-error/15 focus-visible:outline focus-visible:outline-ring"
+                  >
+                    {rejectionCopied ? (
+                      <Check className="size-3 shrink-0 text-status-success" />
+                    ) : (
+                      <Copy className="size-3 shrink-0" />
+                    )}
+                    <span>{rejectionCopied ? t("已复制") : t("复制反馈")}</span>
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">
+                  {t("复制任务摘要，粘贴给 {0} 说明拒绝原因", rejectionSenderTarget)}
+                </TooltipContent>
+              </Tooltip>
+            ) : (
+              renderTroubleshootMenu(dangerTerminalReasonText)
+            )}
           </div>
           <span className="text-foreground/85">{dangerTerminalReasonText}</span>
         </div>
@@ -1263,7 +1309,7 @@ export function TaskDetail({
       )}
     >
       {/* 顶部空间上下文与视图切换栏 */}
-      <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border bg-surface-rail/45 px-4">
+      <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border bg-surface-rail px-4">
         <div className="flex min-w-0 items-center gap-2">
           {onBackToList ? (
             <Button

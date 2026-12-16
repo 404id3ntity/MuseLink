@@ -690,7 +690,7 @@ function AppContent({ bridge }: { bridge: BridgeModel }) {
   return (
     <TooltipProvider>
       <main
-        className="flex h-full flex-col overflow-hidden bg-background"
+        className="flex h-full flex-col overflow-hidden border-t border-border bg-background"
         style={{ "--setup-guide-space": `${guiding ? guideSpace : 0}px` } as CSSProperties}
       >
         <GrantAnnouncements snapshot={s} />
@@ -1036,7 +1036,7 @@ function AppContent({ bridge }: { bridge: BridgeModel }) {
 
           {/* 右侧主工作区：48px 顶栏 + 页面视口 */}
           <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-background">
-            <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border px-4 sm:px-5">
+            <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border bg-surface-rail px-4 sm:px-5">
               <div className="flex min-w-0 items-center gap-2.5">
                 <h1 className="truncate text-sm font-semibold text-foreground">
                   {t(PAGE_TITLES[page])}
@@ -1083,7 +1083,7 @@ function AppContent({ bridge }: { bridge: BridgeModel }) {
             {page === "tasks" ? (
               <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
                 {hasGlobalNotices ? (
-                  <div className="flex shrink-0 flex-col gap-2 border-b border-border px-4 py-3">
+                  <div className="flex shrink-0 flex-col gap-2 border-b border-border bg-surface-rail px-4 py-3">
                     {globalNotices}
                   </div>
                 ) : null}

@@ -261,8 +261,12 @@ export function AgentBrandLogo({
       return <AntigravityMark className={cls} />;
     case "cursor":
       return (
-        <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" className={cls}>
-          <path d="M12 1.5L21.5 7v10L12 22.5 2.5 17V7L12 1.5zm0 2.3L4.5 8.15v7.7L12 20.2l7.5-4.35v-7.7L12 3.8zm0 2.5l5.4 3.1-5.4 9.1-5.4-9.1L12 6.3z" />
+        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true" className={cls}>
+          <path d="M7.95 16L14.9 12L7.95 8L1 12L7.95 16Z" fill="#737373" />
+          <path d="M14.8992 12V4L7.94922 0V8L14.8992 12Z" fill="#A3A3A3" />
+          <path d="M7.95 0L1 4V12L7.95 8V0Z" fill="#D4D4D4" />
+          <path d="M14.8992 4L7.94922 16V8L14.8992 4Z" fill="#FAFAFA" />
+          <path d="M14.9 4L7.95 8L1 4H14.9Z" fill="#E5E5E5" />
         </svg>
       );
     case "gemini":

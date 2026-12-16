@@ -170,7 +170,11 @@ export default function TasksPage({
     }
     if (!selectedTaskId || !visibleActiveTasks.some((item) => item.task_id === selectedTaskId)) {
       const inCurrentSpace = visibleActiveTasks.find((item) => item.space_id === selectedSpaceId);
-      setSelectedTaskId((inCurrentSpace ?? visibleActiveTasks[0]).task_id);
+      const nextTask = inCurrentSpace ?? visibleActiveTasks[0];
+      setSelectedTaskId(nextTask.task_id);
+      if (nextTask.space_id !== selectedSpaceId) {
+        setSelectedSpaceId(nextTask.space_id);
+      }
     }
   }, [visibleActiveTasks, canvasTasks, selectedTaskId, selectedSpaceId, viewMode]);
 
@@ -595,7 +599,7 @@ export default function TasksPage({
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
       {/* 异常/未授权/旧版本提醒条（仅必要时占据极薄顶条，正常态 0 额外高度） */}
       {!enabled || eligibleMuseCount === 0 || showLegacyBriefNotice ? (
-        <div className="flex shrink-0 flex-col gap-2 border-b border-border bg-surface-rail/65 px-4 py-2.5">
+        <div className="flex shrink-0 flex-col gap-2 border-b border-border bg-surface-rail px-4 py-2.5">
           {!enabled ? (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-status-warning/45 bg-banner-sandbox-bg/30 px-3 py-2 text-xs">
               <span className="text-status-warning">
@@ -718,7 +722,13 @@ export default function TasksPage({
             onSelectDependencyTask={handleSelectTaskFromTree}
             onEditSpaceContext={currentSpace ? () => openEditSpaceContext(currentSpace) : undefined}
             onSwitchToCanvas={() => {
-              setSelectedTaskId(null);
+              const targetSpaceId = selectedTask?.space_id ?? currentSpace?.space_id ?? selectedSpaceId;
+              if (targetSpaceId !== selectedSpaceId) {
+                setSelectedSpaceId(targetSpaceId);
+              }
+              if (selectedTask) {
+                setSelectedTaskId(selectedTask.task_id);
+              }
               setViewMode("canvas");
             }}
             onRefresh={() => void loadTasks()}

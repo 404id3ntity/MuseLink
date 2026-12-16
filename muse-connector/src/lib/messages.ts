@@ -2217,6 +2217,12 @@ export const english = {
   "点击复制配对码": "Click to copy pairing code",
   "配对码已过期": "Pairing code expired",
   "正在生成配对码…": "Generating pairing code…",
+  "确认发送": "Confirm send",
+  "确认任务": "Confirm task",
+  "核对信息后即可确认此任务": "Review the details, then confirm this task",
+  "复制反馈": "Copy feedback",
+  "复制任务摘要，粘贴给 {0} 说明拒绝原因": "Copy task summary to paste to {0} with your rejection reason",
+  "反馈模板已复制，可粘贴给 {0} 补充原因": "Feedback template copied — paste it into {0} to explain why",
 } as const;
 
 export const japanese: Record<keyof typeof english, string> = {
@@ -4438,6 +4444,12 @@ export const japanese: Record<keyof typeof english, string> = {
   "点击复制配对码": "クリックしてペアリングコードをコピー",
   "配对码已过期": "ペアリングコードの有効期限が切れました",
   "正在生成配对码…": "ペアリングコードを生成中…",
+  "确认发送": "送信を確定",
+  "确认任务": "タスクを確定",
+  "核对信息后即可确认此任务": "内容を確認してからタスクを確定できます",
+  "复制反馈": "フィードバックをコピー",
+  "复制任务摘要，粘贴给 {0} 说明拒绝原因": "タスク概要をコピーして {0} に却下理由を伝えられます",
+  "反馈模板已复制，可粘贴给 {0} 补充原因": "フィードバック用テンプレートをコピーしました。{0} に貼り付けて理由を追記できます",
 };
 
 export const korean: Record<keyof typeof english, string> = {
@@ -6659,4 +6671,10 @@ export const korean: Record<keyof typeof english, string> = {
   "点击复制配对码": "클릭하여 페어링 코드 복사",
   "配对码已过期": "페어링 코드가 만료되었습니다",
   "正在生成配对码…": "페어링 코드 생성 중…",
+  "确认发送": "전송 확인",
+  "确认任务": "작업 확인",
+  "核对信息后即可确认此任务": "내용을 확인한 뒤 이 작업을 확정할 수 있습니다",
+  "复制反馈": "피드백 복사",
+  "复制任务摘要，粘贴给 {0} 说明拒绝原因": "작업 요약을 복사해 {0}에 거절 사유를 전달합니다",
+  "反馈模板已复制，可粘贴给 {0} 补充原因": "피드백 템플릿을 복사했습니다. {0}에 붙여넣어 사유를 덧붙일 수 있습니다",
 };

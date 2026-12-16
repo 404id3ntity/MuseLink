@@ -620,7 +620,7 @@ export function TaskCanvas({
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-background">
       {/* 边到边超纤薄顶栏：空间切换 + 新建空间 + 列表视图 + 刷新 */}
-      <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border bg-surface-rail/45 px-3">
+      <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border bg-surface-rail px-3">
         <div className="flex min-w-0 items-center gap-1.5">
           <Select value={selectedSpaceId} onValueChange={onSelectSpace}>
             <SelectTrigger className="h-7 w-auto gap-1.5 border-0 bg-transparent px-2 text-xs font-medium text-foreground shadow-none hover:bg-muted/60 focus:ring-0">
@@ -678,13 +678,13 @@ export function TaskCanvas({
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
         <div
           ref={canvasViewportRef}
-          className="relative flex min-w-0 flex-1 flex-col overflow-hidden bg-surface-rail"
+          className="relative flex min-w-0 flex-1 flex-col overflow-hidden bg-background"
           style={
             tasks.length === 0
               ? {
                   backgroundImage:
-                    "radial-gradient(circle, rgba(255, 255, 255, 0.11) 1.25px, transparent 1.25px)",
-                  backgroundSize: "22px 22px",
+                    "radial-gradient(circle, rgba(255, 255, 255, 0.16) 0.5px, transparent 0.5px)",
+                  backgroundSize: "24px 24px",
                 }
               : undefined
           }
@@ -706,8 +706,8 @@ export function TaskCanvas({
               className="relative flex-1 cursor-grab overflow-hidden active:cursor-grabbing"
               style={{
                 backgroundImage:
-                  "radial-gradient(circle, rgba(255, 255, 255, 0.11) 1.25px, transparent 1.25px)",
-                backgroundSize: `${Math.round(22 * zoom)}px ${Math.round(22 * zoom)}px`,
+                  "radial-gradient(circle, rgba(255, 255, 255, 0.16) 0.5px, transparent 0.5px)",
+                backgroundSize: `${Math.round(24 * zoom)}px ${Math.round(24 * zoom)}px`,
                 backgroundPosition: `${pan.x}px ${pan.y}px`,
               }}
             >
@@ -885,6 +885,9 @@ export function TaskCanvas({
 
                 {positionedNodes.map(({ task, x, y }) => {
                   const meta = statusMeta(t, task.status);
+                  const isPendingHandoff = Boolean(task.previous_attempt && task.status === "queued");
+                  const statusLabel = isPendingHandoff ? t("待接手") : meta.label;
+                  const statusVariant = isPendingHandoff ? "warning" : meta.variant;
                   const reverse = isReverseHandoff(task);
                   const museLabel = formatEndpointLabel(
                     t,
@@ -911,7 +914,6 @@ export function TaskCanvas({
                     Boolean(task.worktree_branch && !task.worktree_cleaned) ||
                     task.handoff_files.length > 0 ||
                     Boolean(task.host_restarted_stale) ||
-                    Boolean(task.previous_attempt && task.status === "queued") ||
                     pendingMerge ||
                     hasDrift;
 
@@ -955,8 +957,8 @@ export function TaskCanvas({
                         <span className="line-clamp-2 min-w-0 flex-1 text-xs leading-[17px] font-medium text-foreground">
                           {task.spec.title}
                         </span>
-                        <Badge variant={meta.variant} className="shrink-0 px-[7px] py-[2px] text-[10px] leading-none">
-                          {meta.label}
+                        <Badge variant={statusVariant} className="shrink-0 px-[7px] py-[2px] text-[10px] leading-none">
+                          {statusLabel}
                         </Badge>
                       </div>
 
@@ -1022,10 +1024,6 @@ export function TaskCanvas({
                             <Badge variant="warning" className="gap-1 px-[7px] py-[2px] text-[10px] leading-none">
                               <AlertTriangle className="size-[11px]" />
                               {t("会话可能已断开")}
-                            </Badge>
-                          ) : task.previous_attempt && task.status === "queued" ? (
-                            <Badge variant="warning" className="px-[7px] py-[2px] text-[10px] leading-none">
-                              {t("待接手")}
                             </Badge>
                           ) : null}
                           {hasDrift ? (

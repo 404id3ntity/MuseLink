@@ -276,8 +276,11 @@ export default function Overview({
           <CardContent className="flex flex-col gap-5">
             {s.status.url ? (
               <div className="flex min-w-0 items-center gap-2.5">
-                <code className="flex min-h-9 min-w-0 flex-1 items-center select-text break-all rounded-md border border-input bg-background/70 px-3 py-1.5 font-mono text-xs font-normal text-foreground">
-                  {s.status.url}
+                <code
+                  title={s.status.url}
+                  className="flex h-9 min-w-0 flex-1 items-center select-text rounded-md border border-input bg-background/70 px-3 font-mono text-xs font-normal text-foreground"
+                >
+                  <span className="truncate">{s.status.url}</span>
                 </code>
                 <Button
                   size="sm"

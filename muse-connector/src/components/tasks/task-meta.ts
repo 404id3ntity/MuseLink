@@ -420,6 +420,67 @@ export function buildTroubleshootPrompt(
     .join("\n");
 }
 
+/** 为已拒绝的任务生成反馈模板，方便用户粘贴给派发方说明拒绝原因与调整建议 */
+export function buildRejectionFeedbackPrompt(
+  language: Language,
+  task: TaskDetailView,
+  spaceLabel: string,
+): string {
+  const cwdHint = task.spec.root
+    ? task.spec.cwd && task.spec.cwd !== "."
+      ? `${task.spec.root}/${task.spec.cwd}`
+      : task.spec.root
+    : task.effective_cwd || task.source_cwd;
+  const rawGoal = task.spec.goal.trim().replace(/\s+/g, " ");
+  const goalPreview = rawGoal.length > 260 ? `${rawGoal.slice(0, 260)}…` : rawGoal;
+
+  if (language === "en") {
+    return [
+      `I rejected MuseLink task \`${task.task_id}\` ("${task.spec.title}").`,
+      `- Space: ${spaceLabel} (\`${task.space_id}\`)`,
+      cwdHint ? `- Target directory: ${cwdHint}` : null,
+      goalPreview ? `- Original goal: ${goalPreview}` : null,
+      "- Rejection reason / requested adjustments: ",
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+
+  if (language === "ja") {
+    return [
+      `MuseLink タスク \`${task.task_id}\`（「${task.spec.title}」）を却下しました。`,
+      `- スペース: ${spaceLabel}（\`${task.space_id}\`）`,
+      cwdHint ? `- 対象ディレクトリ: ${cwdHint}` : null,
+      goalPreview ? `- 元のタスク目標: ${goalPreview}` : null,
+      "- 却下理由 / 修正してほしい点: ",
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+
+  if (language === "ko") {
+    return [
+      `MuseLink 작업 \`${task.task_id}\`("${task.spec.title}")을 거절했습니다.`,
+      `- 스페이스: ${spaceLabel}(\`${task.space_id}\`)`,
+      cwdHint ? `- 대상 디렉터리: ${cwdHint}` : null,
+      goalPreview ? `- 원래 작업 목표: ${goalPreview}` : null,
+      "- 거절 사유 / 수정 요청 사항: ",
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+
+  return [
+    `我刚刚拒绝了 MuseLink 任务 \`${task.task_id}\`（「${task.spec.title}」）。`,
+    `- 所属空间：${spaceLabel}（\`${task.space_id}\`）`,
+    cwdHint ? `- 目标目录：${cwdHint}` : null,
+    goalPreview ? `- 原任务目标：${goalPreview}` : null,
+    "- 拒绝原因 / 调整建议：",
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
 /** 平台感知的回收站 / 废纸篓称谓（macOS 使用废纸篓，Windows/Linux 使用回收站） */
 export function trashCopy(t: Translate, platform?: string | null) {
   const isMac = platform === "macos";
