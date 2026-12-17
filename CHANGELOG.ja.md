@@ -17,6 +17,8 @@
 - **連携タスク向けのクロスデバイス リモート承認を独立開放**：リモートコマンド実行をオフにしたままでも、「権限」から `/approval` を有効化してスマートフォンや別端末のブラウザーから Muse 連携タスクと逆引き継ぎを承認できるようになりました。
 
 ### 改善・修正
+- **バックグラウンドのトレイ更新と非表示ウィンドウへのイベント配信を最適化**（[#55](https://github.com/Aenvo/MuseLink/issues/55)）：定期巡回で状態や文言に変化がない場合はシステムトレイやメニューのネイティブ更新をスキップし、メインウィンドウが未作成またはトレイに格納されている間は WebView への `bridge-log`・`bridge-snapshot` 配信を抑止します。メインウィンドウを再度開いた際には最新スナップショットを即時配信し、ログも差分補完されます。
+  - `tray.rs` に `TrayRenderState`／`TrayRenderCache` の差分比較を導入し、変化のない巡回では `run_on_main_thread` のスケジュールとプラットフォーム API 呼び出し自体を省略（更新成功した項目のみキャッシュ反映）。`lib.rs` では原子的な `MainWindowVisibility` でメインウィンドウの表示状態を追跡し、Tokio ワーカーからのネイティブ可視状態ポーリングを排除しつつ、`open_main` またはフォーカス復帰時に最新の `bridge-snapshot` を即時再送します。
 - **Tauri 2.13 ランタイム整合と安定性強化**：フロントエンドと Rust 側を Tauri `2.13` に統一し、アプリ終了時にローカル MCP サーバーと管理下子プロセスを確実に回収するよう強化しました。フォルダー許可モードでの逆引き継ぎ権限判定、リモート承認コンソールの二重 PIN 入力フォーカス保持、4 言語のタイムライン／状態表記も修正しています。
   - `service.rs::shutdown()` で `stop_local_mcp().await` の完了を待機するようにし、`remote_approval_assets/app.js` の `renderPending()` 変数参照修正と Playwright 回帰テストを追加。`cli_runner.rs` の Codex CLI 引数を `exec --sandbox workspace-write --skip-git-repo-check -` へ合わせ、`access_runtime.rs` の逆引き継ぎ元解決を `Operation::Read` とタスク管理 worktree 境界へ統一しました。
 

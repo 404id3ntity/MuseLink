@@ -17,6 +17,8 @@
 - **원격 명령 실행과 분리된 협업 작업 원격 승인 지원**: 원격 명령 실행을 끈 상태에서도 「권한」에서 `/approval` 원격 승인 콘솔을 독립 활성화해 휴대폰이나 다른 기기 브라우저에서 Muse 협업 작업과 역방향 인계를 실시간 승인할 수 있습니다.
 
 ### 개선 및 수정
+- **백그라운드 트레이 갱신 및 숨겨진 창 이벤트 전송 최적화** ([#55](https://github.com/Aenvo/MuseLink/issues/55)): 정기 상태 점검에서 표시 내용에 변화가 없으면 시스템 트레이와 메뉴의 네이티브 갱신을 건너뛰고, 메인 창이 아직 생성되지 않았거나 트레이에 숨겨진 동안에는 WebView로의 `bridge-log`·`bridge-snapshot` 전송을 중단합니다. 메인 창을 다시 열면 최신 스냅샷을 즉시 보강 전송하고 로그도 순번 기준으로 누락분 없이 보완합니다.
+  - `tray.rs`에 `TrayRenderState` / `TrayRenderCache` 차분 비교를 도입해 변경이 없는 주기에서는 `run_on_main_thread` 예약과 플랫폼 위젯 호출 자체를 생략하고 갱신에 성공한 항목만 캐시에 반영하도록 했습니다. `lib.rs`에서는 원자적 `MainWindowVisibility`로 메인 창 표시 상태를 추적해 Tokio 워커의 주기적 네이티브 창 상태 조회를 제거하고, `open_main` 또는 숨김 해제 포커스 복원 시 최신 `bridge-snapshot`을 즉시 재전송합니다.
 - **Tauri 2.13 런타임 정렬 및 안정성 강화**: 프런트엔드와 Rust 의존성을 Tauri `2.13`으로 통일하고 앱 종료 시 로컬 MCP 서버와 관리 하위 프로세스를 깔끔하게 정리하도록 강화했습니다. 폴더 권한 모드의 역방향 인계 권한 검사, 원격 승인 콘솔 이중 PIN 입력 포커스 유지, 4개 언어 타임라인/상태 문구도 함께 수정했습니다.
   - `service.rs::shutdown()`에서 `stop_local_mcp().await` 완료를 대기하도록 보강하고, `remote_approval_assets/app.js`의 `renderPending()` 변수 참조 오류 수정 및 Playwright 회귀 테스트를 추가했습니다. `cli_runner.rs`의 Codex CLI 인수를 `exec --sandbox workspace-write --skip-git-repo-check -`로 맞추고 `access_runtime.rs`의 역방향 인계 소스 검증을 `Operation::Read`와 작업 소유 worktree 경계로 통일했습니다.
 

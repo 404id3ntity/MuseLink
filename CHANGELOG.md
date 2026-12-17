@@ -17,6 +17,8 @@
 - **跨设备远程审批独立解耦**：即使保持「远程命令执行」关闭，也可在「权限」独立开启 `/approval` 跨设备远程审批台，在手机或其他电脑浏览器实时审批 Muse 协作任务与反向交接。
 
 ### 优化与修复
+- **收紧后台托盘刷新与隐藏窗口事件推送**（[#55](https://github.com/Aenvo/MuseLink/issues/55)）：系统托盘在巡检周期内状态与文案未变化时不再重复调用平台托盘/菜单接口，主窗口未创建或隐藏至托盘期间不再向 WebView 持续推送 `bridge-log` 与 `bridge-snapshot` 事件，重新打开主窗口时立即补发最新快照并同步拉取增量日志。
+  - 在 `tray.rs` 中引入 `TrayRenderState` / `TrayRenderCache` 差量比对，托盘提示词、菜单项文案、可用态与菜单结构均未变化时直接在后台跳过 `run_on_main_thread` 调度与平台控件写入，并仅在对应项调用成功后提交缓存；在 `lib.rs` 中以原子状态 `MainWindowVisibility` 追踪主窗口显隐并在 `open_main` / 隐藏恢复聚焦时即时补发 `bridge-snapshot`，避免后台 Tokio 线程周期性跨线程查询窗口可见性或向隐藏/未创建的 WebView 持续投递事件。
 - **Tauri 2.13 运行时对齐与稳定性加固**：前后端依赖对齐至 Tauri `2.13`，退出应用时完整停止并回收本地 MCP 服务与托管子进程；修复文件夹授权模式下的反向交接授权校验、远程审批页双 PIN 输入刷新丢焦点与报错、以及四语时间线与状态文案。
   - 在 `service.rs` `shutdown()` 中等待 `stop_local_mcp().await` 完成清理；修复 `remote_approval_assets/app.js` `renderPending()` 变量引用并补齐 Playwright 回归测试；将 `cli_runner.rs` 中 Codex CLI 参数对齐至 `exec --sandbox workspace-write --skip-git-repo-check -`；在 `access_runtime.rs` 中按 `Operation::Read` 与托管工作树只读源边界统一解析反向交接本地文件。
 
