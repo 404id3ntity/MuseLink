@@ -283,8 +283,10 @@ export interface AgentTasksSnapshot {
   spaces: TaskSpaceSummary[];
   pending_approvals: TaskApprovalView[];
   active_count: number;
+  in_progress_count?: number;
   queued_count?: number;
   needs_attention_count?: number;
+  stale_count?: number;
   archived_spaces_count?: number;
   archived_tasks_count?: number;
   archived_bytes?: number;

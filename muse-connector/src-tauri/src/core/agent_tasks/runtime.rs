@@ -539,6 +539,28 @@ impl AgentTaskRuntime {
                 !t.archived
                     && !archived_space_ids.contains(t.space_id.as_str())
                     && t.status == AgentTaskStatus::Queued
+                    && !t.needs_local_attention()
+            })
+            .count();
+        let in_progress_count = st
+            .tasks
+            .values()
+            .filter(|t| {
+                !t.archived
+                    && !archived_space_ids.contains(t.space_id.as_str())
+                    && t.status.is_active()
+                    && !t.needs_local_attention()
+                    && t.status != AgentTaskStatus::Queued
+            })
+            .count();
+        let stale_count = st
+            .tasks
+            .values()
+            .filter(|t| {
+                !t.archived
+                    && !archived_space_ids.contains(t.space_id.as_str())
+                    && t.status.is_active()
+                    && t.host_restarted_stale
             })
             .count();
         let needs_attention_count = spaces
@@ -573,8 +595,10 @@ impl AgentTaskRuntime {
             spaces,
             pending_approvals,
             active_count,
+            in_progress_count,
             queued_count,
             needs_attention_count,
+            stale_count,
             archived_spaces_count,
             archived_tasks_count,
             archived_bytes: 0,
@@ -4352,7 +4376,11 @@ mod tests {
             detail.events.last().unwrap().kind,
             "host_restarted_while_active"
         );
-        assert_eq!(resumed.snapshot().needs_attention_count, 1);
+        let snap_stale = resumed.snapshot();
+        assert_eq!(snap_stale.needs_attention_count, 1);
+        assert_eq!(snap_stale.stale_count, 1);
+        assert_eq!(snap_stale.queued_count, 0);
+        assert_eq!(snap_stale.in_progress_count, 0);
         assert_eq!(resumed.attention_counts().1, 1);
         let query = TaskQuery {
             since_seq: before.last_change_seq,
@@ -4382,7 +4410,11 @@ mod tests {
             )
             .unwrap();
         assert!(!active.host_restarted_stale);
-        assert_eq!(resumed.snapshot().needs_attention_count, 0);
+        let snap_running = resumed.snapshot();
+        assert_eq!(snap_running.needs_attention_count, 0);
+        assert_eq!(snap_running.stale_count, 0);
+        assert_eq!(snap_running.queued_count, 0);
+        assert_eq!(snap_running.in_progress_count, 1);
         let restarted = reload();
         assert!(
             restarted
@@ -4400,6 +4432,11 @@ mod tests {
             .unwrap();
         assert!(!queued.host_restarted_stale);
         assert_eq!(queued.status, Queued);
+        let snap_requeued = restarted.snapshot();
+        assert_eq!(snap_requeued.needs_attention_count, 0);
+        assert_eq!(snap_requeued.stale_count, 0);
+        assert_eq!(snap_requeued.queued_count, 1);
+        assert_eq!(snap_requeued.in_progress_count, 0);
         let next = reload();
         let mut second = worker();
         second.worker_id = "second".into();

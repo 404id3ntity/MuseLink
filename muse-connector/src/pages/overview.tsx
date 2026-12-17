@@ -132,7 +132,8 @@ export default function Overview({
   const tasksSnap = s.agent_tasks;
   const attentionCount = tasksSnap?.needs_attention_count ?? 0;
   const queuedCount = tasksSnap?.queued_count ?? 0;
-  const activeCount = tasksSnap?.active_count ?? 0;
+  const inProgressCount = tasksSnap?.in_progress_count ?? 0;
+  const staleCount = tasksSnap?.stale_count ?? 0;
   const connectedAgentCount = tasksSnap?.mcp_clients?.length ?? 0;
   const mcpStatusText = !tasksSnap?.enabled
     ? t("已关闭")
@@ -253,10 +254,15 @@ export default function Overview({
                 <dd className="text-xl font-semibold tabular-nums text-foreground">{queuedCount}</dd>
               </div>
               <div className="flex flex-col gap-1">
-                <dt className="text-caption text-muted-foreground">{t("活跃协作任务")}</dt>
-                <dd className="text-xl font-semibold tabular-nums text-foreground">{activeCount}</dd>
+                <dt className="text-caption text-muted-foreground">{t("执行中")}</dt>
+                <dd className="text-xl font-semibold tabular-nums text-foreground">{inProgressCount}</dd>
               </div>
             </dl>
+            {staleCount > 0 ? (
+              <p className="mt-3 text-xs text-status-warning">
+                {t("含 {0} 个重启前中断的任务，可点击右上角前往重新排队。", staleCount)}
+              </p>
+            ) : null}
           </CardContent>
         </Card>
       ) : null}
