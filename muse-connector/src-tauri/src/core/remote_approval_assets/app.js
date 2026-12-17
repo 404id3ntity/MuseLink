@@ -1457,6 +1457,13 @@
     $("pending-title").textContent = `${d.pendingTitle}（${list.length}）`;
 
     const container = $("pending-list");
+    const preservedPins = new Map();
+    let focusedPinId = null;
+    container.querySelectorAll("input[data-approval-pin-id]").forEach((input) => {
+      const aid = input.dataset.approvalPinId;
+      if (aid && input.value) preservedPins.set(aid, input.value);
+      if (aid && document.activeElement === input) focusedPinId = aid;
+    });
     container.textContent = "";
     if (list.length === 0) {
       const empty = document.createElement("div");
@@ -1592,9 +1599,9 @@
         pinInput.className = "input";
         pinInput.placeholder = d.pinPlaceholder;
         pinInput.autocomplete = "off";
-        pinInput.dataset.taskPinId = item.task_id;
-        if (preservedPins.has(item.task_id)) {
-          pinInput.value = preservedPins.get(item.task_id);
+        pinInput.dataset.approvalPinId = item.id;
+        if (preservedPins.has(item.id)) {
+          pinInput.value = preservedPins.get(item.id);
         }
         pinRow.append(pinInput);
         card.append(pinRow);
@@ -1633,7 +1640,7 @@
 
       card.append(actions);
       container.append(card);
-      if (pinInput && focusedTaskPinId === item.task_id) {
+      if (pinInput && focusedPinId === item.id) {
         pinInput.focus();
       }
     }

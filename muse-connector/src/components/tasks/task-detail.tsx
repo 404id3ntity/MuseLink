@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Archive,
@@ -48,11 +48,14 @@ import {
   canRequeueTask,
   formatEndpointLabel,
   formatEventActor,
+  formatEventDetail,
   formatEventKind,
+  formatTerminalReason,
   hasPendingWorktreeMerge,
   isArchivable,
   isReverseHandoff,
   isTerminal,
+  orderClarificationOptions,
   statusMeta,
   trashCopy,
 } from "@/components/tasks/task-meta";
@@ -155,11 +158,35 @@ export function TaskDetail({
   const [rejectionCopied, setRejectionCopied] = useState(false);
   const [cliMenuOpen, setCliMenuOpen] = useState(false);
   const [summaryExpanded, setSummaryExpanded] = useState(false);
+  const [dialogOpen, setDialogOpen] = useState(false);
+  const prevTaskStateRef = useRef<{ taskId: string; status: string } | null>(null);
+  const dialogListRef = useRef<HTMLDivElement | null>(null);
   const taskIdForReset = task?.task_id ?? "";
+  const currentTaskStatus = task?.status ?? "";
+  const dialogItemCount =
+    (task?.clarifications.length ?? 0) + (task?.messages?.length ?? 0);
 
   useEffect(() => {
     setSummaryExpanded(false);
   }, [taskIdForReset, task?.latest_result?.revision]);
+
+  useEffect(() => {
+    const prev = prevTaskStateRef.current;
+    if (!taskIdForReset || prev?.taskId !== taskIdForReset) {
+      setDialogOpen(false);
+    } else if (prev.status === "needs_input" && currentTaskStatus === "running") {
+      setDialogOpen(true);
+    }
+    prevTaskStateRef.current = taskIdForReset
+      ? { taskId: taskIdForReset, status: currentTaskStatus }
+      : null;
+  }, [taskIdForReset, currentTaskStatus]);
+
+  useEffect(() => {
+    if (dialogOpen && dialogListRef.current) {
+      dialogListRef.current.scrollTop = dialogListRef.current.scrollHeight;
+    }
+  }, [dialogOpen, dialogItemCount]);
 
   if (!task) {
     return (
@@ -247,10 +274,16 @@ export function TaskDetail({
     : rawMeta;
   const reverse = isReverseHandoff(task);
   const museLabel = formatEndpointLabel(t, reverse ? task.to : task.from, task.token_label);
+  const showWaitingPickup =
+    !reverse &&
+    !task.worker &&
+    !isTerminal(task.status) &&
+    task.status !== "blocked_by_dependency";
   const workerLabel =
     task.worker?.worker_name ??
     task.worker?.worker_kind ??
-    (reverse ? t("本机 Agent") : t("等待接取"));
+    (reverse ? t("本机 Agent") : showWaitingPickup ? t("等待接取") : "");
+  const isUnverifiedWorker = Boolean(task.worker && !task.worker.identity_verified);
   const questionSenderLabel =
     task.worker?.worker_name ??
     task.worker?.worker_kind ??
@@ -407,11 +440,12 @@ export function TaskDetail({
       ? `${task.spec.root}/${task.spec.cwd}`
       : task.spec.root
     : "";
-  const subtitleText = reverse
+  const routeText = reverse
     ? `${workerLabel} → ${museLabel}`
-    : shortProject
-      ? `${museLabel} → ${workerLabel} · ${shortProject}`
-      : `${museLabel} → ${workerLabel}`;
+    : workerLabel
+      ? `${museLabel} → ${workerLabel}`
+      : museLabel;
+  const subtitleText = shortProject ? `${routeText} · ${shortProject}` : routeText;
   const subtitleTitle = [
     task.task_id,
     task.effective_cwd || task.source_cwd,
@@ -715,16 +749,21 @@ export function TaskDetail({
           </span>
           {!q.answer && q.options && q.options.length > 0 ? (
             <div className="flex flex-wrap gap-1.5 pt-0.5">
-              {q.options.map((opt, idx) => (
+              {orderClarificationOptions(q.options, q.recommended_index).map((opt, idx) => (
                 <Button
                   key={idx}
                   size="sm"
-                  variant="outline"
+                  variant={opt.recommended ? "default" : "outline"}
                   disabled={busy}
-                  className="h-7 px-2.5 text-xs"
-                  onClick={() => onReply(task.task_id, "answer", opt)}
+                  className="h-7 gap-1.5 px-2.5 text-xs"
+                  onClick={() => onReply(task.task_id, "answer", opt.label)}
                 >
-                  {opt}
+                  <span>{opt.label}</span>
+                  {opt.showRecommendedBadge ? (
+                    <span className="rounded bg-primary-foreground/15 px-1 py-px text-[10px] font-medium">
+                      {t("推荐")}
+                    </span>
+                  ) : null}
                 </Button>
               ))}
             </div>
@@ -1296,10 +1335,10 @@ export function TaskDetail({
       task.status === "escalated_to_user");
 
   const escalatedReasonText = task.terminal_reason
-    ? diagnostic(task.terminal_reason)
+    ? formatTerminalReason(t, diagnostic, task.terminal_reason)
     : t("任务已达到最大返工轮次上限。你可以检查下方的代码差异与交接文件，决定合并副本、放弃副本，或归档后重新派发。");
   const dangerTerminalReasonText = task.terminal_reason
-    ? diagnostic(task.terminal_reason)
+    ? formatTerminalReason(t, diagnostic, task.terminal_reason)
     : task.status === "timed_out"
       ? t("任务在约定时间内未完成，已自动超时结束。")
       : task.status === "denied"
@@ -1360,7 +1399,9 @@ export function TaskDetail({
       {isMutedTerminal && task.terminal_reason ? (
         <div className="flex flex-col gap-1 rounded-lg border border-border bg-muted/35 p-3 text-xs">
           <span className="font-medium text-foreground">{meta.label}</span>
-          <span className="text-muted-foreground">{diagnostic(task.terminal_reason)}</span>
+          <span className="text-muted-foreground">
+            {formatTerminalReason(t, diagnostic, task.terminal_reason)}
+          </span>
         </div>
       ) : null}
 
@@ -1496,12 +1537,19 @@ export function TaskDetail({
         onOpenFolder={onOpenHandoffFolder}
       />
 
-      {/* 6. 交接对话：合并历史确认提问与往来消息 / 追加指示（默认折叠收纳） */}
+      {/* 6. 交接对话：合并历史确认提问与往来消息 / 追加指示（默认折叠，回复追问后自动展开） */}
       {handoffDialogItems.length > 0 || canPostMessage ? (
-        <details className="group min-w-0 rounded-[10px] border border-border/80 bg-card/40 px-3 py-2">
-          <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-xs font-medium text-muted-foreground select-none hover:text-foreground">
+        <div className="min-w-0 rounded-[10px] border border-border/80 bg-card/40 px-3 py-2">
+          <button
+            type="button"
+            aria-expanded={dialogOpen}
+            onClick={() => setDialogOpen((v) => !v)}
+            className="flex w-full cursor-pointer items-center justify-between gap-2 text-xs font-medium text-muted-foreground select-none hover:text-foreground"
+          >
             <span className="inline-flex items-center gap-1.5">
-              <ChevronRight className="size-3.5 transition-transform group-open:rotate-90" />
+              <ChevronRight
+                className={cn("size-3.5 transition-transform", dialogOpen && "rotate-90")}
+              />
               {t("交接对话")}
             </span>
             {handoffDialogItems.length > 0 ? (
@@ -1509,73 +1557,78 @@ export function TaskDetail({
                 {handoffDialogItems.length}
               </span>
             ) : null}
-          </summary>
-          <div className="mt-2 flex min-w-0 flex-col gap-2 border-t border-border/60 pt-2">
-            {handoffDialogItems.length > 0 ? (
-              <div className="flex max-h-56 flex-col gap-1.5 overflow-y-auto">
-                {handoffDialogItems.map((item) =>
-                  item.kind === "clarification" ? (
-                    <div
-                      key={`clar-${item.q.id}`}
-                      className="flex flex-col gap-1 rounded bg-muted/40 p-2 text-xs"
-                    >
-                      <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
-                        <span className="font-medium text-foreground">{questionSenderLabel}</span>
-                        <span>{t("确认提问")}</span>
-                      </div>
-                      <span className="text-foreground/90">{item.q.question}</span>
-                      {item.q.answer ? (
-                        <span className="border-t border-border/50 pt-1 text-muted-foreground">
-                          {formatAnswerPrefix(item.q.answered_by)}
-                          {item.q.answer}
-                        </span>
-                      ) : null}
-                    </div>
-                  ) : (
-                    <div
-                      key={`msg-${item.msg.id}`}
-                      className="flex flex-col gap-0.5 rounded bg-muted/40 p-2 text-xs"
-                    >
-                      <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
-                        <span className="font-medium text-foreground">
-                          {formatMessageSender(item.msg.sender_role, item.msg.sender_label)}
-                        </span>
-                        <span className="font-mono">#{item.msg.seq}</span>
-                      </div>
-                      <MarkdownView content={item.msg.body} className="text-xs" />
-                    </div>
-                  ),
-                )}
-              </div>
-            ) : null}
-            {canPostMessage ? (
-              <div className="flex gap-2">
-                <Input
-                  value={messageText}
-                  onChange={(e) => onMessageTextChange(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && !e.shiftKey && messageText.trim() && !busy) {
-                      e.preventDefault();
-                      onPostMessage(task.task_id, messageText);
-                    }
-                  }}
-                  placeholder={t("向当前任务发送补充说明或追加指示…")}
-                  className="h-8 text-xs"
-                />
-                <Button
-                  size="sm"
-                  variant="outline"
-                  className="h-8"
-                  disabled={busy || !messageText.trim()}
-                  onClick={() => onPostMessage(task.task_id, messageText)}
+          </button>
+          {dialogOpen ? (
+            <div className="mt-2 flex min-w-0 flex-col gap-2 border-t border-border/60 pt-2">
+              {handoffDialogItems.length > 0 ? (
+                <div
+                  ref={dialogListRef}
+                  className="flex max-h-56 flex-col gap-1.5 overflow-y-auto"
                 >
-                  <Send data-icon="inline-start" className="size-3.5" />
-                  {t("发送")}
-                </Button>
-              </div>
-            ) : null}
-          </div>
-        </details>
+                  {handoffDialogItems.map((item) =>
+                    item.kind === "clarification" ? (
+                      <div
+                        key={`clar-${item.q.id}`}
+                        className="flex flex-col gap-1 rounded bg-muted/40 p-2 text-xs"
+                      >
+                        <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                          <span className="font-medium text-foreground">{questionSenderLabel}</span>
+                          <span>{t("确认提问")}</span>
+                        </div>
+                        <span className="text-foreground/90">{item.q.question}</span>
+                        {item.q.answer ? (
+                          <span className="border-t border-border/50 pt-1 text-muted-foreground">
+                            {formatAnswerPrefix(item.q.answered_by)}
+                            {item.q.answer}
+                          </span>
+                        ) : null}
+                      </div>
+                    ) : (
+                      <div
+                        key={`msg-${item.msg.id}`}
+                        className="flex flex-col gap-0.5 rounded bg-muted/40 p-2 text-xs"
+                      >
+                        <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                          <span className="font-medium text-foreground">
+                            {formatMessageSender(item.msg.sender_role, item.msg.sender_label)}
+                          </span>
+                          <span className="font-mono">#{item.msg.seq}</span>
+                        </div>
+                        <MarkdownView content={item.msg.body} className="text-xs" />
+                      </div>
+                    ),
+                  )}
+                </div>
+              ) : null}
+              {canPostMessage ? (
+                <div className="flex gap-2">
+                  <Input
+                    value={messageText}
+                    onChange={(e) => onMessageTextChange(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.shiftKey && messageText.trim() && !busy) {
+                        e.preventDefault();
+                        onPostMessage(task.task_id, messageText);
+                      }
+                    }}
+                    placeholder={t("向当前任务发送补充说明或追加指示…")}
+                    className="h-8 text-xs"
+                  />
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-8"
+                    disabled={busy || !messageText.trim()}
+                    onClick={() => onPostMessage(task.task_id, messageText)}
+                  >
+                    <Send data-icon="inline-start" className="size-3.5" />
+                    {t("发送")}
+                  </Button>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
       ) : null}
 
       {/* 7. 前置依赖与继承关系（非阻断焦点态下折叠收纳） */}
@@ -1661,7 +1714,7 @@ export function TaskDetail({
                     <span className="text-[11px]">· {formatEventActor(t, ev.actor)}</span>
                     {ev.detail ? (
                       <span className="truncate text-[11px] text-muted-foreground/85">
-                        — {diagnostic(ev.detail)}
+                        — {formatEventDetail(t, diagnostic, ev.detail)}
                       </span>
                     ) : null}
                   </div>
@@ -1725,8 +1778,13 @@ export function TaskDetail({
                 ) : null}
               </div>
               <h3 className="text-sm leading-5 font-bold text-foreground">{task.spec.title}</h3>
-              <p title={subtitleTitle} className="truncate font-mono text-[11px] leading-snug text-muted-foreground">
-                {subtitleText}
+              <p title={subtitleTitle} className="flex items-center gap-1.5 font-mono text-[11px] leading-snug text-muted-foreground">
+                <span className="min-w-0 truncate">{subtitleText}</span>
+                {isUnverifiedWorker ? (
+                  <span className="shrink-0 font-sans text-[10px] opacity-75">
+                    · {t("自报，未验证")}
+                  </span>
+                ) : null}
               </p>
             </div>
             {bodyContent}
@@ -1827,8 +1885,13 @@ export function TaskDetail({
                 </Badge>
               ) : null}
             </div>
-            <p title={subtitleTitle} className="truncate font-mono text-xs leading-snug text-muted-foreground">
-              {subtitleText}
+            <p title={subtitleTitle} className="flex items-center gap-1.5 font-mono text-xs leading-snug text-muted-foreground">
+              <span className="min-w-0 truncate">{subtitleText}</span>
+              {isUnverifiedWorker ? (
+                <span className="shrink-0 font-sans text-[11px] opacity-75">
+                  · {t("自报，未验证")}
+                </span>
+              ) : null}
             </p>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">

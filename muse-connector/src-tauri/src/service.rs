@@ -70,7 +70,7 @@ impl Drop for Runtime {
 }
 
 struct McpRuntimeHandle {
-    task: tauri::async_runtime::JoinHandle<std::io::Result<()>>,
+    task: Option<tauri::async_runtime::JoinHandle<std::io::Result<()>>>,
     shutdown: watch::Sender<bool>,
     port: u16,
 }
@@ -78,7 +78,9 @@ struct McpRuntimeHandle {
 impl Drop for McpRuntimeHandle {
     fn drop(&mut self) {
         let _ = self.shutdown.send(true);
-        self.task.abort();
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
     }
 }
 
@@ -2708,7 +2710,7 @@ impl ServiceController {
             mcp_server::serve_listener(state, listener, rx).await
         });
         *guard = Some(McpRuntimeHandle {
-            task,
+            task: Some(task),
             shutdown: tx,
             port,
         });
@@ -2726,9 +2728,12 @@ impl ServiceController {
     pub async fn stop_local_mcp(&self) {
         self.cli_runner.stop_all();
         let handle = self.mcp_runtime.lock().await.take();
-        if let Some(handle) = handle {
+        if let Some(mut handle) = handle {
             let _ = handle.shutdown.send(true);
-            handle.task.abort();
+            if let Some(task) = handle.task.take() {
+                task.abort();
+                let _ = task.await;
+            }
         }
         self.agent_tasks
             .set_mcp_status(false, None, Some(self.local_mcp.token_hint()));
@@ -3892,6 +3897,7 @@ impl ServiceController {
     pub async fn shutdown(&self) {
         self.connection_switch
             .abort_pending("service shutting down");
+        self.stop_local_mcp().await;
         {
             let mut runtime = self.runtime.lock().await;
             let _ = self.stop_locked(&mut runtime).await;
@@ -5770,6 +5776,38 @@ mod tests {
         assert!(controller.status().api_up);
         assert!(!controller.maintenance.load(Ordering::Relaxed));
         controller.toggle(false).await.unwrap();
+        drop(controller);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+    #[tokio::test]
+    async fn shutdown_stops_local_mcp_server() {
+        let profile = profile();
+        let home = profile.home.clone();
+        let controller = ServiceController::open_inner(profile, Some(0));
+        controller.set_agent_tasks_enabled(true).await.unwrap();
+        let mcp_endpoint = controller
+            .snapshot()
+            .agent_tasks
+            .mcp_endpoint
+            .expect("mcp endpoint should be populated when enabled");
+        assert!(controller.snapshot().agent_tasks.mcp_running);
+        let mcp_port: u16 = mcp_endpoint
+            .trim_start_matches("http://127.0.0.1:")
+            .trim_end_matches("/mcp")
+            .parse()
+            .expect("valid loopback mcp port");
+        assert!(
+            tokio::net::TcpStream::connect(("127.0.0.1", mcp_port))
+                .await
+                .is_ok()
+        );
+        controller.shutdown().await;
+        assert!(!controller.snapshot().agent_tasks.mcp_running);
+        assert!(
+            tokio::net::TcpStream::connect(("127.0.0.1", mcp_port))
+                .await
+                .is_err()
+        );
         drop(controller);
         std::fs::remove_dir_all(home).unwrap();
     }

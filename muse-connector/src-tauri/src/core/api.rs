@@ -6586,7 +6586,13 @@ mod tests {
         );
         e.rpc(
             "muselink_ask_clarification",
-            json!({"task_id":id,"worker_id":"w","question":"Proceed?"}),
+            json!({
+                "task_id": id,
+                "worker_id": "w",
+                "question": "Proceed?",
+                "options": ["Wait", "Proceed now"],
+                "recommended_index": 1
+            }),
             true,
         )
         .await;
@@ -6598,6 +6604,14 @@ mod tests {
         assert_eq!(
             attention["items"][0]["pending_question"]["question"],
             "Proceed?"
+        );
+        assert_eq!(
+            attention["items"][0]["pending_question"]["options"],
+            json!(["Proceed now", "Wait"])
+        );
+        assert_eq!(
+            attention["items"][0]["pending_question"]["recommended_index"],
+            json!(0)
         );
         let list = e
             .http(

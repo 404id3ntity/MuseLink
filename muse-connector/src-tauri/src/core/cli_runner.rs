@@ -120,10 +120,12 @@ pub(crate) fn build_cli_invocation(
             "exec".into(),
             "--sandbox".into(),
             "workspace-write".into(),
-            "--full-auto".into(),
+            "--skip-git-repo-check".into(),
             "-".into(),
         ],
-        (LocalCliTool::Codex, CliPermissionMode::ToolDefault) => vec!["exec".into(), "-".into()],
+        (LocalCliTool::Codex, CliPermissionMode::ToolDefault) => {
+            vec!["exec".into(), "--skip-git-repo-check".into(), "-".into()]
+        }
     };
 
     #[cfg(windows)]
@@ -666,15 +668,22 @@ mod tests {
         );
         assert_eq!(
             codex_auto.args,
-            vec!["exec", "--sandbox", "workspace-write", "--full-auto", "-"]
+            vec![
+                "exec",
+                "--sandbox",
+                "workspace-write",
+                "--skip-git-repo-check",
+                "-"
+            ]
         );
+        assert!(!codex_auto.args.iter().any(|arg| arg == "--full-auto"));
 
         let codex_def = build_cli_invocation(
             LocalCliTool::Codex,
             Path::new("codex"),
             CliPermissionMode::ToolDefault,
         );
-        assert_eq!(codex_def.args, vec!["exec", "-"]);
+        assert_eq!(codex_def.args, vec!["exec", "--skip-git-repo-check", "-"]);
     }
 
     #[cfg(windows)]

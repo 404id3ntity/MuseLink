@@ -1829,16 +1829,32 @@ impl AgentTaskRuntime {
         worker_id: &str,
         question: &str,
         options: Vec<String>,
+        recommended_index: Option<usize>,
     ) -> Result<AgentTaskStatusView, TaskError> {
         let clean_q = sanitize_multiline(question, 2000);
         if clean_q.is_empty() {
             return Err(TaskError::Invalid("question is required".to_owned()));
         }
-        let clean_opts: Vec<String> = options
+        let mut clean_indexed: Vec<(usize, String)> = options
             .into_iter()
-            .map(|o| sanitize_single_line(&o, 200))
-            .filter(|o| !o.is_empty())
+            .enumerate()
+            .map(|(idx, o)| (idx, sanitize_single_line(&o, 200)))
+            .filter(|(_, o)| !o.is_empty())
+            .collect();
+        let mut normalized_recommended = None;
+        if let Some(target_idx) = recommended_index
+            && let Some(pos) = clean_indexed
+                .iter()
+                .position(|(orig, _)| *orig == target_idx)
+        {
+            let rec_item = clean_indexed.remove(pos);
+            clean_indexed.insert(0, rec_item);
+            normalized_recommended = Some(0);
+        }
+        let clean_opts: Vec<String> = clean_indexed
+            .into_iter()
             .take(MAX_QUESTION_OPTIONS)
+            .map(|(_, o)| o)
             .collect();
 
         let mut st = self.current_state();
@@ -1859,6 +1875,7 @@ impl AgentTaskRuntime {
             id: format!("q_{}", short_id()),
             question: clean_q.clone(),
             options: clean_opts,
+            recommended_index: normalized_recommended,
             asked_at: now.clone(),
             answer: None,
             answered_by: None,
@@ -3320,17 +3337,23 @@ mod tests {
             .unwrap();
         assert_eq!(running_view.status, AgentTaskStatus::Running);
 
-        // 5. Clarification pause & answer.
+        // 5. Clarification pause & answer (verify recommended_index promotes option to index 0).
         let asked = rt
             .ask_clarification(
                 &view.task_id,
                 "agy-1",
                 "Should greet return String?",
-                vec!["Yes".to_owned(), "No".to_owned()],
+                vec!["No".to_owned(), "   ".to_owned(), "Yes".to_owned()],
+                Some(2),
             )
             .unwrap();
         assert_eq!(asked.status, AgentTaskStatus::NeedsInput);
-        assert!(asked.pending_question.is_some());
+        let pq = asked
+            .pending_question
+            .as_ref()
+            .expect("pending question should exist");
+        assert_eq!(pq.options, vec!["Yes".to_owned(), "No".to_owned()]);
+        assert_eq!(pq.recommended_index, Some(0));
 
         let answered = rt
             .reply_task(
@@ -4516,8 +4539,23 @@ mod tests {
         .unwrap();
 
         // 2. Worker 1 asks a clarification question -> NeedsInput, then user hands off via Requeue.
-        rt.ask_clarification(&tid, "worker-1", "Which port should we bind?", vec![])
-            .unwrap();
+        rt.ask_clarification(
+            &tid,
+            "worker-1",
+            "Which port should we bind?",
+            vec!["18796".to_owned(), "8080".to_owned()],
+            Some(99),
+        )
+        .unwrap();
+        let detail_with_oob_rec = rt.get_task_detail(&tid).unwrap();
+        assert_eq!(
+            detail_with_oob_rec.clarifications[0].options,
+            vec!["18796".to_owned(), "8080".to_owned()]
+        );
+        assert_eq!(
+            detail_with_oob_rec.clarifications[0].recommended_index,
+            None
+        );
         let feed_before = rt
             .inspect_tasks(&p.token_id, &TaskQuery::default(), false)
             .unwrap();

@@ -322,6 +322,7 @@ export interface ClarificationQuestion {
   id: string;
   question: string;
   options: string[];
+  recommended_index?: number | null;
   asked_at: string;
   answer?: string | null;
   answered_by?: string | null;

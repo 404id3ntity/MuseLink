@@ -53,15 +53,23 @@ function TaskTreeItem({
   const reverse = isReverseHandoff(task);
   const pendingMerge = task.status === "completed" && hasPendingWorktreeMerge(task);
   const museLabel = formatEndpointLabel(t, reverse ? task.to : task.from, task.token_label);
+  const showWaitingPickup =
+    !reverse &&
+    !task.worker &&
+    (task.status === "awaiting_approval" ||
+      task.status === "queued" ||
+      task.status === "waiting_dependencies");
   const workerLabel =
     task.worker?.worker_name ??
     task.worker?.worker_kind ??
-    (reverse ? t("本机 Agent") : t("等待接取"));
+    (reverse ? t("本机 Agent") : showWaitingPickup ? t("等待接取") : "");
   const routeTooltip = reverse
     ? `${workerLabel} → ${museLabel} · ${t("执行者名称由本机 MCP 客户端自报，未做身份验签；代码改动以 MuseLink 独立采集的 Git 差集为准。")}`
     : task.worker
       ? `${museLabel} → ${workerLabel} · ${t("执行者名称由本机 MCP 客户端自报，未做身份验签；代码改动以 MuseLink 独立采集的 Git 差集为准。")}`
-      : `${museLabel} → ${t("等待接取")}`;
+      : showWaitingPickup
+        ? `${museLabel} → ${t("等待接取")}`
+        : museLabel;
 
   return (
     <div
@@ -115,18 +123,23 @@ function TaskTreeItem({
           ) : (
             <>
               <MuseLogo className="size-3.5" />
-              <ArrowRight className="size-3 shrink-0 opacity-55" />
               {task.worker ? (
-                <AgentBrandLogo
-                  workerKind={task.worker.worker_kind}
-                  workerName={task.worker.worker_name}
-                  className="size-3.5 text-foreground/90"
-                />
-              ) : (
-                <span className="truncate text-[10px] text-muted-foreground/85">
-                  {t("等待接取")}
-                </span>
-              )}
+                <>
+                  <ArrowRight className="size-3 shrink-0 opacity-55" />
+                  <AgentBrandLogo
+                    workerKind={task.worker.worker_kind}
+                    workerName={task.worker.worker_name}
+                    className="size-3.5 text-foreground/90"
+                  />
+                </>
+              ) : showWaitingPickup ? (
+                <>
+                  <ArrowRight className="size-3 shrink-0 opacity-55" />
+                  <span className="truncate text-[10px] text-muted-foreground/85">
+                    {t("等待接取")}
+                  </span>
+                </>
+              ) : null}
             </>
           )}
         </span>

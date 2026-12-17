@@ -1505,17 +1505,12 @@ impl AccessRuntime {
             return Err(super::access::ERR_PROTECTED);
         }
 
-        let mut allowed_bases: Vec<PathBuf> = {
-            let active = self.active.read().unwrap();
-            if let Some(policy) = active.policy.as_ref() {
-                self.operation_roots(policy, Operation::Read)
-                    .into_values()
-                    .filter(|p| !super::access::is_network_path(p))
-                    .collect()
-            } else {
-                Vec::new()
-            }
-        };
+        let mut allowed_bases: Vec<PathBuf> = self
+            .agent_roots(Operation::Read)
+            .unwrap_or_default()
+            .into_values()
+            .filter(|p| !super::access::is_network_path(p))
+            .collect();
         allowed_bases.push(std::env::temp_dir());
 
         for base in allowed_bases {
@@ -5152,6 +5147,114 @@ mod tests {
             AgentSearchError::Search(SearchError::ExternalUnavailable)
         ));
 
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn local_handoff_source_honors_folder_read_grants_and_blocks_outside_paths() {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("qa-handoff-{}", token::generate()));
+        let _ = std::fs::remove_dir_all(&base);
+        let readable_root = base.join("readable");
+        let write_only_root = base.join("write-only");
+        let outside_root = base.join("outside");
+        let home = base.join("home");
+        std::fs::create_dir_all(&readable_root).unwrap();
+        std::fs::create_dir_all(&write_only_root).unwrap();
+        std::fs::create_dir_all(&outside_root).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let allowed_png = readable_root.join("shot.png");
+        let write_only_png = write_only_root.join("no-read.png");
+        let outside_png = outside_root.join("secret.png");
+        let home_secret = home.join("protected-secret.txt");
+        std::fs::write(&allowed_png, b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(&write_only_png, b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(&outside_png, b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(&home_secret, b"secret").unwrap();
+
+        let temp_png =
+            std::env::temp_dir().join(format!("muselink-handoff-qa-{}.png", token::generate()));
+        std::fs::write(&temp_png, b"\x89PNG\r\n\x1a\n").unwrap();
+
+        let profile = RuntimeProfile {
+            kind: crate::profile::ProfileKind::Production,
+            onboarding_qa: false,
+            home: home.clone(),
+        };
+        let (runtime, open_error) = AccessRuntime::open(&profile);
+        assert!(open_error.is_none());
+
+        let policy = AccessPolicy {
+            mode: ScopeMode::Folders,
+            roots: BTreeMap::from([
+                ("readable".into(), readable_root.clone()),
+                ("write_only".into(), write_only_root.clone()),
+            ]),
+            network_roots: BTreeMap::new(),
+            folder_grants: Some(BTreeMap::from([
+                (
+                    "readable".into(),
+                    crate::core::access::FolderGrant {
+                        search: true,
+                        read: true,
+                        write: false,
+                    },
+                ),
+                (
+                    "write_only".into(),
+                    crate::core::access::FolderGrant {
+                        search: false,
+                        read: false,
+                        write: true,
+                    },
+                ),
+            ])),
+            disks: None,
+            search: GrantScope::Folders,
+            read: GrantScope::Folders,
+            write: GrantScope::Folders,
+        };
+        runtime.save(policy, false).unwrap();
+
+        // 1) File inside an authorized readable folder succeeds.
+        let resolved_allowed = runtime
+            .resolve_local_handoff_source(&allowed_png.to_string_lossy())
+            .expect("readable authorized folder file should be allowed");
+        assert!(resolved_allowed.reject_reparse);
+
+        // 2) File inside a folder without read grant is rejected.
+        assert_eq!(
+            runtime
+                .resolve_local_handoff_source(&write_only_png.to_string_lossy())
+                .err(),
+            Some(ERR_NOT_AUTHORIZED)
+        );
+
+        // 3) File outside authorized folders is rejected.
+        assert_eq!(
+            runtime
+                .resolve_local_handoff_source(&outside_png.to_string_lossy())
+                .err(),
+            Some(ERR_NOT_AUTHORIZED)
+        );
+
+        // 4) File inside system temp_dir succeeds.
+        let resolved_temp = runtime
+            .resolve_local_handoff_source(&temp_png.to_string_lossy())
+            .expect("system temp dir file should be allowed");
+        assert!(resolved_temp.reject_reparse);
+
+        // 5) Protected app data path is rejected with ERR_PROTECTED.
+        assert_eq!(
+            runtime
+                .resolve_local_handoff_source(&home_secret.to_string_lossy())
+                .err(),
+            Some(crate::core::access::ERR_PROTECTED)
+        );
+
+        let _ = std::fs::remove_file(temp_png);
         let _ = std::fs::remove_dir_all(base);
     }
 }

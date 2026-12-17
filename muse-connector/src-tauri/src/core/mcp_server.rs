@@ -601,8 +601,12 @@ fn dispatch_tool(tasks: &AgentTaskRuntime, name: &str, args: Value) -> Result<Va
             let worker_id = req_str(&args, "worker_id")?;
             let question = req_str(&args, "question")?;
             let options = string_array(&args, "options");
+            let recommended_index = args
+                .get("recommended_index")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok());
             let view = tasks
-                .ask_clarification(task_id, worker_id, question, options)
+                .ask_clarification(task_id, worker_id, question, options, recommended_index)
                 .map_err(map_task_err)?;
             serde_json::to_value(view).map_err(|e| e.to_string())
         }
@@ -782,7 +786,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "muselink_ask_clarification",
-            "description": "Pause execution and ask Muse or the user a concrete question instead of guessing on ambiguous requirements.",
+            "description": "Pause execution and ask Muse or the user a concrete question instead of guessing on ambiguous requirements. Order options from most to least recommended when offering choices, and optionally set recommended_index (0-based).",
             "inputSchema": {
                 "type": "object",
                 "required": ["task_id", "worker_id", "question"],
@@ -790,7 +794,16 @@ fn tool_definitions() -> Value {
                     "task_id": { "type": "string" },
                     "worker_id": { "type": "string" },
                     "question": { "type": "string" },
-                    "options": { "type": "array", "items": { "type": "string" } }
+                    "options": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional answer choices ordered from most to least recommended (up to 8)."
+                    },
+                    "recommended_index": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional 0-based index in options for your recommended choice; MuseLink highlights it and places it first."
+                    }
                 }
             }
         },

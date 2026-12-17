@@ -156,6 +156,8 @@ export function formatEventKind(t: Translate, kind: string): string {
       return t("已同意放行");
     case "denied":
       return t("已拒绝");
+    case "claim_started":
+      return t("开始准备工作区");
     case "claimed":
       return t("Agent 已认领");
     case "plan_submitted":
@@ -187,6 +189,7 @@ export function formatEventKind(t: Translate, kind: string): string {
     case "worktree_discarded":
       return t("已清理隔离副本");
     case "worker_released":
+    case "claim_released":
     case "requeued":
       return t("已释放认领，重新入队");
     case "worker_update":
@@ -222,6 +225,38 @@ export function formatEventActor(t: Translate, actor: string): string {
   if (actor.startsWith("worker:")) return actor.slice(7) || t("本机 Agent");
   if (actor.startsWith("system:")) return t("系统");
   return actor;
+}
+
+/** 将后端事件中的标准内部标识转换为四语可读文案；未知内容交由 diagnostic 兜底 */
+export function formatEventDetail(
+  t: Translate,
+  diagnostic: (text: string) => string,
+  detail: string,
+): string {
+  const trimmed = detail.trim();
+  switch (trimmed) {
+    case "workspace_mode=ManagedWorktree":
+      return t("独立副本");
+    case "workspace_mode=InPlace":
+      return t("原目录修改");
+    case "workspace_mode=ExternalWorktree":
+      return t("外部工作副本");
+    case "task timed out without worker activity":
+      return t("任务超时未收到 Agent 活动，已自动结束。");
+    case "cancelled by user":
+      return t("已由用户取消");
+    default:
+      return diagnostic(detail);
+  }
+}
+
+/** 将后端终止/超时原因中的标准英文文案转换为四语展示 */
+export function formatTerminalReason(
+  t: Translate,
+  diagnostic: (text: string) => string,
+  reason: string,
+): string {
+  return formatEventDetail(t, diagnostic, reason);
 }
 
 /** 为待接取任务生成可直接粘贴到本机 Agent（Claude / Codex / Antigravity / Cursor）的精准接单指令 */
@@ -545,6 +580,41 @@ export function buildMergeConflictPrompt(
   ]
     .filter(Boolean)
     .join("\n");
+}
+
+const RECOMMENDATION_TEXT_RE = /\brecommended\b|推荐|おすすめ|추천/i;
+
+export interface OrderedClarificationOption {
+  label: string;
+  recommended: boolean;
+  showRecommendedBadge: boolean;
+}
+
+/** 按推荐优先顺序排列追问选项；若未指定 recommended_index 则保持 Agent 传入顺序 */
+export function orderClarificationOptions(
+  options: string[],
+  recommendedIndex?: number | null,
+): OrderedClarificationOption[] {
+  const validRec =
+    typeof recommendedIndex === "number" &&
+    Number.isInteger(recommendedIndex) &&
+    recommendedIndex >= 0 &&
+    recommendedIndex < options.length
+      ? recommendedIndex
+      : null;
+  const ordered =
+    validRec !== null && validRec > 0
+      ? [
+          { label: options[validRec], recommended: true },
+          ...options
+            .filter((_, i) => i !== validRec)
+            .map((label) => ({ label, recommended: false })),
+        ]
+      : options.map((label, i) => ({ label, recommended: validRec === i }));
+  return ordered.map((item) => ({
+    ...item,
+    showRecommendedBadge: item.recommended && !RECOMMENDATION_TEXT_RE.test(item.label),
+  }));
 }
 
 /** 平台感知的回收站 / 废纸篓称谓（macOS 使用废纸篓，Windows/Linux 使用回收站） */
