@@ -689,6 +689,13 @@ export default function TasksPage({
     : null;
   const mcpClients = tasksSnap?.mcp_clients ?? [];
   const mcpClientsCount = mcpClients.length;
+  const mcpHealthy = Boolean(
+    enabled && tasksSnap?.mcp_running && !tasksSnap?.mcp_last_auth_error_at,
+  );
+  const noConnectedAgent = Boolean(
+    mcpHealthy && mcpClientsCount === 0 && !tasksSnap?.mcp_last_seen_at,
+  );
+  const mcpNeedsAttention = Boolean(enabled && !mcpHealthy);
   const serverNowMs = snap.server_now_ms || Date.now();
   const hasRecentMcpClient = mcpClients.some((c) => {
     const ts = Date.parse(c.last_seen_at);
@@ -826,8 +833,10 @@ export default function TasksPage({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      {/* 异常/未授权/旧版本/多条待确认提醒条（仅必要时占据极薄顶条，正常态 0 额外高度） */}
+      {/* 异常/未接入/未授权/旧版本/多条待确认提醒条（仅必要时占据极薄顶条，正常态 0 额外高度） */}
       {!enabled ||
+      mcpNeedsAttention ||
+      noConnectedAgent ||
       eligibleMuseCount === 0 ||
       showLegacyBriefNotice ||
       pendingApprovalTasksInSpace.length >= 2 ? (
@@ -859,7 +868,29 @@ export default function TasksPage({
               </span>
               <Button size="sm" variant="outline" className="h-7 px-2.5 text-xs" onClick={openMcp}>
                 <Settings2 data-icon="inline-start" />
-                {t("配置 Agent 协作")}
+                {t("连接 Agent")}
+              </Button>
+            </div>
+          ) : mcpNeedsAttention ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-status-warning/45 bg-banner-sandbox-bg/30 px-3 py-2 text-xs">
+              <span className="text-status-warning">
+                {tasksSnap?.mcp_last_auth_error_at
+                  ? t("本机 MCP 密钥不匹配，请重新复制配置给本机 Agent。")
+                  : t("本机 MCP 服务未就绪，请检查接入状态。")}
+              </span>
+              <Button size="sm" variant="outline" className="h-7 px-2.5 text-xs" onClick={openMcp}>
+                <Settings2 data-icon="inline-start" />
+                {t("连接 Agent")}
+              </Button>
+            </div>
+          ) : noConnectedAgent ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/60 px-3 py-2 text-xs">
+              <span className="text-muted-foreground">
+                {t("尚未检测到本机 Agent 接入，完成一次配置后即可接取任务。")}
+              </span>
+              <Button size="sm" variant="outline" className="h-7 px-2.5 text-xs" onClick={openMcp}>
+                {t("连接 Agent")}
+                <ArrowRight data-icon="inline-end" />
               </Button>
             </div>
           ) : eligibleMuseCount === 0 ? (

@@ -6,11 +6,19 @@
 
 ## [Unreleased]
 
+## [v0.7.0] - 2026-12-17
+
 ### 신규 기능 및 개편
-- **좌측 사이드바 개발자 워크벤치 개편 및 로컬 Agent 협업(Beta) 고도화**: 데스크톱 UI를 접이식 좌측 내비게이션 레일과 48px 상단 바 구조로 전면 개편하고(기본 창 크기 `1040×680`, 좁은 화면에서는 자동으로 아이콘 레일 전환), 「개요」에 협업 대기 현황과 로컬 MCP 연결 상태를 전면 배치해 Muse와 Claude Code·Codex·Antigravity·Cursor 간 독립 Git Worktree 협업, DAG 선행 작업 승계, 한도 인계 흐름을 완성도 높게 다듬었습니다.
-  - `App.tsx`, `index.css`, `pages/overview.tsx`, `pages/tasks.tsx`, `components/tasks/*`를 개편해 불필요한 중첩 카드 테두리를 제거하고 에지-투-에지 분할, 좁은 화면 목록/상세 전환, 캔버스 반응형 슬라이드 인스펙터, 하단 고정 「Agent 연결」 버튼 및 작업 영역을 가리지 않는 초기 설정 카드를 적용했습니다.
-  - `core/mcp_server.rs`에 로컬 MCP 클라이언트 연결 및 키 불일치 추적 기능을 추가하고, 토큰별 `scopes.agent_tasks` 권한 제어, Windows `\\?\` 경로 접두사 정리, `AGENT_TASK_NOTIFICATION_ID` 알림 클릭 시 해당 작업으로 즉시 이동을 구현했습니다. 또한 종료/실패 사유 배너, 클릭 가능한 선행 작업 표시, 확인 질문 선택지 원클릭 응답, 수락 지시문 복사, 병합 단계 안내 및 Git 병합 오류 4개 언어 진단을 보강했습니다.
+- **클라우드 Muse × 로컬 코딩 Agent 양방향 협업 워크벤치(Beta)**: 제어된 로컬 대기함과 루프백 전용 로컬 MCP를 통해 Muse가 PC에 설치된 기존 코딩 Agent(Claude Code, Codex, Antigravity, Cursor 등)에 작업을 지시할 수 있습니다. 작업 공간, 연쇄 차단 기능이 포함된 대화형 DAG 의존성 캔버스, 독립 Git Worktree 및 객관적 Diff 검토, 계획 승인·확인 질문 응답, 진행 중 Agent 인계, 최대 10 MiB 이미지/파일 역방향 인계, 로컬 CLI 실행 및 병합 충돌 복구 가이드를 제공합니다.
+  - `core/mcp_server.rs`, `core/cli_runner.rs`, `core/agent_tasks/`(`runtime.rs`, `git_ops.rs`, `handoff.rs`, `collaboration.rs`, `inspection.rs`, `store.rs`, `trash.rs`)를 추가했습니다. 로컬 MCP는 `127.0.0.1` 전용 및 독립 `mcp_` 토큰으로 동작하며 일회성 프로브 연결을 제외한 클라이언트 추적·기록 삭제·토큰 교체 시 세션 정리, 토큰별 `scopes.agent_tasks` 제어, Worker 신원의 자가 보고/미검증 명시 및 MuseLink가 독립 수집한 Git 증거 기반 검수를 구현했습니다.
+  - 선행 작업 실패 시 연쇄 차단과 개별 해제, 재시작 중단(stale) 감지 및 개요 알림, 인계 시 기존 인계 파일과 이전 요약 자동 묶음, 승인 전 역방향 인계(Agent → Muse) 비공개 격리, 승인 폴더 및 작업 소유 worktree/handoff 읽기 전용 소스 허용(`.git`·자격 증명·`record.json` 차단), 검수 완료 worktree 자동 커밋 후 병합 및 유형별 충돌 안내를 지원합니다.
+- **좌측 사이드바 워크벤치 개편 및 Windows 프레임리스 다크 타이틀 바** ([#60](https://github.com/Aenvo/MuseLink/issues/60)): 접이식 좌측 내비게이션 레일과 44px 상단 바로 데스크톱 UI를 개편하고, Windows(설치판·포터블 모두)를 프레임리스 다크 타이틀 바로 전환해 다크 모드에서 밝은 기본 타이틀 바 때문에 창 제어 버튼이 보이지 않던 문제를 해결했습니다. 「개요」에는 중복 없는 3가지 집계(확인 필요 / 로컬 수락 대기 / 실행 중)와 로컬 MCP 상태를 전면 배치했습니다.
+  - `App.tsx`, `index.css`, `pages/overview.tsx`, `pages/tasks.tsx`, `components/tasks/*`를 개편하고 `tauri.windows.conf.json`과 사용자 지정 창 제어 바를 추가했습니다. 캔버스 우측 상세 드로어 너비 드래그 조절(`320px–680px` 저장), 같은 공간의 다수 대기 작업 일괄 확인, 추천순·자연 줄바꿈 확인 질문 빠른 응답, 시스템 알림 클릭 시 해당 작업 바로 이동을 구현했습니다.
 - **원격 명령 실행과 분리된 협업 작업 원격 승인 지원**: 원격 명령 실행을 끈 상태에서도 「권한」에서 `/approval` 원격 승인 콘솔을 독립 활성화해 휴대폰이나 다른 기기 브라우저에서 Muse 협업 작업과 역방향 인계를 실시간 승인할 수 있습니다.
+
+### 개선 및 수정
+- **Tauri 2.13 런타임 정렬 및 안정성 강화**: 프런트엔드와 Rust 의존성을 Tauri `2.13`으로 통일하고 앱 종료 시 로컬 MCP 서버와 관리 하위 프로세스를 깔끔하게 정리하도록 강화했습니다. 폴더 권한 모드의 역방향 인계 권한 검사, 원격 승인 콘솔 이중 PIN 입력 포커스 유지, 4개 언어 타임라인/상태 문구도 함께 수정했습니다.
+  - `service.rs::shutdown()`에서 `stop_local_mcp().await` 완료를 대기하도록 보강하고, `remote_approval_assets/app.js`의 `renderPending()` 변수 참조 오류 수정 및 Playwright 회귀 테스트를 추가했습니다. `cli_runner.rs`의 Codex CLI 인수를 `exec --sandbox workspace-write --skip-git-repo-check -`로 맞추고 `access_runtime.rs`의 역방향 인계 소스 검증을 `Operation::Read`와 작업 소유 worktree 경계로 통일했습니다.
 
 ## [v0.6.6] - 2026-12-15
 

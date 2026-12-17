@@ -6,11 +6,19 @@
 
 ## [Unreleased]
 
+## [v0.7.0] - 2026-12-17
+
 ### 新增功能与重构
-- **左右分栏开发者工作台与本机 Agent 协作（Beta）全面升级**：桌面端重构为可折叠左侧导航轨与 48px 纤薄顶栏的响应式工作台，默认窗口拓宽至 `1040×680`（窄窗自动折叠为图标轨），并在「概览」前置本机 Agent 协作待办与连入状态，全面打通 Muse 与 Claude Code、Codex、Antigravity、Cursor 的隔离 Git Worktree 协作、DAG 依赖承接、限额交棒与双向反向交接闭环。
-  - 全局重构 `App.tsx`、`index.css`、`pages/overview.tsx`、`pages/tasks.tsx` 与 `components/tasks/*`：移除外层冗余嵌套卡片，协作页采用边到边无缝分栏与窄屏列表/详情单栏切换，画布视图在窄/中屏改用自适应抽屉检视栏并移除占位按钮，侧栏底部常驻带实时连入状态的「连接 Agent」入口与不遮挡工作区的新手引导卡。
-  - 后端 `core/mcp_server.rs` 与 `core/agent_tasks/runtime.rs` 新增本地 MCP 实时连入与密钥错误观测、按令牌 `scopes.agent_tasks` 真实生效的权限隔离、Windows `\\?\` 路径展示清洗，以及 `AGENT_TASK_NOTIFICATION_ID` 系统通知直达对应协作任务；前端补全终态失败/超时原因展示、上游依赖可跳转卡片、`needs_input` 预设选项快捷回复、「复制接单指令」、验收与合并分步指引及 Git 合并报错四语诊断。
-- **跨设备远程审批解耦远程命令开关**：即使保持「远程命令执行」关闭，也可在「权限」独立开启 `/approval` 跨设备远程审批台，在手机或其他电脑浏览器实时审批 Muse 协作任务与反向交接。
+- **云端 Muse × 本机编程 Agent 双向协作工作台（Beta）**：Muse 现可通过受控待领箱与仅限本机回环的本地 MCP 指挥本机已有的编程 Agent（Claude Code、Codex、Antigravity、Cursor 等）执行任务，内置多任务空间、交互式 DAG 依赖画布与级联熔断、独立 Git Worktree 副本与客观 Diff 审阅、方案确认/追问互动、中途换 Agent 接手、最高 10 MiB 图片/文件双向交接，以及本机 CLI 一键/自动托管执行与冲突恢复引导。
+  - 新增 `core/mcp_server.rs`、`core/cli_runner.rs` 与 `core/agent_tasks/`（`runtime.rs`、`git_ops.rs`、`handoff.rs`、`collaboration.rs`、`inspection.rs`、`store.rs`、`trash.rs`）：本地 MCP 仅监听 `127.0.0.1` 并采用独立 `mcp_` 令牌，实时追踪已连入客户端并自动过滤一次性探测连接、支持移除与清空历史记录及令牌轮换会话清理；按令牌 `scopes.agent_tasks` 强制隔离权限，明确标注 Worker 身份为客户端自报未验证并以 MuseLink 独立采集的 Git 差集为验收依据。
+  - 支持任务级联依赖熔断与单节点解除、重启中断（stale）状态识别与概览提示、换 Agent 接手时自动打包既有交接文件与前序摘要、反向交接（Agent → Muse）人工批准前对 Muse 严格不可见、放行任务自有工作树/交接目录作为本地只读交接源（排除 `.git`、凭证与 `record.json`），以及已验收受管工作树自动提交再合并与分类型冲突恢复引导。
+- **全新左栏工作台与 Windows 无边框暗色顶栏**（[#60](https://github.com/Aenvo/MuseLink/issues/60)）：桌面端重构为可折叠左侧导航轨与 44px 紧凑顶栏，Windows 端（安装版与便携版）全面切换无边框自绘暗色标题栏，解决暗色主题下浅色原生标题栏导致窗口控制按钮不可见的问题；并在「概览」前置互斥三口径协作计数（待我处理 / 等待本机接取 / 执行中）与本地 MCP 状态。
+  - 全局重构 `App.tsx`、`index.css`、`pages/overview.tsx`、`pages/tasks.tsx` 与 `components/tasks/*`：新增 `tauri.windows.conf.json` 无边框窗口配置与自定义窗口控制栏，画布右侧详情抽屉支持拖动调宽（`320px–680px` 持久化），同空间多待确认任务支持批量确认，追问选项按推荐排序并支持自然换行与一键回复，系统通知点击直达对应任务。
+- **跨设备远程审批独立解耦**：即使保持「远程命令执行」关闭，也可在「权限」独立开启 `/approval` 跨设备远程审批台，在手机或其他电脑浏览器实时审批 Muse 协作任务与反向交接。
+
+### 优化与修复
+- **Tauri 2.13 运行时对齐与稳定性加固**：前后端依赖对齐至 Tauri `2.13`，退出应用时完整停止并回收本地 MCP 服务与托管子进程；修复文件夹授权模式下的反向交接授权校验、远程审批页双 PIN 输入刷新丢焦点与报错、以及四语时间线与状态文案。
+  - 在 `service.rs` `shutdown()` 中等待 `stop_local_mcp().await` 完成清理；修复 `remote_approval_assets/app.js` `renderPending()` 变量引用并补齐 Playwright 回归测试；将 `cli_runner.rs` 中 Codex CLI 参数对齐至 `exec --sandbox workspace-write --skip-git-repo-check -`；在 `access_runtime.rs` 中按 `Operation::Read` 与托管工作树只读源边界统一解析反向交接本地文件。
 
 ## [v0.6.6] - 2026-12-15
 
