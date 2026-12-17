@@ -5,7 +5,7 @@
 <h1 align="center">MuseLink — Muse 向けリモート・マルチデバイスコネクタ</h1>
 
 <p align="center">
-  MuseLink は、Muse を自分の Windows・Linux・macOS コンピューターへ安全に接続し、許可した範囲内でのファイル読み書きと制御されたコマンド実行を可能にします。Muse 公式のカスタムコネクタ経由で接続するため、Muse アカウント・パスワード・ログインセッションを保存せず、ログインの模倣や非公式 API の呼び出しも一切行いません。複数デバイス接続、Muse ごとの独立トークン、Tailnet 内限定の Serve または暗号化 HTTPS トンネル、OS ネイティブの書き込み制限付きサンドボックス、帯域外分離のクロスデバイス リモート承認（独立 PIN 対応）を備えています。
+  MuseLink は、Windows・Linux・macOS 上のローカル開発 Agent（Claude Code・Codex・Antigravity・Cursor 等）と Muse を安全に連携するデスクトップワークベンチです。Muse 公式カスタムコネクタとループバック専用のローカル MCP で接続し、Muse のアカウント・パスワード・ログインセッションを一切保存しません。独立 Git Worktree による客観的な差分レビュー、Muse ごとの独立トークン、Tailnet 内限定 Serve／暗号化 HTTPS トンネル、OS ネイティブ書き込み制限サンドボックス、独立 PIN 対応の帯域外リモート承認を備えています。
 </p>
 
 <p align="center">

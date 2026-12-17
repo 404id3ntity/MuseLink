@@ -5,7 +5,7 @@
 <h1 align="center">MuseLink</h1>
 
 <p align="center">
-  MuseLink 让 Muse 能安全地连上你自己的 Windows、Linux 与 macOS 电脑，在你授权的范围内读写文件、运行受控命令。它通过 Muse 官方自定义连接器接入，不保存你的 Muse 账号、密码或登录会话，也不模拟登录或调用非官方接口。支持多设备与多 Muse 独立令牌、Tailnet 内网（Serve）或加密公网隧道、写受限沙箱，以及带外隔离的跨设备远程审批（独立 PIN）。
+  MuseLink 是面向 Muse 与本机编程 Agent（Claude Code、Codex、Antigravity、Cursor 等）的安全协作工作台，支持 Windows、Linux 与 macOS，让云端 Muse 在你授权的范围内派发任务、读写文件或按需运行受控命令。它通过 Muse 官方自定义连接器与仅限本机回环的本地 MCP 接入，不保存你的 Muse 账号、密码或登录会话。提供独立 Git Worktree 副本与客观差异审阅、多 Muse 独立令牌、Tailnet 内网（Serve）或加密公网隧道、三平台写受限沙箱，以及带外隔离的跨设备远程审批（独立 PIN）。
 </p>
 
 <p align="center">

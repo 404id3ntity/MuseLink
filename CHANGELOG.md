@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+### 新增功能与重构
+- **左右分栏开发者工作台与本机 Agent 协作（Beta）全面升级**：桌面端重构为可折叠左侧导航轨与 48px 纤薄顶栏的响应式工作台，默认窗口拓宽至 `1040×680`（窄窗自动折叠为图标轨），并在「概览」前置本机 Agent 协作待办与连入状态，全面打通 Muse 与 Claude Code、Codex、Antigravity、Cursor 的隔离 Git Worktree 协作、DAG 依赖承接、限额交棒与双向反向交接闭环。
+  - 全局重构 `App.tsx`、`index.css`、`pages/overview.tsx`、`pages/tasks.tsx` 与 `components/tasks/*`：移除外层冗余嵌套卡片，协作页采用边到边无缝分栏与窄屏列表/详情单栏切换，画布视图在窄/中屏改用自适应抽屉检视栏并移除占位按钮，侧栏底部常驻带实时连入状态的「连接 Agent」入口与不遮挡工作区的新手引导卡。
+  - 后端 `core/mcp_server.rs` 与 `core/agent_tasks/runtime.rs` 新增本地 MCP 实时连入与密钥错误观测、按令牌 `scopes.agent_tasks` 真实生效的权限隔离、Windows `\\?\` 路径展示清洗，以及 `AGENT_TASK_NOTIFICATION_ID` 系统通知直达对应协作任务；前端补全终态失败/超时原因展示、上游依赖可跳转卡片、`needs_input` 预设选项快捷回复、「复制接单指令」、验收与合并分步指引及 Git 合并报错四语诊断。
+- **跨设备远程审批解耦远程命令开关**：即使保持「远程命令执行」关闭，也可在「权限」独立开启 `/approval` 跨设备远程审批台，在手机或其他电脑浏览器实时审批 Muse 协作任务与反向交接。
+
 ## [v0.6.6] - 2026-12-15
 
 ### 新增功能
