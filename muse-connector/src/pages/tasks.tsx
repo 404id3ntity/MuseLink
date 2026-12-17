@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { ArrowRight, Copy, Info, KeyRound, Settings2, Trash2 } from "lucide-react";
+import { ArrowRight, CheckCircle2, Copy, Info, KeyRound, Settings2, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { useLanguage } from "@/lib/i18n";
 import { isCollabBriefSynced, markCollabBriefSynced } from "@/lib/agent-setup";
@@ -102,7 +102,7 @@ export default function TasksPage({
   const [mergeConflictDialog, setMergeConflictDialog] = useState<{
     task: TaskDetailView;
     error: string;
-    isDirtyMain: boolean;
+    kind: "dirty_main" | "sensitive_worktree" | "conflict";
   } | null>(null);
   const loadSeqRef = useRef(0);
   const hasInitializedSelectionRef = useRef(false);
@@ -450,9 +450,9 @@ export default function TasksPage({
 
   const handleUnblock = (task: TaskDetailView) => {
     confirm({
-      title: t("不等前置任务，直接开始当前任务？"),
+      title: t("跳过前置失败，仅恢复当前任务？"),
       description: t(
-        "失败的前置任务不会被修改或删除。确认后，将解除当前任务的暂停状态，你可以立刻把它交给本机 Agent 执行。",
+        "失败的前置任务不会被修改。确认后仅解除当前任务的暂停状态并恢复到待接取，其下游任务仍需等待当前任务完成后才会解锁。",
       ),
       action: t("确认继续"),
       variant: "warning",
@@ -622,15 +622,17 @@ export default function TasksPage({
         if (!res.ok) {
           const rawErr = res.error ?? "";
           const lower = rawErr.toLowerCase();
-          const isDirtyMain =
-            lower.includes("uncommitted") ||
-            lower.includes("dirty") ||
-            lower.includes("local changes") ||
-            lower.includes("未提交");
+          const kind: "dirty_main" | "sensitive_worktree" | "conflict" =
+            lower.includes("sensitive paths in worktree")
+              ? "sensitive_worktree"
+              : lower.includes("primary repository has uncommitted") ||
+                  lower.includes("primary repo")
+                ? "dirty_main"
+                : "conflict";
           setMergeConflictDialog({
             task,
             error: diagnostic(rawErr),
-            isDirtyMain,
+            kind,
           });
         }
         return res.ok;
@@ -685,6 +687,43 @@ export default function TasksPage({
   const selectedCliRun = selectedTask
     ? (cliRunner?.runs ?? []).find((r) => r.task_id === selectedTask.task_id) ?? null
     : null;
+  const mcpClients = tasksSnap?.mcp_clients ?? [];
+  const mcpClientsCount = mcpClients.length;
+  const serverNowMs = snap.server_now_ms || Date.now();
+  const hasRecentMcpClient = mcpClients.some((c) => {
+    const ts = Date.parse(c.last_seen_at);
+    return Number.isFinite(ts) && serverNowMs - ts <= 15 * 60 * 1000;
+  });
+  const pendingApprovalTasksInSpace = useMemo(
+    () => canvasTasks.filter((item) => item.status === "awaiting_approval"),
+    [canvasTasks],
+  );
+  const handleBatchApprovePending = () => {
+    const targets = pendingApprovalTasksInSpace;
+    if (targets.length === 0) return;
+    confirm({
+      title: t("确认放行当前空间的全部 {0} 条待确认任务？", targets.length),
+      description: t("确认后将依次放行这些任务（有前置依赖的会自动等待上游完成，反向交接将送达 Muse 收件箱）。"),
+      action: t("全部确认（{0}）", targets.length),
+      execute: async () => {
+        let okCount = 0;
+        for (const item of targets) {
+          const res = await bridge.run(
+            t("正在批量确认任务（{0}/{1}）", okCount + 1, targets.length),
+            "decide_agent_task_approval",
+            { taskId: item.task_id, approve: true, reason: null },
+            undefined,
+          );
+          if (res.ok) okCount += 1;
+        }
+        await loadTasks();
+        if (okCount > 0) {
+          toast.success(t("已确认 {0} 条任务", okCount));
+        }
+        return okCount > 0;
+      },
+    });
+  };
 
   const handleRunWithCli = (task: TaskDetailView, tool: LocalCliTool) => {
     const label = tool === "claude" ? "Claude Code" : "Codex";
@@ -778,6 +817,8 @@ export default function TasksPage({
       cliRun={selectedCliRun}
       onRunWithCli={handleRunWithCli}
       onStopCliRun={handleStopCliRun}
+      mcpClientsCount={mcpClientsCount}
+      hasRecentMcpClient={hasRecentMcpClient}
       onOpenMcpModal={openMcp}
       onClose={() => setSelectedTaskId(null)}
     />
@@ -785,9 +826,32 @@ export default function TasksPage({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      {/* 异常/未授权/旧版本提醒条（仅必要时占据极薄顶条，正常态 0 额外高度） */}
-      {!enabled || eligibleMuseCount === 0 || showLegacyBriefNotice ? (
+      {/* 异常/未授权/旧版本/多条待确认提醒条（仅必要时占据极薄顶条，正常态 0 额外高度） */}
+      {!enabled ||
+      eligibleMuseCount === 0 ||
+      showLegacyBriefNotice ||
+      pendingApprovalTasksInSpace.length >= 2 ? (
         <div className="flex shrink-0 flex-col gap-2 border-b border-border bg-surface-rail px-4 py-2.5">
+          {pendingApprovalTasksInSpace.length >= 2 ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-status-warning/40 bg-banner-sandbox-bg/25 px-3 py-2 text-xs">
+              <span className="text-status-warning">
+                {t(
+                  "当前空间有 {0} 条待确认任务，超时未确认会自动过期。",
+                  pendingApprovalTasksInSpace.length,
+                )}
+              </span>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={busy}
+                className="h-7 px-2.5 text-xs"
+                onClick={handleBatchApprovePending}
+              >
+                <CheckCircle2 data-icon="inline-start" className="size-3.5" />
+                {t("全部确认（{0}）", pendingApprovalTasksInSpace.length)}
+              </Button>
+            </div>
+          ) : null}
           {!enabled ? (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-status-warning/45 bg-banner-sandbox-bg/30 px-3 py-2 text-xs">
               <span className="text-status-warning">
@@ -916,6 +980,8 @@ export default function TasksPage({
             cliRun={selectedCliRun}
             onRunWithCli={handleRunWithCli}
             onStopCliRun={handleStopCliRun}
+            mcpClientsCount={mcpClientsCount}
+            hasRecentMcpClient={hasRecentMcpClient}
             onEditSpaceContext={currentSpace ? () => openEditSpaceContext(currentSpace) : undefined}
             onSwitchToCanvas={handleSwitchToCanvas}
             onRefresh={() => void loadTasks()}
@@ -1017,23 +1083,32 @@ export default function TasksPage({
             </DialogDescription>
           </DialogHeader>
           {requeueDialog ? (
-            <Field className="gap-1.5">
-              <FieldLabel htmlFor="requeue-handoff-note">{t("交接备注（选填）")}</FieldLabel>
-              <textarea
-                id="requeue-handoff-note"
-                rows={3}
-                maxLength={1000}
-                value={requeueDialog.note}
-                placeholder={t("例如：前任工具额度耗尽；界面已改完，剩单测报错需要继续排查…")}
-                onChange={(e) =>
-                  setRequeueDialog((prev) => (prev ? { ...prev, note: e.target.value } : null))
-                }
-                className="w-full resize-y rounded-md border border-input bg-transparent px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline focus-visible:outline-ring"
-              />
-              <FieldDescription>
-                {t("新 Agent 领单时会自动收到这段备注、已有代码改动和历史对话，不用重新解释。")}
-              </FieldDescription>
-            </Field>
+            <div className="flex flex-col gap-3">
+              {selectedCliRun?.state !== "starting" && selectedCliRun?.state !== "running" ? (
+                <div className="rounded-md border border-status-warning/35 bg-banner-sandbox-bg/20 px-3 py-2 text-xs leading-relaxed text-status-warning">
+                  {t(
+                    "若当前 Agent 是在外部窗口（如 Codex、Claude 或 Cursor）手动运行的，MuseLink 无法远程中止它；确认更换后请先在原窗口点击停止，避免两个 Agent 同时写入同一副本目录。",
+                  )}
+                </div>
+              ) : null}
+              <Field className="gap-1.5">
+                <FieldLabel htmlFor="requeue-handoff-note">{t("交接备注（选填）")}</FieldLabel>
+                <textarea
+                  id="requeue-handoff-note"
+                  rows={3}
+                  maxLength={1000}
+                  value={requeueDialog.note}
+                  placeholder={t("例如：前任工具额度耗尽；界面已改完，剩单测报错需要继续排查…")}
+                  onChange={(e) =>
+                    setRequeueDialog((prev) => (prev ? { ...prev, note: e.target.value } : null))
+                  }
+                  className="w-full resize-y rounded-md border border-input bg-transparent px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline focus-visible:outline-ring"
+                />
+                <FieldDescription>
+                  {t("新 Agent 领单时会自动收到这段备注、已有代码改动和历史对话，不用重新解释。")}
+                </FieldDescription>
+              </Field>
+            </div>
           ) : null}
           <DialogFooter>
             <Button variant="outline" onClick={() => setRequeueDialog(null)}>
@@ -1056,14 +1131,18 @@ export default function TasksPage({
         <DialogContent className="max-w-lg rounded-xl">
           <DialogHeader>
             <DialogTitle>
-              {mergeConflictDialog?.isDirtyMain
+              {mergeConflictDialog?.kind === "dirty_main"
                 ? t("原项目存在未提交改动，暂未合并")
-                : t("合并到主目录时遇到冲突")}
+                : mergeConflictDialog?.kind === "sensitive_worktree"
+                  ? t("隔离副本包含敏感路径改动，暂未自动提交")
+                  : t("合并到主目录时遇到冲突")}
             </DialogTitle>
             <DialogDescription>
-              {mergeConflictDialog?.isDirtyMain
+              {mergeConflictDialog?.kind === "dirty_main"
                 ? t("为保护你尚未提交的本地修改，本次合并已中止。请先在原项目提交或暂存本地改动，再点击重试；也可复制指令交给本机 Agent 安全处理。")
-                : t("独立副本与主目录当前分支修改了同一处代码，已停止自动合并以避免覆盖原文件。建议复制指令交给本机 Agent 协助解决冲突。")}
+                : mergeConflictDialog?.kind === "sensitive_worktree"
+                  ? t("为守住安全边界，MuseLink 不会自动提交涉及敏感目录或配置文件的改动。请先核对副本内容并手动处理，或复制指令交给本机 Agent 排查。")
+                  : t("独立副本与主目录当前分支修改了同一处代码，已停止自动合并以避免覆盖原文件。建议复制指令交给本机 Agent 协助解决冲突；手工合并完成后再点一次合并即可同步状态。")}
             </DialogDescription>
           </DialogHeader>
           {mergeConflictDialog?.error ? (

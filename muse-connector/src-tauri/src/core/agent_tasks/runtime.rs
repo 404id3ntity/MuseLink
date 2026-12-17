@@ -303,11 +303,28 @@ impl AgentTaskRuntime {
         client_version: Option<&str>,
         worker_kind: Option<&str>,
     ) {
+        self.record_mcp_client_activity_ex(client_name, client_version, worker_kind, false);
+    }
+
+    pub fn record_mcp_client_activity_ex(
+        &self,
+        client_name: Option<&str>,
+        client_version: Option<&str>,
+        worker_kind: Option<&str>,
+        is_tool_call: bool,
+    ) {
         const MAX_TRACKED_MCP_CLIENTS: usize = 16;
         let now = now_iso();
         let cleaned_name = client_name
             .map(|c| sanitize_single_line(c, 64))
             .filter(|c| !c.is_empty());
+        if !is_tool_call
+            && cleaned_name
+                .as_deref()
+                .is_some_and(is_ephemeral_probe_client)
+        {
+            return;
+        }
         let cleaned_version = client_version
             .map(|v| sanitize_single_line(v, 32))
             .filter(|v| !v.is_empty());
@@ -380,9 +397,32 @@ impl AgentTaskRuntime {
         }
         let removed = {
             let mut st = self.state.lock().unwrap();
-            st.mcp_clients.remove(&key).is_some()
+            let did_remove = st.mcp_clients.remove(&key).is_some();
+            if did_remove && st.mcp_clients.is_empty() {
+                st.mcp_last_seen_at = None;
+                st.mcp_last_client = None;
+            }
+            did_remove
         };
         if removed && let Some(cb) = self.on_change.get() {
+            cb();
+        }
+    }
+
+    pub fn clear_mcp_clients(&self) {
+        let changed = {
+            let mut st = self.state.lock().unwrap();
+            let had_any = !st.mcp_clients.is_empty()
+                || st.mcp_last_seen_at.is_some()
+                || st.mcp_last_client.is_some()
+                || st.mcp_last_auth_error_at.is_some();
+            st.mcp_clients.clear();
+            st.mcp_last_seen_at = None;
+            st.mcp_last_client = None;
+            st.mcp_last_auth_error_at = None;
+            had_any
+        };
+        if changed && let Some(cb) = self.on_change.get() {
             cb();
         }
     }
@@ -2004,14 +2044,16 @@ impl AgentTaskRuntime {
     // ---------- Managed Worktree Actions (Desktop UI) ----------
 
     pub fn merge_worktree(&self, task_id: &str) -> Result<String, TaskError> {
-        let wt = {
+        let (wt, title) = {
             let st = self.state.lock().unwrap();
             let record = st.tasks.get(task_id).ok_or(TaskError::NotFound)?;
-            record.managed_worktree.clone().ok_or_else(|| {
+            let wt = record.managed_worktree.clone().ok_or_else(|| {
                 TaskError::Conflict("task does not have a managed worktree".to_owned())
-            })?
+            })?;
+            (wt, record.spec.title.clone())
         };
-        let output = git_ops::merge_managed_worktree(&wt).map_err(TaskError::Conflict)?;
+        let output = git_ops::merge_managed_worktree_with_title(&wt, Some(&title))
+            .map_err(TaskError::Conflict)?;
         let mut st = self.state.lock().unwrap();
         if let Some(record) = st.tasks.get_mut(task_id) {
             if let Some(mwt) = record.managed_worktree.as_mut() {
@@ -3080,6 +3122,34 @@ fn status_view_of(
     }
 }
 
+fn is_ephemeral_probe_client(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    matches!(
+        lower.as_str(),
+        "probe"
+            | "ping"
+            | "check"
+            | "healthcheck"
+            | "health-check"
+            | "smoke"
+            | "curl"
+            | "wget"
+            | "python"
+            | "python-requests"
+            | "node"
+            | "test"
+            | "test-client"
+    ) || lower.ends_with("-probe")
+        || lower.ends_with("_probe")
+        || lower.ends_with("-check")
+        || lower.ends_with("_check")
+        || lower.ends_with("-healthcheck")
+        || lower.contains("config-check")
+}
+
 fn build_boundary_notice(
     effective_cwd: &Path,
     handoff_dir: &Path,
@@ -3478,6 +3548,49 @@ mod tests {
         // 8. Discard worktree cleans up directory and branch.
         rt.discard_worktree(&view.task_id).unwrap();
         assert!(!wt_cwd.exists());
+
+        // 9. Uncommitted worktree changes auto-commit safely on merge_worktree.
+        let mut req2 = sample_req("auto-commit-merge-1", Some(WorkspaceMode::ManagedWorktree));
+        req2.require_plan_review = false;
+        let (_, view2) = rt.submit_task(&principal, req2, "127.0.0.1").unwrap();
+        rt.decide_approval(&view2.task_id, true, "desktop:local", None)
+            .unwrap();
+        let w_merge = worker();
+        let w_merge_id = w_merge.worker_id.clone();
+        let claimed2 = rt.claim_task(&view2.task_id, w_merge, None).unwrap();
+        let wt2_cwd = PathBuf::from(&claimed2.effective_cwd);
+        std::fs::write(wt2_cwd.join("hello.txt"), "hello auto-merge\n").unwrap();
+        rt.submit_result(
+            &view2.task_id,
+            &w_merge_id,
+            ResultSubmitInput {
+                summary: "Added hello.txt without committing".to_owned(),
+                checklist: vec![],
+                verification_runs: vec![],
+                external_ref: None,
+                self_reported_usage: None,
+            },
+        )
+        .unwrap();
+        rt.reply_task(
+            Some(&principal.token_id),
+            "muse:Landou",
+            &view2.task_id,
+            AgentTaskReplyRequest {
+                action: AgentTaskReplyAction::Accept,
+                message: None,
+                failed_criteria: vec![],
+            },
+        )
+        .unwrap();
+        rt.merge_worktree(&view2.task_id).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(project_dir.join("hello.txt"))
+                .unwrap()
+                .trim(),
+            "hello auto-merge"
+        );
+        rt.discard_worktree(&view2.task_id).unwrap();
 
         let _ = std::fs::remove_dir_all(&base);
     }

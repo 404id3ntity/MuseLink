@@ -188,6 +188,16 @@ export function formatEventKind(t: Translate, kind: string): string {
       return t("副本已合并到主目录");
     case "worktree_discarded":
       return t("已清理隔离副本");
+    case "worktree_preserved":
+      return t("已保留原独立副本");
+    case "handoff_created":
+      return t("发起反向交接");
+    case "moved":
+      return t("已移动任务空间");
+    case "archived":
+      return t("已归档任务");
+    case "space_restored":
+      return t("已恢复任务空间");
     case "worker_released":
     case "claim_released":
     case "requeued":
@@ -245,6 +255,10 @@ export function formatEventDetail(
       return t("任务超时未收到 Agent 活动，已自动结束。");
     case "cancelled by user":
       return t("已由用户取消");
+    case "approval timed out":
+      return t("超过确认时限，已自动过期");
+    case "awaiting local or remote approval before delivery to Muse":
+      return t("等待本地或远程确认后送达 Muse");
     default:
       return diagnostic(detail);
   }
@@ -541,7 +555,7 @@ export function buildMergeConflictPrompt(
       sourceDir ? `- Main project directory: ${sourceDir}` : null,
       branch ? `- Isolated worktree branch: \`${branch}\`` : null,
       errorDetail ? `- Git error: ${errorDetail}` : null,
-      "- Please inspect the working tree status and branch diff safely without discarding unrelated local edits, resolve the conflict cleanly, verify tests pass, and report back.",
+      "- Please inspect the working tree status and branch diff safely without discarding unrelated local edits, resolve the conflict cleanly, verify tests pass, and report back. After merging manually, click Merge once more in MuseLink to sync the merged status.",
     ]
       .filter(Boolean)
       .join("\n");
@@ -553,7 +567,7 @@ export function buildMergeConflictPrompt(
       sourceDir ? `- メインプロジェクト: ${sourceDir}` : null,
       branch ? `- 独立コピーのブランチ: \`${branch}\`` : null,
       errorDetail ? `- Git エラー: ${errorDetail}` : null,
-      "- 既存の未コミット変更を失わないよう作業ツリーと差分を確認し、競合を安全に解消してテスト通過を確認してください。",
+      "- 既存の未コミット変更を失わないよう作業ツリーと差分を確認し、競合を安全に解消してテスト通過を確認してください。手動で統合した後は、MuseLink でもう一度統合ボタンを押すと状態が同期されます。",
     ]
       .filter(Boolean)
       .join("\n");
@@ -565,7 +579,7 @@ export function buildMergeConflictPrompt(
       sourceDir ? `- 메인 프로젝트 디렉터리: ${sourceDir}` : null,
       branch ? `- 독립 복사본 브랜치: \`${branch}\`` : null,
       errorDetail ? `- Git 오류: ${errorDetail}` : null,
-      "- 관련 없는 로컬 수정 사항을 유실하지 않도록 작업 트리 상태와 차이를 확인한 뒤 충돌을 안전하게 해결하고 테스트를 검증해 주세요.",
+      "- 관련 없는 로컬 수정 사항을 유실하지 않도록 작업 트리 상태와 차이를 확인한 뒤 충돌을 안전하게 해결하고 테스트를 검증해 주세요. 수동 병합이 끝나면 MuseLink에서 병합 버튼을 한 번 더 눌러 상태를 동기화할 수 있습니다.",
     ]
       .filter(Boolean)
       .join("\n");
@@ -576,7 +590,7 @@ export function buildMergeConflictPrompt(
     sourceDir ? `- 原项目主目录：${sourceDir}` : null,
     branch ? `- 独立副本分支：\`${branch}\`` : null,
     errorDetail ? `- 实际报错：${errorDetail}` : null,
-    "- 请在不丢失我原有本地修改的前提下，先检查主目录 git 状态与分支差异，安全解决合并冲突并验证通过。",
+    "- 请在不丢失我原有本地修改的前提下，先检查主目录 git 状态与分支差异，安全解决合并冲突并验证通过；手工合并完成后，回到 MuseLink 再点一次合并即可同步状态。",
   ]
     .filter(Boolean)
     .join("\n");

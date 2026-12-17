@@ -1501,7 +1501,8 @@ impl AccessRuntime {
         if super::access::is_network_path(&canonical) {
             return Err(ERR_NOT_AUTHORIZED);
         }
-        if protected_path(&canonical, &self.protected) {
+        let task_artifact_base = resolve_managed_task_artifact_base(&canonical, &self.index_home);
+        if task_artifact_base.is_none() && protected_path(&canonical, &self.protected) {
             return Err(super::access::ERR_PROTECTED);
         }
 
@@ -1511,6 +1512,9 @@ impl AccessRuntime {
             .into_values()
             .filter(|p| !super::access::is_network_path(p))
             .collect();
+        if let Some(base) = task_artifact_base {
+            allowed_bases.push(base);
+        }
         allowed_bases.push(std::env::temp_dir());
 
         for base in allowed_bases {
@@ -3415,6 +3419,46 @@ fn inside(path: &Path, root: &Path) -> bool {
         .is_ok_and(|canon_root| super::access::within(path, &canon_root))
 }
 
+/// 仅对 MuseLink 自管的任务副本（`<home>/worktrees/<task_id>/...`，排除 `.git`）与
+/// 任务交接目录（`<home>/agent-tasks/tasks/<task_id>/handoff/...`）返回允许的只读根路径，
+/// 避免与受保护的根级凭证/配置文件混淆。
+fn resolve_managed_task_artifact_base(canonical: &Path, bridge_home: &Path) -> Option<PathBuf> {
+    if let Ok(canon_wt) = std::fs::canonicalize(bridge_home.join("worktrees"))
+        && let Ok(rel) = canonical.strip_prefix(&canon_wt)
+    {
+        let mut comps = rel.components();
+        if let Some(std::path::Component::Normal(task_id)) = comps.next() {
+            let rest: Vec<_> = comps.collect();
+            let has_git_segment = rest.iter().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::Normal(seg) if seg.eq_ignore_ascii_case(".git")
+                )
+            });
+            if !rest.is_empty() && !has_git_segment {
+                return Some(canon_wt.join(task_id));
+            }
+        }
+    }
+
+    if let Ok(canon_tasks) = std::fs::canonicalize(bridge_home.join("agent-tasks").join("tasks"))
+        && let Ok(rel) = canonical.strip_prefix(&canon_tasks)
+    {
+        let mut comps = rel.components();
+        if let (
+            Some(std::path::Component::Normal(task_id)),
+            Some(std::path::Component::Normal(sub)),
+            Some(_),
+        ) = (comps.next(), comps.next(), comps.next())
+            && sub.eq_ignore_ascii_case("handoff")
+        {
+            return Some(canon_tasks.join(task_id).join(sub));
+        }
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::agent_tokens::AgentTokenScopes;
@@ -5250,6 +5294,56 @@ mod tests {
         assert_eq!(
             runtime
                 .resolve_local_handoff_source(&home_secret.to_string_lossy())
+                .err(),
+            Some(crate::core::access::ERR_PROTECTED)
+        );
+
+        // 6) Managed worktree file and task handoff dir file under home are allowed,
+        // while worktree .git metadata and task record.json remain protected.
+        let wt_png = home.join("worktrees").join("tsk_demo").join("preview.png");
+        let wt_git = home
+            .join("worktrees")
+            .join("tsk_demo")
+            .join(".git")
+            .join("config");
+        let handoff_md = home
+            .join("agent-tasks")
+            .join("tasks")
+            .join("tsk_demo")
+            .join("handoff")
+            .join("qa-notes.md");
+        let record_json = home
+            .join("agent-tasks")
+            .join("tasks")
+            .join("tsk_demo")
+            .join("record.json");
+        std::fs::create_dir_all(wt_png.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(wt_git.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(handoff_md.parent().unwrap()).unwrap();
+        std::fs::write(&wt_png, b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(&wt_git, b"[core]\n").unwrap();
+        std::fs::write(&handoff_md, b"# ok\n").unwrap();
+        std::fs::write(&record_json, b"{}").unwrap();
+
+        assert!(
+            runtime
+                .resolve_local_handoff_source(&wt_png.to_string_lossy())
+                .is_ok()
+        );
+        assert!(
+            runtime
+                .resolve_local_handoff_source(&handoff_md.to_string_lossy())
+                .is_ok()
+        );
+        assert_eq!(
+            runtime
+                .resolve_local_handoff_source(&wt_git.to_string_lossy())
+                .err(),
+            Some(crate::core::access::ERR_PROTECTED)
+        );
+        assert_eq!(
+            runtime
+                .resolve_local_handoff_source(&record_json.to_string_lossy())
                 .err(),
             Some(crate::core::access::ERR_PROTECTED)
         );

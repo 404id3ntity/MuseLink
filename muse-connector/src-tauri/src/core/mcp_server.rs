@@ -121,6 +121,7 @@ impl LocalMcpState {
         token::save_bytes(&self.token_path, next.as_bytes())
             .map_err(|e| format!("failed to persist local MCP token: {e}"))?;
         *self.token_secret.write().unwrap() = next.clone();
+        self.sessions.write().unwrap().clear();
         Ok(next)
     }
 
@@ -436,16 +437,16 @@ async fn handle_mcp_post(State(state): State<LocalMcpState>, req: Request) -> Re
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             let worker_kind = args.get("worker_kind").and_then(Value::as_str);
-            let inferred_worker = args
-                .get("worker_name")
-                .and_then(Value::as_str)
+            let inferred_worker = session_info
+                .as_ref()
+                .map(|s| s.name.as_str())
+                .or_else(|| args.get("worker_name").and_then(Value::as_str))
                 .or(worker_kind)
-                .or_else(|| session_info.as_ref().map(|s| s.name.as_str()))
                 .or(ua_fallback.as_deref());
             let version = session_info.as_ref().and_then(|s| s.version.as_deref());
             state
                 .tasks
-                .record_mcp_client_activity(inferred_worker, version, worker_kind);
+                .record_mcp_client_activity_ex(inferred_worker, version, worker_kind, true);
             let tasks = state.tasks.clone();
             let call_res = tauri::async_runtime::spawn_blocking(move || {
                 dispatch_tool(&tasks, &tool_name, args)
@@ -822,7 +823,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "muselink_submit_result",
-            "description": "Submit structured work results, verification command exit codes, and checklist statuses. MuseLink independently computes Git diff evidence and drift warnings.",
+            "description": "Submit structured work results, verification command exit codes, and checklist statuses. Commit code changes inside effective_cwd before submitting when using a managed worktree. MuseLink independently computes Git diff evidence and drift warnings.",
             "inputSchema": {
                 "type": "object",
                 "required": ["task_id", "worker_id", "summary"],
@@ -1189,6 +1190,7 @@ mod tests {
 
         // Client A disconnects via DELETE /mcp with Mcp-Session-Id -> removed
         let resp_del = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("DELETE")
@@ -1205,6 +1207,34 @@ mod tests {
         let snap_after = rt.snapshot();
         assert_eq!(snap_after.mcp_clients.len(), 1);
         assert_eq!(snap_after.mcp_clients[0].name, "codex-mcp-client");
+
+        // Ephemeral probe client on initialize must not pollute mcp_clients.
+        let init_probe = json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "initialize",
+            "params": { "clientInfo": { "name": "codex-local-config-check", "version": "1.0" } }
+        });
+        let resp_probe = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::HOST, "127.0.0.1:18796")
+                    .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+                    .body(Body::from(serde_json::to_vec(&init_probe).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_probe.status(), StatusCode::OK);
+        assert_eq!(rt.snapshot().mcp_clients.len(), 1);
+
+        // Clearing MCP clients resets both the list and mcp_last_seen_at.
+        rt.clear_mcp_clients();
+        let snap_cleared = rt.snapshot();
+        assert!(snap_cleared.mcp_clients.is_empty());
+        assert!(snap_cleared.mcp_last_seen_at.is_none());
 
         let _ = std::fs::remove_dir_all(&base);
     }

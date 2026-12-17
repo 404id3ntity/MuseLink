@@ -341,22 +341,85 @@ pub fn collect_git_evidence(
     }
 }
 
-/// 将受管 Worktree 的提交合并回原仓库当前分支（要求原仓库工作区干净且 Worktree 无未提交改动，安全不强制覆盖）。
-pub fn merge_managed_worktree(wt: &ManagedWorktreeState) -> Result<String, String> {
+/// 将受管 Worktree 的提交合并回原仓库当前分支。
+/// 若隔离副本内有已验收但尚未提交的改动（且不含敏感路径），会自动在副本内生成一笔任务提交后再合并；
+/// 仍严格要求原项目主目录工作区干净，绝不覆盖用户主目录未提交改动。
+pub fn merge_managed_worktree_with_title(
+    wt: &ManagedWorktreeState,
+    task_title: Option<&str>,
+) -> Result<String, String> {
     if wt.cleaned {
         return Err("managed worktree has already been cleaned up".to_owned());
     }
-    // Reject if worktree itself still has uncommitted changes (user/agent should commit first).
-    let wt_dirty = git_cmd(&wt.worktree_dir, &["status", "--porcelain=v1"])
+    // If worktree still has uncommitted changes from an accepted task, auto-commit them safely inside the worktree.
+    let wt_dirty = git_cmd(&wt.worktree_dir, &["status", "--porcelain=v1", "-uall"])
         .map_err(|e| format!("failed to inspect worktree status: {e}"))?;
     if !wt_dirty.status.success() {
         return Err("failed to inspect worktree status".to_owned());
     }
     if !String::from_utf8_lossy(&wt_dirty.stdout).trim().is_empty() {
-        return Err(
-            "worktree has uncommitted changes; commit them in the worktree before merging"
-                .to_owned(),
-        );
+        let dirty_paths = parse_porcelain_paths(&wt_dirty.stdout);
+        let sensitive: Vec<String> = dirty_paths
+            .iter()
+            .filter(|p| is_sensitive_repo_path(p))
+            .cloned()
+            .collect();
+        if !sensitive.is_empty() {
+            return Err(format!(
+                "refusing to auto-commit sensitive paths in worktree: {}",
+                sensitive.join(", ")
+            ));
+        }
+
+        let add_out = git_cmd(&wt.worktree_dir, &["add", "-A"])
+            .map_err(|e| format!("failed to stage worktree changes: {e}"))?;
+        if !add_out.status.success() {
+            let stderr = String::from_utf8_lossy(&add_out.stderr).trim().to_owned();
+            return Err(format!("failed to stage worktree changes: {stderr}"));
+        }
+
+        let clean_title = task_title
+            .map(|t| {
+                t.replace(['\r', '\n'], " ")
+                    .trim()
+                    .chars()
+                    .take(72)
+                    .collect::<String>()
+            })
+            .filter(|t| !t.is_empty());
+        let commit_msg = match clean_title {
+            Some(title) => format!("chore(muselink): {title}"),
+            None => "chore(muselink): commit accepted task changes".to_owned(),
+        };
+        let commit_out = git_cmd(
+            &wt.worktree_dir,
+            &[
+                "-c",
+                "user.name=MuseLink",
+                "-c",
+                "user.email=muselink@local",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--no-verify",
+                "-m",
+                &commit_msg,
+            ],
+        )
+        .map_err(|e| format!("failed to commit worktree changes: {e}"))?;
+        if !commit_out.status.success() {
+            let stderr = String::from_utf8_lossy(&commit_out.stderr)
+                .trim()
+                .to_owned();
+            let stdout = String::from_utf8_lossy(&commit_out.stdout)
+                .trim()
+                .to_owned();
+            return Err(
+                format!("failed to auto-commit worktree changes: {stderr} {stdout}")
+                    .trim()
+                    .to_owned(),
+            );
+        }
     }
 
     // Refuse merging into a dirty primary repository to avoid clobbering user's WIP.

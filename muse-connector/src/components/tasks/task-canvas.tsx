@@ -1,4 +1,14 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type PointerEvent, type WheelEvent } from "react";
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type PointerEvent,
+  type WheelEvent,
+} from "react";
 import {
   AlertTriangle,
   ArrowRight,
@@ -231,6 +241,19 @@ export function TaskCanvas({
   );
   const [nodeHeights, setNodeHeights] = useState<Record<string, number>>({});
   const [draggingTaskId, setDraggingTaskId] = useState<string | null>(null);
+  const [inspectorWidth, setInspectorWidth] = useState<number>(() => {
+    try {
+      const raw = Number(window.localStorage.getItem("muselink:canvas-inspector-width"));
+      if (Number.isFinite(raw)) {
+        return Math.max(320, Math.min(680, Math.round(raw)));
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return 368;
+  });
+  const [resizingInspector, setResizingInspector] = useState(false);
+  const inspectorResizeRef = useRef<{ startX: number; startWidth: number } | null>(null);
   const canvasViewportRef = useRef<HTMLDivElement | null>(null);
   const nodeElMapRef = useRef<Map<string, HTMLButtonElement>>(new Map());
   const edgePathMapRef = useRef<Map<number, SVGPathElement>>(new Map());
@@ -527,6 +550,43 @@ export function TaskCanvas({
     setManualPositions({});
     saveManualPositions(selectedSpaceId, {});
     fitNodesInView(layout.nodes);
+  };
+
+  const handleInspectorResizeDown = (e: PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    inspectorResizeRef.current = { startX: e.clientX, startWidth: inspectorWidth };
+    setResizingInspector(true);
+  };
+
+  const handleInspectorResizeMove = (e: PointerEvent<HTMLDivElement>) => {
+    const drag = inspectorResizeRef.current;
+    if (!drag) return;
+    const maxByViewport =
+      typeof window !== "undefined" ? Math.max(360, window.innerWidth - 360) : 680;
+    const maxW = Math.min(680, maxByViewport);
+    const nextW = Math.max(
+      320,
+      Math.min(maxW, Math.round(drag.startWidth + (drag.startX - e.clientX))),
+    );
+    setInspectorWidth(nextW);
+  };
+
+  const handleInspectorResizeUp = (e: PointerEvent<HTMLDivElement>) => {
+    const drag = inspectorResizeRef.current;
+    if (!drag) return;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    inspectorResizeRef.current = null;
+    setResizingInspector(false);
+    try {
+      window.localStorage.setItem("muselink:canvas-inspector-width", String(inspectorWidth));
+    } catch {
+      // ignore storage errors
+    }
   };
 
   useEffect(() => {
@@ -880,13 +940,21 @@ export function TaskCanvas({
                     reverse ? task.to : task.from,
                     task.token_label,
                   );
+                  const showWaitingPickup =
+                    !reverse &&
+                    !task.worker &&
+                    (task.status === "awaiting_approval" ||
+                      task.status === "queued" ||
+                      task.status === "waiting_dependencies");
                   const workerLabel =
                     task.worker?.worker_name ??
                     task.worker?.worker_kind ??
-                    (reverse ? t("本机 Agent") : t("等待接取"));
+                    (reverse ? t("本机 Agent") : showWaitingPickup ? t("等待接取") : "");
                   const routeTooltip = reverse
                     ? `${workerLabel} → ${museLabel}`
-                    : `${museLabel} → ${workerLabel}`;
+                    : workerLabel
+                      ? `${museLabel} → ${workerLabel}`
+                      : museLabel;
                   const selected = task.task_id === selectedTaskId;
                   const dragging = task.task_id === draggingTaskId;
                   const dimmed = Boolean(selectedTaskId && !highlightedIds.has(task.task_id));
@@ -975,18 +1043,23 @@ export function TaskCanvas({
                           ) : (
                             <>
                               <MuseLogo className="size-3.5" />
-                              <ArrowRight className="size-3 shrink-0 opacity-60" />
                               {task.worker ? (
-                                <AgentBrandLogo
-                                  workerKind={task.worker.worker_kind}
-                                  workerName={task.worker.worker_name}
-                                  className="size-3.5 text-foreground/90"
-                                />
-                              ) : (
-                                <span className="truncate text-[10px] text-muted-foreground/85">
-                                  {t("等待接取")}
-                                </span>
-                              )}
+                                <>
+                                  <ArrowRight className="size-3 shrink-0 opacity-60" />
+                                  <AgentBrandLogo
+                                    workerKind={task.worker.worker_kind}
+                                    workerName={task.worker.worker_name}
+                                    className="size-3.5 text-foreground/90"
+                                  />
+                                </>
+                              ) : showWaitingPickup ? (
+                                <>
+                                  <ArrowRight className="size-3 shrink-0 opacity-60" />
+                                  <span className="truncate text-[10px] text-muted-foreground/85">
+                                    {t("等待接取")}
+                                  </span>
+                                </>
+                              ) : null}
                             </>
                           )}
                         </span>
@@ -1118,7 +1191,7 @@ export function TaskCanvas({
           </div>
         </div>
 
-        {/* 响应式检视栏：宽屏 (>= 1024px) 并排固定 336px；中窄屏覆盖抽屉避免压垮画布 */}
+        {/* 响应式检视栏：宽屏 (>= 1024px) 并排且支持左右拖拽调宽（320–680px）；中窄屏覆盖抽屉避免压垮画布 */}
         {selectedTaskId ? (
           <>
             <button
@@ -1127,7 +1200,24 @@ export function TaskCanvas({
               onClick={() => onSelectTask(null)}
               className="absolute inset-0 z-10 bg-black/45 lg:hidden"
             />
-            <aside className="absolute inset-y-0 right-0 z-20 flex h-full min-h-0 w-[min(360px,92%)] shrink-0 flex-col overflow-hidden border-l border-border bg-card shadow-2xl lg:static lg:z-auto lg:w-[336px] lg:shadow-none xl:w-[368px]">
+            <aside
+              style={{ "--inspector-w": `${inspectorWidth}px` } as CSSProperties}
+              className="absolute inset-y-0 right-0 z-20 flex h-full min-h-0 w-[min(360px,92%)] shrink-0 flex-col overflow-hidden border-l border-border bg-card shadow-2xl lg:relative lg:z-auto lg:w-[var(--inspector-w)] lg:shadow-none"
+            >
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label={t("拖动调整详情栏宽度")}
+                title={t("拖动调整宽度")}
+                onPointerDown={handleInspectorResizeDown}
+                onPointerMove={handleInspectorResizeMove}
+                onPointerUp={handleInspectorResizeUp}
+                onPointerCancel={handleInspectorResizeUp}
+                className={cn(
+                  "absolute inset-y-0 left-0 z-30 hidden w-1.5 cursor-col-resize transition-colors lg:block",
+                  resizingInspector ? "bg-link-accent/55" : "hover:bg-link-accent/40",
+                )}
+              />
               {inspector}
             </aside>
           </>

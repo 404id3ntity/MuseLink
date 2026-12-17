@@ -2971,6 +2971,7 @@ impl ServiceController {
         let next = self.local_mcp.rotate_token()?;
         self.api.audit().protect_secret(&next);
         self.logs.protect_secret(&next);
+        self.agent_tasks.clear_mcp_clients();
         let snap = self.agent_tasks.snapshot();
         self.agent_tasks.set_mcp_status(
             snap.mcp_running,
@@ -2979,6 +2980,16 @@ impl ServiceController {
         );
         self.status.send_modify(|_| {});
         Ok(self.get_local_mcp_config().await)
+    }
+
+    pub fn remove_mcp_client(&self, client_id: &str) {
+        self.agent_tasks.remove_mcp_client(client_id);
+        self.status.send_modify(|_| {});
+    }
+
+    pub fn clear_mcp_clients(&self) {
+        self.agent_tasks.clear_mcp_clients();
+        self.status.send_modify(|_| {});
     }
 
     pub fn list_agent_tasks(&self, space_id: Option<&str>) -> Vec<TaskDetailView> {

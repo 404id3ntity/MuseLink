@@ -331,6 +331,19 @@ async fn rotate_local_mcp_token(
     state.rotate_local_mcp_token().await
 }
 #[tauri::command]
+async fn remove_mcp_client(
+    client_id: String,
+    state: tauri::State<'_, Services>,
+) -> Result<(), String> {
+    state.remove_mcp_client(&client_id);
+    Ok(())
+}
+#[tauri::command]
+async fn clear_mcp_clients(state: tauri::State<'_, Services>) -> Result<(), String> {
+    state.clear_mcp_clients();
+    Ok(())
+}
+#[tauri::command]
 async fn list_agent_tasks(
     space_id: Option<String>,
     state: tauri::State<'_, Services>,
@@ -3055,6 +3068,8 @@ pub fn run() {
             set_agent_task_inbox_mode,
             get_local_mcp_config,
             rotate_local_mcp_token,
+            remove_mcp_client,
+            clear_mcp_clients,
             list_agent_tasks,
             get_agent_task,
             decide_agent_task_approval,

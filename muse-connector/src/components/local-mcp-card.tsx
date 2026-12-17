@@ -10,6 +10,7 @@ import {
   RefreshCw,
   ShieldCheck,
   Terminal,
+  X,
 } from "lucide-react";
 import { toast } from "sonner";
 import { useLanguage, type Language, type Translate } from "@/lib/i18n";
@@ -440,6 +441,24 @@ export function LocalMcpPage({
     return Number.isFinite(ts) && serverNowMs - ts <= 15 * 60 * 1000;
   };
 
+  const removeConnectedClient = (clientId: string) => {
+    void bridge.run(
+      t("正在移除记录"),
+      "remove_mcp_client",
+      { clientId },
+      undefined,
+    );
+  };
+
+  const clearConnectedClients = () => {
+    void bridge.run(
+      t("正在清空接入记录"),
+      "clear_mcp_clients",
+      undefined,
+      t("已清空本机 Agent 接入记录"),
+    );
+  };
+
   return (
     <div className="page-stack">
       {enabled && eligibleMuseCount === 0 ? (
@@ -524,9 +543,22 @@ export function LocalMcpPage({
 
             {/* 已接入的本机 Agent 实时列表 */}
             <div className="flex flex-col gap-2.5 border-t border-border pt-3.5">
-              <span className="text-xs font-medium text-foreground">
-                {t("已接入的本机 Agent（{0}）", connectedClients.length)}
-              </span>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-foreground">
+                  {t("已接入的本机 Agent（{0}）", connectedClients.length)}
+                </span>
+                {connectedClients.length > 0 ? (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={busy}
+                    className="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+                    onClick={clearConnectedClients}
+                  >
+                    {t("清空记录")}
+                  </Button>
+                ) : null}
+              </div>
               {connectedClients.length > 0 ? (
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
                   {connectedClients.map((client) => {
@@ -535,7 +567,7 @@ export function LocalMcpPage({
                       <div
                         key={client.client_id}
                         title={t("最近活跃 {0} · 调用 {1} 次", formatTime(client.last_seen_at, language), client.request_count)}
-                        className="flex items-center gap-2.5 rounded-[10px] border border-border bg-muted/20 px-3 py-2.5"
+                        className="group/client flex items-center gap-2.5 rounded-[10px] border border-border bg-muted/20 px-3 py-2.5"
                       >
                         <span className="flex size-8 shrink-0 items-center justify-center rounded-md border border-border bg-background">
                           <AgentBrandLogo
@@ -560,9 +592,21 @@ export function LocalMcpPage({
                             ) : null}
                           </div>
                           <span className="truncate text-[11px] text-muted-foreground tabular-nums">
-                            {t("最近活跃 {0}", formatTime(client.last_seen_at, language))}
+                            {activeNow
+                              ? t("最近活跃 {0}", formatTime(client.last_seen_at, language))
+                              : t("历史记录 · {0}", formatTime(client.last_seen_at, language))}
                           </span>
                         </div>
+                        <button
+                          type="button"
+                          aria-label={t("移除 {0}", client.name)}
+                          title={t("移除记录")}
+                          disabled={busy}
+                          onClick={() => removeConnectedClient(client.client_id)}
+                          className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground/70 opacity-75 transition-colors hover:bg-accent hover:text-foreground group-hover/client:opacity-100 disabled:pointer-events-none disabled:opacity-40"
+                        >
+                          <X className="size-3.5" />
+                        </button>
                       </div>
                     );
                   })}

@@ -99,6 +99,8 @@ export function TaskDetail({
   cliRun = null,
   onRunWithCli,
   onStopCliRun,
+  mcpClientsCount,
+  hasRecentMcpClient,
   onEditSpaceContext,
   onSwitchToCanvas,
   onRefresh,
@@ -141,6 +143,8 @@ export function TaskDetail({
   cliRun?: CliRunView | null;
   onRunWithCli?: (task: TaskDetailView, tool: LocalCliTool) => void;
   onStopCliRun?: (task: TaskDetailView) => void;
+  mcpClientsCount?: number;
+  hasRecentMcpClient?: boolean;
   onEditSpaceContext?: () => void;
   onSwitchToCanvas?: () => void;
   onRefresh?: () => void;
@@ -748,19 +752,19 @@ export function TaskDetail({
             {q.question}
           </span>
           {!q.answer && q.options && q.options.length > 0 ? (
-            <div className="flex flex-wrap gap-1.5 pt-0.5">
+            <div className="flex flex-col gap-1.5 pt-0.5">
               {orderClarificationOptions(q.options, q.recommended_index).map((opt, idx) => (
                 <Button
                   key={idx}
                   size="sm"
-                  variant={opt.recommended ? "default" : "outline"}
+                  variant="outline"
                   disabled={busy}
-                  className="h-7 gap-1.5 px-2.5 text-xs"
+                  className="h-auto min-h-7 w-full max-w-full justify-between gap-2 whitespace-normal px-2.5 py-1.5 text-left text-xs leading-snug"
                   onClick={() => onReply(task.task_id, "answer", opt.label)}
                 >
-                  <span>{opt.label}</span>
+                  <span className="min-w-0 flex-1 break-words">{opt.label}</span>
                   {opt.showRecommendedBadge ? (
-                    <span className="rounded bg-primary-foreground/15 px-1 py-px text-[10px] font-medium">
+                    <span className="shrink-0 rounded bg-muted px-1.5 py-px text-[10px] font-medium text-muted-foreground">
                       {t("推荐")}
                     </span>
                   ) : null}
@@ -1023,111 +1027,146 @@ export function TaskDetail({
         );
       }
 
+      const noMcpConnected = mcpClientsCount === 0;
+      const staleMcpOnly = (mcpClientsCount ?? 0) > 0 && hasRecentMcpClient === false;
+      const mcpSetupHintBanner =
+        onOpenMcpModal && (noMcpConnected || staleMcpOnly) ? (
+          <div
+            className={cn(
+              "flex flex-wrap items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-[11px]",
+              noMcpConnected
+                ? "border-status-warning/40 bg-banner-sandbox-bg/25 text-status-warning"
+                : "border-border/80 bg-muted/35 text-muted-foreground",
+            )}
+          >
+            <span className="min-w-0 flex-1 leading-snug">
+              {noMcpConnected
+                ? t("尚未检测到已接入的本机 Agent，请先至少配置一个 Agent 的 MCP 连接")
+                : t("近期未检测到本机 Agent 活跃连接，若已移除配置请先重新接入")}
+            </span>
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-6 shrink-0 px-2 text-[11px]"
+              onClick={onOpenMcpModal}
+            >
+              <Settings2 data-icon="inline-start" className="size-3" />
+              {noMcpConnected ? t("去配置接入") : t("检查连接")}
+            </Button>
+          </div>
+        ) : null;
+
       if (primaryCliTool && onRunWithCli) {
         return (
-          <div className={stickyRowClass}>
-            <span className="min-w-0 text-xs text-muted-foreground">
-              {task.previous_attempt
-                ? t("可直接启动本机工具接续上次进度，或复制指令给其他 Agent")
-                : t("可直接启动本机工具开始执行，或复制指令给其他 Agent")}
-            </span>
-            <div className={cn("flex flex-wrap items-center gap-2", !isCanvas && "shrink-0")}>
-              <Button
-                size="sm"
-                variant="outline"
-                className={stickyBtnClass}
-                onClick={() => void copyPickupPrompt()}
-              >
-                {pickupCopied ? (
-                  <Check data-icon="inline-start" className="size-3.5" />
+          <div className="flex flex-col gap-2">
+            {mcpSetupHintBanner}
+            <div className={stickyRowClass}>
+              <span className="min-w-0 text-xs text-muted-foreground">
+                {task.previous_attempt
+                  ? t("可直接启动本机工具接续上次进度，或复制指令给其他 Agent")
+                  : t("可直接启动本机工具开始执行，或复制指令给其他 Agent")}
+              </span>
+              <div className={cn("flex flex-wrap items-center gap-2", !isCanvas && "shrink-0")}>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className={stickyBtnClass}
+                  onClick={() => void copyPickupPrompt()}
+                >
+                  {pickupCopied ? (
+                    <Check data-icon="inline-start" className="size-3.5" />
+                  ) : (
+                    <Copy data-icon="inline-start" className="size-3.5" />
+                  )}
+                  {pickupCopied ? t("已复制") : t("复制任务指令")}
+                </Button>
+                {availableCliTools.length > 1 ? (
+                  <div className="inline-flex items-center">
+                    <Button
+                      size="sm"
+                      disabled={busy}
+                      className={cn(stickyBtnClass, "rounded-r-none")}
+                      onClick={() => onRunWithCli(task, primaryCliTool.tool)}
+                    >
+                      <Play data-icon="inline-start" className="size-3.5" />
+                      {t("立即执行（{0}）", primaryCliTool.label)}
+                    </Button>
+                    <Popover open={cliMenuOpen} onOpenChange={setCliMenuOpen}>
+                      <PopoverTrigger asChild>
+                        <Button
+                          size="sm"
+                          disabled={busy}
+                          aria-label={t("选择执行工具")}
+                          className={cn(
+                            stickyBtnClass,
+                            "rounded-l-none border-l border-primary-foreground/20 px-1.5",
+                          )}
+                        >
+                          <ChevronDown className="size-3.5" />
+                        </Button>
+                      </PopoverTrigger>
+                      <PopoverContent
+                        align="end"
+                        sideOffset={6}
+                        className="w-[180px] rounded-lg border-border bg-popover p-1.5"
+                      >
+                        <div className="flex flex-col gap-0.5 text-xs">
+                          {availableCliTools.map((item) => (
+                            <button
+                              key={item.tool}
+                              type="button"
+                              onClick={() => {
+                                setCliMenuOpen(false);
+                                onRunWithCli(task, item.tool);
+                              }}
+                              className="flex w-full cursor-pointer items-center gap-2 rounded-[5px] px-2 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
+                            >
+                              <AgentBrandLogo
+                                brand={item.tool === "claude" ? "claude" : "openai"}
+                                className="size-3.5 shrink-0"
+                              />
+                              <span>{t("用 {0} 执行", item.label)}</span>
+                            </button>
+                          ))}
+                        </div>
+                      </PopoverContent>
+                    </Popover>
+                  </div>
                 ) : (
-                  <Copy data-icon="inline-start" className="size-3.5" />
-                )}
-                {pickupCopied ? t("已复制") : t("复制任务指令")}
-              </Button>
-              {availableCliTools.length > 1 ? (
-                <div className="inline-flex items-center">
                   <Button
                     size="sm"
                     disabled={busy}
-                    className={cn(stickyBtnClass, "rounded-r-none")}
+                    className={stickyBtnClass}
                     onClick={() => onRunWithCli(task, primaryCliTool.tool)}
                   >
                     <Play data-icon="inline-start" className="size-3.5" />
                     {t("立即执行（{0}）", primaryCliTool.label)}
                   </Button>
-                  <Popover open={cliMenuOpen} onOpenChange={setCliMenuOpen}>
-                    <PopoverTrigger asChild>
-                      <Button
-                        size="sm"
-                        disabled={busy}
-                        aria-label={t("选择执行工具")}
-                        className={cn(
-                          stickyBtnClass,
-                          "rounded-l-none border-l border-primary-foreground/20 px-1.5",
-                        )}
-                      >
-                        <ChevronDown className="size-3.5" />
-                      </Button>
-                    </PopoverTrigger>
-                    <PopoverContent
-                      align="end"
-                      sideOffset={6}
-                      className="w-[180px] rounded-lg border-border bg-popover p-1.5"
-                    >
-                      <div className="flex flex-col gap-0.5 text-xs">
-                        {availableCliTools.map((item) => (
-                          <button
-                            key={item.tool}
-                            type="button"
-                            onClick={() => {
-                              setCliMenuOpen(false);
-                              onRunWithCli(task, item.tool);
-                            }}
-                            className="flex w-full cursor-pointer items-center gap-2 rounded-[5px] px-2 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
-                          >
-                            <AgentBrandLogo
-                              brand={item.tool === "claude" ? "claude" : "openai"}
-                              className="size-3.5 shrink-0"
-                            />
-                            <span>{t("用 {0} 执行", item.label)}</span>
-                          </button>
-                        ))}
-                      </div>
-                    </PopoverContent>
-                  </Popover>
-                </div>
-              ) : (
-                <Button
-                  size="sm"
-                  disabled={busy}
-                  className={stickyBtnClass}
-                  onClick={() => onRunWithCli(task, primaryCliTool.tool)}
-                >
-                  <Play data-icon="inline-start" className="size-3.5" />
-                  {t("立即执行（{0}）", primaryCliTool.label)}
-                </Button>
-              )}
+                )}
+              </div>
             </div>
           </div>
         );
       }
 
       return (
-        <div className={stickyRowClass}>
-          <span className="text-xs text-muted-foreground">
-            {task.previous_attempt
-              ? t("复制后发给新 Agent，即可接续上次进度")
-              : t("复制后发给本机 Agent，即可开始执行任务")}
-          </span>
-          <Button size="sm" className={stickyBtnClass} onClick={() => void copyPickupPrompt()}>
-            {pickupCopied ? (
-              <Check data-icon="inline-start" className="size-3.5" />
-            ) : (
-              <Copy data-icon="inline-start" className="size-3.5" />
-            )}
-            {pickupCopied ? t("已复制") : t("复制任务指令")}
-          </Button>
+        <div className="flex flex-col gap-2">
+          {mcpSetupHintBanner}
+          <div className={stickyRowClass}>
+            <span className="text-xs text-muted-foreground">
+              {task.previous_attempt
+                ? t("复制后发给新 Agent，即可接续上次进度")
+                : t("复制后发给本机 Agent，即可开始执行任务")}
+            </span>
+            <Button size="sm" className={stickyBtnClass} onClick={() => void copyPickupPrompt()}>
+              {pickupCopied ? (
+                <Check data-icon="inline-start" className="size-3.5" />
+              ) : (
+                <Copy data-icon="inline-start" className="size-3.5" />
+              )}
+              {pickupCopied ? t("已复制") : t("复制任务指令")}
+            </Button>
+          </div>
         </div>
       );
     }
@@ -1450,27 +1489,45 @@ export function TaskDetail({
       ) : null}
 
       {task.previous_attempt ? (
-        <div className="flex flex-col gap-1.5 rounded-[10px] border border-status-warning/35 bg-muted/30 p-3 text-xs">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="font-medium text-foreground">{t("上次执行进度")}</span>
-            {task.previous_attempt.worktree_preserved ? (
-              <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
-                {t("已保留原独立副本")}
-              </Badge>
-            ) : null}
-          </div>
-          <span className="text-muted-foreground">
-            {t("交接说明：{0}", task.previous_attempt.reason)}
-          </span>
-          {task.previous_attempt.progress_summary ? (
-            <MarkdownView content={task.previous_attempt.progress_summary} className="text-xs" />
-          ) : null}
-          {task.previous_attempt.changed_files.length > 0 ? (
-            <span className="text-caption text-muted-foreground">
-              {t("已保留 {0} 个改动文件", task.previous_attempt.changed_files.length)}
-            </span>
-          ) : null}
-        </div>
+        (() => {
+          const prevReason = task.previous_attempt.reason.trim();
+          const prevSummary = (task.previous_attempt.progress_summary ?? "").trim();
+          const showDistinctSummary = Boolean(prevSummary && prevSummary !== prevReason);
+          const showExternalStopHint =
+            task.status === "queued" &&
+            cliRun?.state !== "starting" &&
+            cliRun?.state !== "running";
+          return (
+            <div className="flex flex-col gap-1.5 rounded-[10px] border border-status-warning/35 bg-muted/30 p-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium text-foreground">{t("上次执行进度")}</span>
+                {task.previous_attempt.worktree_preserved ? (
+                  <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+                    {t("已保留原独立副本")}
+                  </Badge>
+                ) : null}
+              </div>
+              {prevReason ? (
+                <span className="text-muted-foreground">
+                  {t("交接说明：{0}", prevReason)}
+                </span>
+              ) : null}
+              {showDistinctSummary ? (
+                <MarkdownView content={prevSummary} className="text-xs" />
+              ) : null}
+              {task.previous_attempt.changed_files.length > 0 ? (
+                <span className="text-caption text-muted-foreground">
+                  {t("已保留 {0} 个改动文件", task.previous_attempt.changed_files.length)}
+                </span>
+              ) : null}
+              {showExternalStopHint ? (
+                <span className="text-[11px] leading-snug text-status-warning/90">
+                  {t("若上一任 Agent 在外部窗口运行，请先确认已在原窗口停止，避免同时写入同一副本。")}
+                </span>
+              ) : null}
+            </div>
+          );
+        })()
       ) : null}
 
       {/* 2. 焦点区置顶：当前最需要决策或审阅的内容永远在首屏第一眼 */}
